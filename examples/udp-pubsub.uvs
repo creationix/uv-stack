@@ -1,0 +1,73 @@
+// UDP publish/subscribe server from the UVStack 0.1 specification.
+fn valid_topic(s: String) -> Bool {
+  if s.is_empty() { return false }
+  for b in s.bytes().to_list() {
+    if !byte.is_ascii_alnum(b) && !b"._-".contains(b) { return false }
+  }
+  return true
+}
+
+@wire newtype Topic(String) where valid_topic
+
+@wire enum Command {
+  Subscribe(Topic) = 1
+  Publish(Topic, Bytes) = 2
+  Unsubscribe(Topic) = 3
+}
+
+@wire enum Reply {
+  Message(Topic, Bytes) = 1
+}
+
+task main() -> Unit {
+  let socket = udp.bind(endpoint.parse("127.0.0.1", 9000))
+  defer socket.close()
+  let members = Map<Topic, Set<Endpoint>>.new()
+
+  loop {
+    let packet = wait {
+      socket.Datagram(packet) => packet
+      socket.Overflow => continue
+      socket.Error(err) => { log(err); return }
+    }
+    if packet.truncated { continue }
+
+    match Command.decode(packet.bytes) {
+      Err(_) => continue
+      Ok(Subscribe(topic)) => {
+        match members.get(topic) {
+          Some(group) => { group.insert(packet.from) }
+          None => {
+            let group = Set<Endpoint>.new()
+            group.insert(packet.from)
+            members.set(topic, group)
+          }
+        }
+      }
+      Ok(Unsubscribe(topic)) => {
+        match members.get(topic) {
+          None => {}
+          Some(group) => {
+            group.remove(packet.from)
+            if group.is_empty() { members.remove(topic) }
+          }
+        }
+      }
+      Ok(Publish(topic, body)) => {
+        match members.get(topic) {
+          None => {}
+          Some(group) => {
+            let message = Reply.Message(topic, body).encode()
+            for destination in group.values() {
+              let send = socket.send(destination, message)
+              wait {
+                send.Done => {}
+                send.Error(err) => { log(err) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

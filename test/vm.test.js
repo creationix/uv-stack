@@ -1,0 +1,312 @@
+// Language semantics, scheduling, waits, cleanup and cancellation.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { compile, encodeModule, Runtime, Source, std, CompileError } from '../src/index.js';
+import { runSource, start, sleep, until } from './helpers.js';
+
+test('expressions, control flow and collections', async () => {
+  const out = await runSource(`
+record Point { x: Int; y: Int }
+enum Shape { Dot; Line(Point, Point); Label(String) }
+
+fn describe(s: Shape) -> String {
+  match s {
+    Dot => "dot"
+    Line(a, b) => "line \\(a.x),\\(a.y) to \\(b.x),\\(b.y)"
+    Label("") => "blank"
+    Label(text) => text
+  }
+}
+fn first_even(xs: List<Int>) -> Option<Int> {
+  for x in xs { if x % 2 == 0 { return Some(x) } }
+  None
+}
+fn double_first(xs: List<Int>) -> Option<Int> {
+  let v = first_even(xs)?
+  Some(v * 2)
+}
+fn checked(n: Int) -> Result<Int, String> { if n < 0 { Err("negative") } else { Ok(n) } }
+fn sum2(a: Int, b: Int) -> Result<Int, String> { Ok(checked(a)? + checked(b)?) }
+
+task main() -> Unit {
+  print(describe(Dot)); print(describe(Shape.Label(""))); print(describe(Label("hi")))
+  print(describe(Line(Point(x = 1, y = 2), Point(x = 3, y = 4))))
+  match double_first([3, 5, 8, 10]) { Some(v) => print("\\(v)")
+    None => print("none") }
+  match double_first([1]) { Some(v) => print("\\(v)")
+    None => print("none") }
+  match sum2(2, -1) { Ok(v) => print("\\(v)")
+    Err(e) => print(e) }
+  let (q, r) = (17 / 5, -17 % 5)
+  print("\\(q) \\(r) \\(0x10 + 1_000) \\(-9223372036854775808 < 0)")
+  print("\\(1 < 2 && 2 >= 2) \\(1 > 2 || !(3 <= 2)) \\(1 != 1)")
+  let mut n = 0
+  loop {
+    n = n + 1
+    if n == 2 { continue }
+    if n > 4 { break }
+    print("n=\\(n)")
+  }
+  let bytes = "a-b".bytes()
+  let low: Byte = 98
+  print("\\(bytes.len()) \\(bytes.contains(45)) \\(bytes.to_list().len()) \\(low > 97)")
+  match bytes.split_once_byte(45) {
+    Some((head, tail)) => print("\\(head == b"a") \\(tail == b"\\x62")")
+    None => print("no dash")
+  }
+  let counts = Map<String, Int>.new()
+  counts.set("a", 1); counts.set("a", 2); counts.set("b", 3); counts.remove("b")
+  match counts.get("a") { Some(v) => print("a=\\(v)")
+    None => print("missing") }
+  let seen = Set<(Int, Bool)>.new()
+  seen.insert((1, true)); seen.insert((2, false)); seen.insert((1, true))
+  seen.remove((1, true)); seen.insert((1, true))
+  for pair in seen.values() { let (i, b) = pair; print("\\(i) \\(b)") }
+  let empty: List<Bytes> = []
+  print("\\(Bytes.concat(empty).is_empty()) \\([[1], [2, 3]] == [[1], [2, 3]]) \\(Some(()) == None)")
+  print("tab\\there \\u{1F600} \\(args().len())")
+}`, { args: ['x', 'y'] });
+  assert.deepEqual(out, ['dot', 'blank', 'hi', 'line 1,2 to 3,4', '16', 'none', 'negative', '3 -2 1016 true', 'true true false',
+    'n=1', 'n=3', 'n=4', '3 true 3 true', 'true true', 'a=2', '2 false', '1 true', 'true true false', 'tab\there \u{1F600} 2']);
+});
+
+test('wire codecs and refinements from source', async () => {
+  const out = await runSource(`
+fn valid_topic(s: String) -> Bool {
+  if s.is_empty() { return false }
+  for b in s.bytes().to_list() {
+    if !byte.is_ascii_alnum(b) && !b"._-".contains(b) { return false }
+  }
+  return true
+}
+@wire newtype Topic(String) where valid_topic
+@wire enum Command { Subscribe(Topic) = 1; Publish(Topic, Bytes) = 2
+  Unsubscribe(Topic) = 3 }
+fn show(r: Result<Command, DecodeError>) -> String {
+  match r {
+    Ok(Publish(t, body)) => "publish \\(t.base()) \\(body.len())"
+    Ok(_) => "other"
+    Err(InvalidValue) => "invalid value"
+    Err(TrailingBytes) => "trailing"
+    Err(_) => "error"
+  }
+}
+task main() -> Unit {
+  match Topic.from("bad topic") { Some(_) => print("accepted")
+    None => print("rejected") }
+  match Topic.from("news") {
+    None => print("rejected")
+    Some(topic) => {
+      let cmd = Command.Publish(topic, b"hi")
+      print("\\(cmd.encode() == b"\\x02\\x04news\\x02hi")")
+      match String.from_utf8(cmd.encode_json()) { Some(s) => print(s)
+        None => {} }
+      print(show(Command.decode(cmd.encode())))
+      print(show(Command.decode_json(cmd.encode_json())))
+    }
+  }
+  print(show(Command.decode(b"\\x02\\x00\\x00")))
+  print(show(Command.decode(b"\\x01\\x01a\\x00")))
+  print(show(Command.decode_json("[]".bytes())))
+}`);
+  assert.deepEqual(out, ['rejected', 'true', '{"case":"Publish","fields":["news","aGk="]}', 'publish news 2', 'publish news 2',
+    'invalid value', 'trailing', 'error']);
+});
+
+test('the earliest queued event wins; later ones stay queued', async () => {
+  const out = await runSource(`
+task main() -> Unit {
+  let deadline = timer.start(1, 0)
+  let interval = timer.start(8, 0)
+  let pause = timer.start(40, 0)
+  wait { pause.Tick => {} }
+  let first = wait {
+    interval.Tick => false
+    deadline.Tick => true
+  }
+  let second = wait {
+    interval.Tick => false
+    deadline.Tick => true
+  }
+  print("\\(first) \\(second)")
+}`);
+  assert.deepEqual(out, ['true false']);
+});
+
+test('a wait only consumes the listed (source, kind) pairs', async () => {
+  // Extension operation handing the test direct control over two read sources.
+  const sources = [];
+  const catalog = [...std.CATALOG, { kind: 1, key: 'test.source', params: [], result: std.parseSig('Source<uv.ReadEvent>'), pure: false }];
+  const imports = { 'test.source': (rt) => () => { const s = new Source(rt, ['STREAM.DATA', 'STREAM.EOF', 'STREAM.ERROR']); rt.hold(); sources.push(s); return s; } };
+  const out = [];
+  const mod = compile(`
+task main() -> Unit {
+  let a = test.source()
+  let b = test.source()
+  print("armed")
+  wait {
+    a.Data(chunk) => print("a data")
+    b.Eof => print("b eof")
+  }
+  wait {
+    a.Eof => print("a eof")
+    b.Data(chunk) => print("b data \\(chunk.len())")
+  }
+  wait {
+    a.Eof => print("a eof")
+    b.Data(chunk) => print("b data \\(chunk.len())")
+  }
+}`, { catalog });
+  const rt = new Runtime(encodeModule(mod), { catalog, imports, out: (s) => out.push(s) });
+  const done = rt.run();
+  await until(() => out.length === 1);
+  const [a, b] = sources;
+  a.publish('STREAM.EOF', null);
+  b.publish('STREAM.DATA', new Uint8Array(3));
+  await sleep(20);
+  assert.deepEqual(out, ['armed'], 'unlisted events must not resume the task');
+  b.publish('STREAM.EOF', null);
+  await until(() => out.length === 4);
+  rt.release(); rt.release();
+  await done;
+  assert.deepEqual(out, ['armed', 'b eof', 'a eof', 'b data 3']);
+});
+
+test('aliased arms trap without consuming the queued event', async () => {
+  const out = await runSource(`
+task confused(t: Timer) -> Unit {
+  let alias = t
+  wait {
+    t.Tick => print("t")
+    alias.Tick => print("alias")
+  }
+}
+task main() -> Unit {
+  let t = timer.start(1, 0)
+  let pause = timer.start(20, 0)
+  wait { pause.Tick => {} }
+  let child = spawn confused(t)
+  wait {
+    child.Done => print("done")
+    child.Error(e) => print(e.code)
+  }
+  wait { t.Tick => print("tick still queued") }
+}`);
+  assert.deepEqual(out, ['DuplicateArm', 'tick still queued']);
+});
+
+test('deferred calls run once on return, early return, failure and cancellation', async () => {
+  const out = await runSource(`
+fn note(s: String) -> Unit { print(s) }
+task normal() -> Int { defer note("normal 1"); defer note("normal 2"); 7 }
+task early(flag: Bool) -> Unit { defer note("early"); if flag { return }; print("not reached") }
+task failing() -> Int { defer note("failing"); let zero = 0; 1 / zero }
+task parked(t: Timer) -> Unit {
+  defer note("parked")
+  defer t.close()
+  wait { t.Tick => print("not reached") }
+}
+task main() -> Unit {
+  print("\\(normal())")
+  early(true)
+  let f = spawn failing()
+  wait {
+    f.Done(v) => print("done")
+    f.Error(e) => print(e.code)
+  }
+  let p = spawn parked(timer.start(100000, 0))
+  let tick = timer.start(5, 0)
+  wait { tick.Tick => {} }
+  p.cancel(); p.cancel()
+  wait {
+    p.Done => print("done")
+    p.Error(e) => print(e.code)
+  }
+}`);
+  assert.deepEqual(out, ['normal 2', 'normal 1', '7', 'early', 'failing', 'DivideByZero', 'parked', 'Cancelled']);
+});
+
+test('task results, direct task calls and suspension inside a call', async () => {
+  const out = await runSource(`
+task slow(n: Int) -> Int {
+  let t = timer.start(n, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+  n * 2
+}
+task main() -> Unit {
+  let a = spawn slow(20)
+  let b = spawn slow(1)
+  print("direct \\(1 + slow(2))")
+  let mut total = 0
+  for child in [a, b] {
+    wait {
+      child.Done(v) => { total = total + v }
+      child.Error(e) => log(e)
+    }
+  }
+  print("total \\(total)")
+}`);
+  assert.deepEqual(out, ['direct 5', 'total 42']);
+});
+
+test('run outcome: failures, stalls and exhausted sources', async () => {
+  const fails = async (src, code) => assert.rejects(runSource(src), (e) => e.code === code, code);
+  await fails('task main() -> Unit { let z = 0; print("\\(1 / z)") }', 'DivideByZero');
+  await fails('task main() -> Unit { let big = 9223372036854775807; print("\\(big + 1)") }', 'Overflow');
+  await fails(`task boom() -> Unit { let z = 0; print("\\(1 % z)") }
+task main() -> Unit { spawn boom(); }`, 'DivideByZero');
+  await fails(`task main() -> Unit {
+  let t = timer.start(1, 0)
+  wait { t.Tick => {} }
+  wait { t.Tick => {} }
+}`, 'StalledRuntime');
+  await fails(`task quick() -> Unit {}
+task main() -> Unit {
+  let q = spawn quick()
+  wait { q.Done => {} }
+  wait { q.Done => {} }
+}`, 'ExhaustedSource');
+  await fails(`task main() -> Unit {
+  let t = timer.start(50, 0)
+  t.close()
+  wait { t.Tick => {} }
+}`, 'ClosedSource');
+  // an observed child failure, or an explicitly cancelled child, does not fail the run
+  assert.deepEqual(await runSource(`task boom() -> Unit { let z = 0; print("\\(1 / z)") }
+task forever() -> Unit { let t = timer.start(100000, 0); wait { t.Tick => {} } }
+task main() -> Unit {
+  let b = spawn boom()
+  wait { b.Done => {}
+    b.Error(e) => print(e.code) }
+  let f = spawn forever()
+  f.cancel()
+}`), ['DivideByZero']);
+});
+
+test('static errors', () => {
+  const rejects = (src, pattern) => assert.throws(() => compile(src), (e) => e instanceof CompileError && pattern.test(e.message), String(pattern));
+  const main = (body) => `task main() -> Unit {\n${body}\n}`;
+  rejects('fn f() -> Unit {}', /task main/);
+  rejects(main('let x = 1\nx = 2'), /let mut/);
+  rejects(main('let x: Byte = 256'), /Byte/);
+  rejects(main('let x = 1\nlet x = 2'), /already defined/);
+  rejects(main('break'), /outside a loop/);
+  rejects(main('let x = if true { 1 } else { "s" }'), /different types/);
+  rejects(main('let o: Option<Int> = None\nmatch o { Some(v) => {} }'), /not exhaustive/);
+  rejects(main('let o: Option<Int> = None\nmatch o { _ => {}\nNone => {} }'), /never match/);
+  rejects(main('let n = 1\nmatch n { 1 => {} }'), /not exhaustive/);
+  rejects(main('let t = timer.start(1, 0)\nwait { t.Tick => {}\nt.Tick => {} }'), /twice/);
+  rejects(main('let t = timer.start(1, 0)\nwait { t.Exit(s) => {} }'), /no event kind/);
+  rejects(`fn f(t: Timer) -> Unit { wait { t.Tick => {} } }\n${main('')}`, /only allowed in a task/);
+  rejects(`task t() -> Unit {}\nfn f() -> Unit { t() }\n${main('')}`, /only allowed in a task/);
+  rejects(`task t() -> Unit {}\n${main('defer t()')}`, /defer/);
+  rejects(`enum E { A = 1 }\n${main('')}`, /@wire/);
+  rejects(`@wire enum E { A }\n${main('')}`, /explicit tag/);
+  rejects(`@wire record R { m: Map<Int, Int> }\n${main('')}`, /wire schema/);
+  rejects(`record R { next: Option<R> }\n${main('')}`, /contains itself/);
+  rejects(`fn p(s: String) -> Bool { print(s); true }\nnewtype N(String) where p\n${main('')}`, /validator/);
+  rejects(main('let x = 1 < 2 < 3'), /chained/);
+  rejects(main('let m = Map<List<Int>, Int>.new()'), /key/);
+  rejects(main('print(1)'), /does not accept/);
+});

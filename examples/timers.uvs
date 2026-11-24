@@ -1,0 +1,19 @@
+// Race a repeating interval against a deadline.
+task main() -> Unit {
+  let interval = timer.start(100, 100)
+  let deadline = timer.start(550, 0)
+  defer interval.close()
+  defer deadline.close()
+
+  let mut ticks = 0
+  loop {
+    let expired = wait {
+      interval.Tick => false
+      deadline.Tick => true
+    }
+    if expired { break }
+    ticks = ticks + 1
+    print("tick \(ticks)")
+  }
+  print("deadline after \(ticks) ticks")
+}

@@ -1,0 +1,40 @@
+// TCP echo server from the UVStack 0.1 specification.
+task main() -> Unit {
+  let listener = tcp.listen("127.0.0.1", 1337, 128)
+  defer listener.close()
+
+  wait {
+    listener.Ready => {}
+    listener.Error(err) => { log(err); return }
+  }
+  loop {
+    let peer = wait {
+      listener.Connection(client) => client
+      listener.Error(err) => { log(err); return }
+    }
+    spawn echo(peer)
+  }
+}
+
+task echo(peer: TcpStream) -> Unit {
+  defer peer.close()
+  loop {
+    let read = peer.read()
+    let bytes = wait {
+      read.Data(chunk) => chunk
+      read.Eof => break
+      read.Error(err) => { log(err); return }
+    }
+    let write = peer.write(bytes)
+    wait {
+      write.Done => {}
+      write.Error(err) => { log(err); return }
+    }
+  }
+
+  let shutdown = peer.shutdown()
+  wait {
+    shutdown.Done => {}
+    shutdown.Error(err) => { log(err) }
+  }
+}

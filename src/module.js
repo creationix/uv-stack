@@ -1,0 +1,270 @@
+// UVSB 0.1 binary module format: in-memory model, reader and writer.
+//
+// Module model:
+//   types:     raw type_defs; entry n has ID 6+n
+//              { tag: 0x10, key, flags, fields: [{ name, type }] }
+//              { tag: 0x11, key, flags, cases: [{ name, wireTag, fieldCount, payload }] }
+//              { tag: 0x12, key, flags, base, validator }
+//              { tag: 0x13, key }
+//              { tag: 0x14..0x1B, args: [typeId] }
+//   imports:   [{ kind, key, params: [typeId], result, pure }]
+//   events:    [{ key, owner, payload }]
+//   functions: [{ name, mode, params: [typeId], result, locals: [typeId], code: [instr] }]
+//   entry:     function index
+// An instruction is an array [mnemonic, ...operands]; STRING carries the
+// string itself, INT a bigint, BYTES a Uint8Array.
+
+export class FormatError extends Error {}
+
+export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x01];
+export const MODES = ['fn', 'task', 'pure'];
+export const TAG = {
+  RECORD: 0x10, ENUM: 0x11, NEWTYPE: 0x12, OPAQUE: 0x13, OPTION: 0x14, RESULT: 0x15,
+  LIST: 0x16, MAP: 0x17, SET: 0x18, TASK: 0x19, SOURCE: 0x1a, TUPLE: 0x1b,
+};
+const TAG_ARITY = { 0x14: 1, 0x15: 2, 0x16: 1, 0x17: 2, 0x18: 1, 0x19: 1, 0x1a: 1 };
+
+// Operand kinds: b byte, bool, i signed LEB, s string-pool ref, blob, u unsigned LEB,
+// vu vector of u, arms vector of (slot, event, target).
+export const OPS = {
+  UNIT: [0x00], BOOL: [0x01, 'bool'], BYTE: [0x02, 'b'], INT: [0x03, 'i'], STRING: [0x04, 's'], BYTES: [0x05, 'blob'],
+  GET: [0x06, 'u'], SET: [0x07, 'u'], DROP: [0x08], DUP: [0x09], SWAP: [0x0a],
+  IADD: [0x10], ISUB: [0x11], IMUL: [0x12], IDIV: [0x13], IREM: [0x14], ILT: [0x15], EQ: [0x16, 'u'], NOT: [0x17],
+  JMP: [0x20, 'u'], JTRUE: [0x21, 'u'], JFALSE: [0x22, 'u'],
+  RECORD: [0x23, 'u'], FIELD: [0x24, 'u', 'u'], CASE: [0x25, 'u', 'u'], SWITCH: [0x26, 'u', 'vu'],
+  REFINE: [0x27, 'u'], BASE: [0x28, 'u'], ENCODE: [0x29, 'u'], DECODE: [0x2a, 'u'],
+  ENCODE_JSON: [0x2b, 'u'], DECODE_JSON: [0x2c, 'u'],
+  CALL: [0x30, 'u'], SPAWN: [0x31, 'u'], RET: [0x32], FAIL: [0x33], DEFER: [0x34, 'b', 'u'], CANCEL: [0x35],
+  UV: [0x36, 'u'], NATIVE: [0x37, 'u'], WAIT_EVENT: [0x38, 'u', 'arms'],
+};
+const BY_CODE = new Map(Object.entries(OPS).map(([name, [code, ...kinds]]) => [code, { name, kinds }]));
+
+const I64_MIN = -(2n ** 63n), I64_MAX = 2n ** 63n - 1n;
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const enc8 = new TextEncoder();
+
+// ----------------------------------------------------------------- writer
+
+class Writer {
+  constructor() { this.a = []; }
+  byte(b) { this.a.push(b); }
+  u(n) {
+    if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new FormatError(`value ${n} is not a u32`);
+    while (n >= 0x80) { this.a.push((n % 128) | 0x80); n = Math.floor(n / 128); }
+    this.a.push(n);
+  }
+  i(v) {
+    for (;;) {
+      const b = Number(v & 0x7fn);
+      v >>= 7n;
+      if ((v === 0n && !(b & 0x40)) || (v === -1n && b & 0x40)) { this.a.push(b); return; }
+      this.a.push(b | 0x80);
+    }
+  }
+  blob(bytes) { this.u(bytes.length); for (const b of bytes) this.a.push(b); }
+  vec(items, fn) { this.u(items.length); for (const x of items) fn(x); }
+}
+
+export function encodeModule(mod) {
+  const pool = [], poolIndex = new Map();
+  const str = (s) => {
+    let i = poolIndex.get(s);
+    if (i === undefined) { i = pool.length; pool.push(s); poolIndex.set(s, i); }
+    return i;
+  };
+  const section = (fn) => { const w = new Writer(); fn(w); return w.a; };
+
+  const types = section((w) => w.vec(mod.types, (t) => {
+    w.byte(t.tag);
+    switch (t.tag) {
+      case TAG.RECORD:
+        w.u(str(t.key)); w.byte(t.flags);
+        w.vec(t.fields, (f) => { w.u(str(f.name)); w.u(f.type); });
+        break;
+      case TAG.ENUM:
+        w.u(str(t.key)); w.byte(t.flags);
+        w.vec(t.cases, (c) => { w.u(str(c.name)); w.u(c.wireTag); w.u(c.fieldCount); w.u(c.payload); });
+        break;
+      case TAG.NEWTYPE: w.u(str(t.key)); w.byte(t.flags); w.u(t.base); w.u(t.validator); break;
+      case TAG.OPAQUE: w.u(str(t.key)); break;
+      case TAG.TUPLE: w.vec(t.args, (a) => w.u(a)); break;
+      default: for (const a of t.args) w.u(a);
+    }
+  }));
+  const imports = section((w) => w.vec(mod.imports, (m) => {
+    w.byte(m.kind); w.u(str(m.key)); w.vec(m.params, (p) => w.u(p)); w.u(m.result); w.byte(m.pure);
+  }));
+  const events = section((w) => w.vec(mod.events, (e) => { w.u(str(e.key)); w.u(e.owner); w.u(e.payload); }));
+  const functions = section((w) => w.vec(mod.functions, (f) => {
+    w.u(str(f.name)); w.byte(f.mode); w.vec(f.params, (p) => w.u(p)); w.u(f.result); w.vec(f.locals, (l) => w.u(l));
+  }));
+  const bodies = section((w) => w.vec(mod.functions, (f) => w.vec(f.code, (ins) => {
+    const op = OPS[ins[0]];
+    if (!op) throw new FormatError(`unknown instruction ${ins[0]}`);
+    w.byte(op[0]);
+    op.slice(1).forEach((kind, i) => {
+      const v = ins[i + 1];
+      switch (kind) {
+        case 'b': w.byte(v); break;
+        case 'bool': w.byte(v ? 1 : 0); break;
+        case 'i': w.i(BigInt(v)); break;
+        case 's': w.u(str(v)); break;
+        case 'blob': w.blob(v); break;
+        case 'u': w.u(v); break;
+        case 'vu': w.vec(v, (x) => w.u(x)); break;
+        case 'arms': w.vec(v, (arm) => { w.u(arm[0]); w.u(arm[1]); w.u(arm[2]); }); break;
+      }
+    });
+  })));
+  const entry = section((w) => w.u(mod.entry));
+  const strings = section((w) => w.vec(pool, (s) => w.blob(enc8.encode(s)))); // after all interning
+
+  const out = new Writer();
+  for (const b of MAGIC) out.byte(b);
+  [strings, types, imports, events, functions, bodies, entry].forEach((payload, i) => {
+    out.byte(i + 1); out.u(payload.length);
+    for (const b of payload) out.a.push(b);
+  });
+  return Uint8Array.from(out.a);
+}
+
+// ----------------------------------------------------------------- reader
+
+class Reader {
+  constructor(b, p, end) { this.b = b; this.p = p; this.end = end; }
+  byte() {
+    if (this.p >= this.end) throw new FormatError('unexpected end of module');
+    return this.b[this.p++];
+  }
+  u() {
+    let v = 0;
+    for (let i = 0; ; i++) {
+      const c = this.byte();
+      if (i === 4 && c > 0x0f) throw new FormatError('u32 varint overflow');
+      v += (c & 0x7f) * 2 ** (7 * i);
+      if (!(c & 0x80)) {
+        if (i > 0 && c === 0) throw new FormatError('overlong varint');
+        return v;
+      }
+    }
+  }
+  i() {
+    let v = 0n, shift = 0n, n = 0, c;
+    do {
+      c = this.byte();
+      if (++n > 10) throw new FormatError('i64 varint overflow');
+      v |= BigInt(c & 0x7f) << shift;
+      shift += 7n;
+    } while (c & 0x80);
+    if (c & 0x40) v -= 1n << shift;
+    if (v < I64_MIN || v > I64_MAX) throw new FormatError('i64 varint overflow');
+    const w = new Writer();
+    w.i(v);
+    if (w.a.length !== n) throw new FormatError('overlong signed varint');
+    return v;
+  }
+  blob() {
+    const n = this.u();
+    if (n > this.end - this.p) throw new FormatError('blob exceeds its section');
+    this.p += n;
+    return this.b.subarray(this.p - n, this.p);
+  }
+  vec(fn) {
+    const n = this.u();
+    if (n > this.end - this.p) throw new FormatError('vector count exceeds its section');
+    const out = [];
+    for (let i = 0; i < n; i++) out.push(fn());
+    return out;
+  }
+}
+
+export function decodeModule(bytes) {
+  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.1 module');
+  const top = new Reader(bytes, 6, bytes.length);
+  const sections = [];
+  for (let id = 1; id <= 7; id++) {
+    if (top.byte() !== id) throw new FormatError(`expected section ${id}`);
+    const len = top.u();
+    if (len > top.end - top.p) throw new FormatError(`section ${id} exceeds the module`);
+    sections.push(new Reader(bytes, top.p, top.p + len));
+    top.p += len;
+  }
+  if (top.p !== bytes.length) throw new FormatError('trailing bytes after the last section');
+  const [rs, rt, ri, re, rf, rb, rent] = sections;
+  const done = (r, id) => { if (r.p !== r.end) throw new FormatError(`unconsumed bytes in section ${id}`); };
+
+  const pool = rs.vec(() => {
+    try { return utf8.decode(rs.blob()); } catch { throw new FormatError('string pool entry is not UTF-8'); }
+  });
+  done(rs, 1);
+  const str = (r, allowEmpty) => {
+    const i = r.u();
+    if (i >= pool.length) throw new FormatError('string index out of range');
+    if (!allowEmpty && pool[i] === '') throw new FormatError('names and keys must be nonempty');
+    return pool[i];
+  };
+  const flags = (r) => { const f = r.byte(); if (f > 1) throw new FormatError('invalid type flags'); return f; };
+
+  const types = rt.vec(() => {
+    const tag = rt.byte();
+    switch (tag) {
+      case TAG.RECORD: return { tag, key: str(rt), flags: flags(rt), fields: rt.vec(() => ({ name: str(rt), type: rt.u() })) };
+      case TAG.ENUM: return {
+        tag, key: str(rt), flags: flags(rt),
+        cases: rt.vec(() => ({ name: str(rt), wireTag: rt.u(), fieldCount: rt.u(), payload: rt.u() })),
+      };
+      case TAG.NEWTYPE: return { tag, key: str(rt), flags: flags(rt), base: rt.u(), validator: rt.u() };
+      case TAG.OPAQUE: return { tag, key: str(rt) };
+      case TAG.TUPLE: return { tag, args: rt.vec(() => rt.u()) };
+      default: {
+        const n = TAG_ARITY[tag];
+        if (!n) throw new FormatError(`reserved type tag 0x${tag.toString(16)}`);
+        return { tag, args: Array.from({ length: n }, () => rt.u()) };
+      }
+    }
+  });
+  done(rt, 2);
+
+  const bit = (r, what) => { const b = r.byte(); if (b > 1) throw new FormatError(`invalid ${what}`); return b; };
+  const imports = ri.vec(() => ({
+    kind: bit(ri, 'import kind'), key: str(ri), params: ri.vec(() => ri.u()), result: ri.u(), pure: bit(ri, 'purity flag'),
+  }));
+  done(ri, 3);
+  const events = re.vec(() => ({ key: str(re), owner: re.u(), payload: re.u() }));
+  done(re, 4);
+  const functions = rf.vec(() => {
+    const name = str(rf), mode = rf.byte();
+    if (mode > 2) throw new FormatError('invalid definition mode');
+    return { name, mode, params: rf.vec(() => rf.u()), result: rf.u(), locals: rf.vec(() => rf.u()), code: null };
+  });
+  done(rf, 5);
+
+  const bodies = rb.vec(() => {
+    const code = rb.vec(() => {
+      const code = rb.byte(), op = BY_CODE.get(code);
+      if (!op) throw new FormatError(`unknown opcode 0x${code.toString(16)}`);
+      const ins = [op.name];
+      for (const kind of op.kinds) {
+        switch (kind) {
+          case 'b': ins.push(rb.byte()); break;
+          case 'bool': ins.push(bit(rb, 'BOOL operand')); break;
+          case 'i': ins.push(rb.i()); break;
+          case 's': ins.push(str(rb, true)); break;
+          case 'blob': ins.push(rb.blob().slice()); break;
+          case 'u': ins.push(rb.u()); break;
+          case 'vu': ins.push(rb.vec(() => rb.u())); break;
+          case 'arms': ins.push(rb.vec(() => [rb.u(), rb.u(), rb.u()])); break;
+        }
+      }
+      return ins;
+    });
+    if (code.length === 0) throw new FormatError('a body needs at least one instruction');
+    return code;
+  });
+  done(rb, 6);
+  if (bodies.length !== functions.length) throw new FormatError('body count differs from function count');
+  functions.forEach((f, i) => { f.code = bodies[i]; });
+  const entry = rent.u();
+  done(rent, 7);
+  return { types, imports, events, functions, entry };
+}

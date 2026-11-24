@@ -1,0 +1,29 @@
+// Copy each file named on the command line to standard output.
+task copy(path: String, out: File) -> Unit {
+  let opening = fs.open(path, Read)
+  let file = wait {
+    opening.Opened(file) => file
+    opening.Error(err) => { log(err); return }
+  }
+  defer file.close()
+
+  loop {
+    let reading = file.read(65536)
+    let chunk = wait {
+      reading.Data(bytes) => bytes
+      reading.Eof => break
+      reading.Error(err) => { log(err); return }
+    }
+    let writing = out.write_all(chunk)
+    wait {
+      writing.Written => {}
+      writing.Error(err) => { log(err); return }
+    }
+  }
+}
+
+task main() -> Unit {
+  let out = fs.stdout()
+  defer out.close()
+  for path in args() { copy(path, out) }
+}

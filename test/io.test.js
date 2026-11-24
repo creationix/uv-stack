@@ -1,0 +1,260 @@
+// Host operations end to end: the worked programs and the behavioral
+// conformance cases that need real sockets, files and processes.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import dgram from 'node:dgram';
+import { once } from 'node:events';
+import { runSource, start, until, sleep, hex } from './helpers.js';
+
+const example = (name) => fs.readFileSync(new URL(`../examples/${name}.uvs`, import.meta.url), 'utf8');
+const swap = (text, from, to) => { assert.ok(text.includes(from), `example no longer contains ${from}`); return text.replace(from, to); };
+
+test('TCP echo: an idle client does not block a busy one', async () => {
+  // The spec program, bound to an ephemeral port that it reports.
+  let src = swap(example('tcp-echo'), '1337', '0');
+  src = swap(src, 'listener.Ready => {}', 'listener.Ready(port) => print("\\(port)")');
+  const { rt, out, done } = start(src);
+  const port = +(await until(() => out[0], 'listening port'));
+
+  const idle = net.connect({ port, host: '127.0.0.1' });
+  await once(idle, 'connect');
+  const busy = net.connect({ port, host: '127.0.0.1', allowHalfOpen: true });
+  const payload = Buffer.from([0, 255, 65, 10, 13, 0, 128, 200]);
+  const chunks = [];
+  busy.on('data', (c) => chunks.push(c));
+  busy.end(payload); // send binary data, then half-close
+  await once(busy, 'end');
+  assert.deepEqual(Buffer.concat(chunks), payload);
+
+  const big = Buffer.alloc(300_000, 7);
+  let got = 0;
+  idle.on('data', (c) => { got += c.length; });
+  idle.write(big);
+  await until(() => got === big.length, 'independent echo');
+  idle.destroy();
+  rt.stop();
+  await done;
+});
+
+test('UDP publish/subscribe conformance', async () => {
+  let src = swap(example('udp-pubsub'), '9000', '0');
+  src = swap(src, 'defer socket.close()', 'defer socket.close()\n  print("\\(udp.local(socket).port)")');
+  const { rt, out, err, done } = start(src);
+  const port = +(await until(() => out[0], 'bound port'));
+
+  const client = async () => {
+    const sock = dgram.createSocket('udp4');
+    sock.bind(0, '127.0.0.1');
+    await once(sock, 'listening');
+    const inbox = [];
+    sock.on('message', (m) => inbox.push(m.toString('hex')));
+    return { inbox, send: (h) => new Promise((r) => sock.send(Buffer.from(hex(h)), port, '127.0.0.1', r)), close: () => sock.close() };
+  };
+  const [a, b, c] = [await client(), await client(), await client()];
+  const SUB = '01 03 61 2e 62', UNSUB = '03 03 61 2e 62', PUB = '02 03 61 2e 62 03 00 ff 41', MSG = '0103612e620300ff41';
+
+  await a.send(SUB); await a.send(SUB); await b.send(SUB);
+  await c.send(PUB);
+  await until(() => a.inbox.length && b.inbox.length, 'first delivery');
+  await sleep(30);
+  assert.deepEqual([a.inbox, b.inbox, c.inbox], [[MSG], [MSG], []], 'one message each for A and B, none for C');
+
+  // Malformed packets are discarded and cannot change membership.
+  await c.send('01 03 61 2e 62 00');  // trailing bytes
+  await c.send('04 03 61 2e 62');     // unknown command tag
+  await c.send('01 00');              // topic rejected by the predicate
+  await c.send('01 03 61');           // truncated
+  await a.send(UNSUB);
+  await c.send(PUB);
+  await until(() => b.inbox.length === 2, 'second delivery');
+  await sleep(30);
+  assert.deepEqual([a.inbox.length, b.inbox.length, c.inbox.length], [1, 2, 0], 'after A unsubscribes only B receives');
+
+  for (const x of [a, b, c]) x.close();
+  rt.stop();
+  await done;
+  assert.deepEqual(err, []);
+});
+
+test('TCP client: connect, write, read back, connection errors', async () => {
+  const server = net.createServer((sock) => sock.on('data', (d) => sock.end(d.toString().toUpperCase())));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const src = (port) => `
+task main() -> Unit {
+  let connecting = tcp.connect(endpoint.parse("127.0.0.1", ${port}))
+  let peer = wait {
+    connecting.Done(stream) => stream
+    connecting.Error(e) => { print("connect failed: \\(e.code)"); return }
+  }
+  defer peer.close()
+  let sent = peer.write(b"shout")
+  wait { sent.Done => {}
+    sent.Error(e) => log(e) }
+  loop {
+    let read = peer.read()
+    wait {
+      read.Data(chunk) => match String.from_utf8(chunk) { Some(s) => print(s)
+        None => print("binary") }
+      read.Eof => break
+      read.Error(e) => { log(e); break }
+    }
+  }
+  let closed = peer.released()
+  peer.close()
+  wait { closed.Done => print("released")
+    closed.Error(e) => log(e) }
+}`;
+  assert.deepEqual(await runSource(src(server.address().port)), ['SHOUT', 'released']);
+  const port = server.address().port;
+  server.close();
+  await once(server, 'close');
+  assert.deepEqual(await runSource(src(port)), ['connect failed: ECONNREFUSED']);
+});
+
+test('files: write, close, reopen, read to EOF, missing file', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-'));
+  const file = path.join(dir, 'note.txt');
+  const out = await runSource(`
+task open(path: String, mode: OpenMode) -> Option<File> {
+  let opening = fs.open(path, mode)
+  wait {
+    opening.Opened(file) => Some(file)
+    opening.Error(e) => { print("open failed: \\(e.code)"); None }
+  }
+}
+task write(path: String, mode: OpenMode, text: Bytes) -> Unit {
+  match open(path, mode) {
+    None => {}
+    Some(file) => {
+      let writing = file.write_all(text)
+      wait { writing.Written(n) => print("wrote \\(n)")
+        writing.Error(e) => log(e) }
+      let closing = fs.close(file)
+      wait { closing.Closed => {}
+        closing.Error(e) => log(e) }
+    }
+  }
+}
+task main() -> Unit {
+  let path = match args().get(0) { Some(p) => p
+    None => return }
+  write(path, CreateTruncate, b"hello ")
+  write(path, OpenMode.CreateAppend, b"files")
+  match open(path, Read) {
+    None => {}
+    Some(file) => {
+      defer file.close()
+      let mut parts: List<Bytes> = []
+      loop {
+        let reading = file.read(4)
+        wait {
+          reading.Data(chunk) => { parts = [Bytes.concat(parts), chunk] }
+          reading.Eof => break
+          reading.Error(e) => { log(e); break }
+        }
+      }
+      match String.from_utf8(Bytes.concat(parts)) { Some(s) => print(s)
+        None => print("not text") }
+    }
+  }
+  open("\\(path).missing", Read);
+}`, { args: [file] });
+  assert.deepEqual(out, ['wrote 6', 'wrote 5', 'hello files', 'open failed: ENOENT']);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'hello files');
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('processes: stdin, stdout, exit status, signals, spawn failure', { skip: process.platform === 'win32' }, async () => {
+  const out = await runSource(`
+task drain(pipe: ReadStream) -> Bytes {
+  let mut parts: List<Bytes> = []
+  loop {
+    let read = pipe.read()
+    wait {
+      read.Data(chunk) => { parts = [Bytes.concat(parts), chunk] }
+      read.Eof => break
+      read.Error(e) => { log(e); break }
+    }
+  }
+  Bytes.concat(parts)
+}
+task report(child: Child) -> Unit {
+  wait {
+    child.Exit(status) => match status {
+      Exited(code) => print("exited \\(code)")
+      Signaled(name) => print("signaled \\(name)")
+    }
+    child.Error(e) => print("spawn failed: \\(e.code)")
+  }
+}
+task main() -> Unit {
+  let cat = process.spawn("cat", [])
+  let input = cat.end_input(b"through the pipe")
+  wait { input.Finished => {}
+    input.Error(e) => log(e) }
+  match String.from_utf8(drain(cat.stdout())) { Some(s) => print(s)
+    None => {} }
+  report(cat)
+
+  let sleeper = process.spawn("sleep", ["30"])
+  sleeper.kill("SIGTERM")
+  report(sleeper)
+  report(process.spawn("sh", ["-c", "exit 3"]))
+  report(process.spawn("/definitely/not/a/program", []))
+}`);
+  assert.deepEqual(out, ['through the pipe', 'exited 0', 'signaled SIGTERM', 'exited 3', 'spawn failed: ENOENT']);
+});
+
+test('a consumed exit arm may stay in the table while a pipe drains', { skip: process.platform === 'win32' }, async () => {
+  // The parent exits at once; a descendant keeps its stderr open and writes later.
+  const out = await runSource(`
+task main() -> Unit {
+  let child = process.spawn("sh", ["-c", "(sleep 0.2; echo late >&2) & exit 3"])
+  let pipe = child.stderr()
+  let mut open = true
+  loop {
+    if !open { break }
+    let read = pipe.read()
+    wait {
+      child.Exit(status) => match status {
+        Exited(code) => print("exit \\(code)")
+        Signaled(name) => print(name)
+      }
+      child.Error(e) => log(e)
+      read.Data(bytes) => match String.from_utf8(bytes) { Some(s) => print(s)
+        None => {} }
+      read.Eof => { open = false }
+      read.Error(e) => { log(e); open = false }
+    }
+  }
+  print("drained")
+}`);
+  assert.deepEqual([...out].sort(), ['drained', 'exit 3', 'late\n'].sort());
+  assert.equal(out[out.length - 1], 'drained');
+});
+
+test('repeating timers coalesce and can be re-armed', async () => {
+  const out = await runSource(`
+task main() -> Unit {
+  let ticker = timer.start(1, 2)
+  defer ticker.close()
+  let pause = timer.start(30, 0)
+  wait { pause.Tick => {} }
+  let mut n = 0
+  loop {
+    wait { ticker.Tick => { n = n + 1 } }
+    if n == 3 { break }
+  }
+  ticker.set_repeat(0)
+  pause.set_repeat(5)
+  pause.again()
+  wait { pause.Tick => print("re-armed after \\(n) ticks") }
+  pause.close()
+}`);
+  assert.deepEqual(out, ['re-armed after 3 ticks']);
+});

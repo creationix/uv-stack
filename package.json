@@ -1,0 +1,13 @@
+{
+  "name": "uv-stack",
+  "version": "0.1.0",
+  "description": "UVStack: a statically typed language and stack bytecode for event-driven programs on a libuv loop",
+  "type": "module",
+  "author": "Tim Caswell <tim@creationix.com>",
+  "repository": "github:creationix/uv-stack",
+  "engines": { "node": ">=20" },
+  "bin": { "uvstack": "bin/uvstack.js" },
+  "exports": { ".": "./src/index.js" },
+  "files": ["bin", "src", "docs", "examples"],
+  "scripts": { "test": "node --test test/*.test.js" }
+}
