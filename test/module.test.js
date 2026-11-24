@@ -2,12 +2,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assemble, disassemble, encodeModule, decodeModule, verify, compile, FormatError, VerifyError } from '../src/index.js';
-import { hex, runSource } from './helpers.js';
+import { hex, runSource, NATIVE, nativeSync, moduleFile } from './helpers.js';
 
 const MINIMAL = hex(`55 56 53 42 00 01  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00  04 01 00
   05 06 01 00 01 00 00 00  06 04 01 02 00 32  07 01 00`);
 const asm = (body, meta = '') => `.module 0.1\n${meta}\n${body}\n.entry main`;
-const check = (text) => verify(decodeModule(encodeModule(assemble(text))));
+/** Verify with the VM under test; the native VM reports failures through its exit status. */
+function checkBytes(bytes) {
+  if (!NATIVE) return verify(decodeModule(bytes));
+  const r = nativeSync(['--check', moduleFile(bytes)]);
+  if (r.status === 0) return null;
+  if (r.status !== 1) throw new Error(`uvstack-vm crashed: ${r.stderr}`);
+  throw new (r.stderr.includes('invalid module') ? FormatError : VerifyError)(r.stderr.trim());
+}
+const check = (text) => checkBytes(encodeModule(assemble(text)));
 
 test('minimal module from the specification', () => {
   const mod = decodeModule(MINIMAL);
@@ -35,9 +43,12 @@ test('malformed binaries are rejected', () => {
     mutate((b) => { b[9] = 5; }),                                  // string length past the section
   ];
   for (const b of bad) assert.throws(() => decodeModule(b), FormatError);
+  for (const b of bad) assert.throws(() => checkBytes(b), FormatError);
+  checkBytes(MINIMAL);
   // a reserved type tag
   const withType = Uint8Array.from([...MINIMAL.slice(0, 14), 0x02, 0x02, 0x01, 0x1c, ...MINIMAL.slice(17)]);
   assert.throws(() => decodeModule(withType), /reserved type tag/);
+  assert.throws(() => checkBytes(withType), /reserved type tag/);
 });
 
 test('named wait tables expand to GETs plus a numbered wait', () => {
@@ -69,7 +80,7 @@ save:
   const mod = assemble(text);
   const code = mod.functions[0].code;
   assert.deepEqual(code.slice(8, 11), [['GET', 0], ['GET', 1], ['WAIT_EVENT', 2, [[0, 0, 11], [1, 0, 14]]]]);
-  verify(mod);
+  checkBytes(encodeModule(mod));
   const numbered = text.replace(/WAIT_EVENT \[[^\]]*\]/, 'GET interval\n GET deadline\n WAIT_EVENT 0:TIMER.TICK:tick 1:TIMER.TICK:expired_tick');
   assert.deepEqual(assemble(numbered).functions[0].code, code);
   assert.deepEqual(assemble(disassemble(mod)), mod);
@@ -113,7 +124,7 @@ test('compiled worked programs verify and survive an assembly round trip', async
   const fs = await import('node:fs');
   for (const name of ['tcp-echo', 'udp-pubsub']) {
     const bytes = encodeModule(compile(fs.readFileSync(new URL(`../examples/${name}.uvs`, import.meta.url), 'utf8')));
-    verify(decodeModule(bytes));
+    checkBytes(bytes);
     assert.deepEqual(encodeModule(assemble(disassemble(decodeModule(bytes)))), bytes, name);
   }
 });

@@ -1,2 +1,5 @@
 node_modules/
 *.uvsb
+native/.zig-cache/
+native/zig-out/
+native/zig-pkg/

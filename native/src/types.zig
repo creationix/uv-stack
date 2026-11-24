@@ -1,0 +1,260 @@
+//! Resolved type descriptions. Every type is interned in a `Store`, so two
+//! types are the same exactly when their pointers are equal.
+const std = @import("std");
+const util = @import("util.zig");
+
+pub const Kind = enum { unit, boolean, byte, int, string, bytes, record, enumeration, newtype, handle, option, result, list, map, set, task, source, tuple, variable };
+
+pub const Case = struct {
+    name: []const u8,
+    tag: u32,
+    fields: []const *const Ty,
+    payload: *const Ty,
+};
+
+pub const Ty = struct {
+    kind: Kind,
+    /// Canonical signature; nominal types use their stable key.
+    sig: []const u8,
+    wire: bool = false,
+    a: ?*const Ty = null,
+    b: ?*const Ty = null,
+    /// Tuple items or record field types.
+    items: []const *const Ty = &.{},
+    /// Record field names.
+    names: []const []const u8 = &.{},
+    /// Cases of an enum; synthesized for Option and Result.
+    cases: []const Case = &.{},
+    /// Function index of a newtype's validator.
+    validator: u32 = 0,
+
+    pub fn isPrim(self: *const Ty) bool {
+        return @backingInt(self.kind) <= @backingInt(Kind.bytes);
+    }
+    pub fn isSum(self: *const Ty) bool {
+        return self.kind == .enumeration or self.kind == .option or self.kind == .result;
+    }
+    pub fn isAggregate(self: *const Ty) bool {
+        return self.kind == .record or self.kind == .tuple;
+    }
+};
+
+pub const unit_t: Ty = .{ .kind = .unit, .sig = "Unit" };
+pub const bool_t: Ty = .{ .kind = .boolean, .sig = "Bool" };
+pub const byte_t: Ty = .{ .kind = .byte, .sig = "Byte" };
+pub const int_t: Ty = .{ .kind = .int, .sig = "Int" };
+pub const string_t: Ty = .{ .kind = .string, .sig = "String" };
+pub const bytes_t: Ty = .{ .kind = .bytes, .sig = "Bytes" };
+pub const prims = [6]*const Ty{ &unit_t, &bool_t, &byte_t, &int_t, &string_t, &bytes_t };
+
+/// Bindings of the catalog's pattern variables $T, $K, $V and $E.
+pub const Binds = struct {
+    slots: [4]?*const Ty = .{ null, null, null, null },
+
+    fn index(name: []const u8) usize {
+        return switch (name[1]) {
+            'T' => 0,
+            'K' => 1,
+            'V' => 2,
+            else => 3,
+        };
+    }
+    pub fn get(self: *const Binds, letter: u8) *const Ty {
+        return self.slots[index(&.{ '$', letter })].?;
+    }
+};
+
+pub fn hasChildWhere(ty: *const Ty, comptime pred: fn (*const Ty) bool, comptime all: bool) bool {
+    if (ty.a) |a| if (pred(a) != all) return !all;
+    if (ty.b) |b| if (pred(b) != all) return !all;
+    for (ty.items) |t| if (pred(t) != all) return !all;
+    if (ty.kind == .enumeration) for (ty.cases) |c| for (c.fields) |t| if (pred(t) != all) return !all;
+    return all;
+}
+
+pub fn isWire(ty: *const Ty) bool {
+    return switch (ty.kind) {
+        .unit, .boolean, .byte, .int, .string, .bytes => true,
+        .option, .result, .list, .tuple => hasChildWhere(ty, isWire, true),
+        .record, .enumeration, .newtype => ty.wire and hasChildWhere(ty, isWire, true),
+        else => false,
+    };
+}
+pub fn isHashable(ty: *const Ty) bool {
+    return switch (ty.kind) {
+        .unit, .boolean, .byte, .int, .string, .bytes => true,
+        .option, .result, .tuple, .record, .enumeration, .newtype => hasChildWhere(ty, isHashable, true),
+        else => false,
+    };
+}
+/// True when a value of this type can hold a handle, task, source or mutable collection.
+pub fn hasRef(ty: *const Ty) bool {
+    return switch (ty.kind) {
+        .map, .set, .task, .source, .handle => true,
+        else => hasChildWhere(ty, hasRef, false),
+    };
+}
+
+/// Do two nominal declarations have the same key, flags and layout?
+pub fn sameLayout(x: *const Ty, y: *const Ty) bool {
+    if (x.kind != y.kind or x.wire != y.wire or !std.mem.eql(u8, x.sig, y.sig)) return false;
+    if (x.a != y.a or x.items.len != y.items.len or x.cases.len != y.cases.len) return false;
+    for (x.items, y.items) |p, q| if (p != q) return false;
+    if (x.kind == .record) for (x.names, y.names) |p, q| if (!std.mem.eql(u8, p, q)) return false;
+    for (x.cases, y.cases) |p, q| {
+        if (p.tag != q.tag or p.payload != q.payload or p.fields.len != q.fields.len or !std.mem.eql(u8, p.name, q.name)) return false;
+    }
+    return true;
+}
+
+pub const Store = struct {
+    by_sig: std.StringHashMapUnmanaged(*const Ty) = .empty,
+
+    pub fn init() Store {
+        var s: Store = .{};
+        for (prims) |p| s.by_sig.put(util.gpa, p.sig, p) catch util.oom();
+        return s;
+    }
+
+    pub fn find(self: *const Store, sig: []const u8) ?*const Ty {
+        return self.by_sig.get(sig);
+    }
+
+    fn intern(self: *Store, ty: Ty) *const Ty {
+        if (self.by_sig.get(ty.sig)) |known| return known;
+        const p = util.create(Ty);
+        p.* = ty;
+        self.by_sig.put(util.gpa, p.sig, p) catch util.oom();
+        return p;
+    }
+
+    /// Register a nominal type; null when its key is already taken.
+    pub fn nominal(self: *Store, ty: Ty) ?*const Ty {
+        if (self.by_sig.contains(ty.sig)) return null;
+        return self.intern(ty);
+    }
+
+    pub fn payloadOf(self: *Store, fields: []const *const Ty) *const Ty {
+        return switch (fields.len) {
+            0 => &unit_t,
+            1 => fields[0],
+            else => self.tuple(fields),
+        };
+    }
+
+    pub fn tuple(self: *Store, items: []const *const Ty) *const Ty {
+        var sig: util.Vec(u8) = .{};
+        sig.push('(');
+        for (items, 0..) |t, i| {
+            if (i > 0) sig.push(',');
+            sig.pushSlice(t.sig);
+        }
+        sig.push(')');
+        if (self.by_sig.get(sig.slice())) |known| {
+            sig.deinit();
+            return known;
+        }
+        return self.intern(.{ .kind = .tuple, .sig = sig.toOwned(), .items = util.dupe(*const Ty, items) });
+    }
+
+    pub fn generic(self: *Store, kind: Kind, a: *const Ty, b: ?*const Ty) *const Ty {
+        const name = switch (kind) {
+            .option => "Option",
+            .result => "Result",
+            .list => "List",
+            .map => "Map",
+            .set => "Set",
+            .task => "Task",
+            .source => "Source",
+            else => unreachable,
+        };
+        const sig = if (b) |bb| util.fmt("{s}<{s},{s}>", .{ name, a.sig, bb.sig }) else util.fmt("{s}<{s}>", .{ name, a.sig });
+        if (self.by_sig.get(sig)) |known| {
+            util.gpa.free(sig);
+            return known;
+        }
+        var ty: Ty = .{ .kind = kind, .sig = sig, .a = a, .b = b };
+        if (kind == .option) {
+            const cases = util.alloc(Case, 2);
+            cases[0] = .{ .name = "None", .tag = 0, .fields = &.{}, .payload = &unit_t };
+            cases[1] = .{ .name = "Some", .tag = 1, .fields = util.dupe(*const Ty, &.{a}), .payload = a };
+            ty.cases = cases;
+        } else if (kind == .result) {
+            const cases = util.alloc(Case, 2);
+            cases[0] = .{ .name = "Ok", .tag = 0, .fields = util.dupe(*const Ty, &.{a}), .payload = a };
+            cases[1] = .{ .name = "Err", .tag = 1, .fields = util.dupe(*const Ty, &.{b.?}), .payload = b.? };
+            ty.cases = cases;
+        }
+        return self.intern(ty);
+    }
+
+    pub fn option(self: *Store, a: *const Ty) *const Ty {
+        return self.generic(.option, a, null);
+    }
+
+    fn kindOfGeneric(name: []const u8) ?Kind {
+        const table = .{ .{ "Option", Kind.option }, .{ "Result", Kind.result }, .{ "List", Kind.list }, .{ "Map", Kind.map }, .{ "Set", Kind.set }, .{ "Task", Kind.task }, .{ "Source", Kind.source } };
+        inline for (table) |row| if (std.mem.eql(u8, name, row[0])) return row[1];
+        return null;
+    }
+
+    /// Parse a signature such as `Option<(Bytes,Bytes)>`, `List<$T>` or `uv.Timer`.
+    /// Used for the built-in catalog, so malformed text is a programming error.
+    pub fn parse(self: *Store, text: []const u8) *const Ty {
+        var pos: usize = 0;
+        const ty = self.parseAt(text, &pos);
+        std.debug.assert(pos == text.len);
+        return ty;
+    }
+
+    fn parseAt(self: *Store, text: []const u8, pos: *usize) *const Ty {
+        if (text[pos.*] == '(') {
+            var items: util.Vec(*const Ty) = .{};
+            defer items.deinit();
+            while (text[pos.*] != ')') {
+                pos.* += 1; // '(' or ','
+                items.push(self.parseAt(text, pos));
+            }
+            pos.* += 1;
+            return self.tuple(items.slice());
+        }
+        const start = pos.*;
+        while (pos.* < text.len and std.mem.indexOfScalar(u8, "<>(),", text[pos.*]) == null) pos.* += 1;
+        const name = text[start..pos.*];
+        if (name[0] == '$') return self.intern(.{ .kind = .variable, .sig = name });
+        if (kindOfGeneric(name)) |kind| {
+            pos.* += 1; // '<'
+            const a = self.parseAt(text, pos);
+            var b: ?*const Ty = null;
+            if (text[pos.*] == ',') {
+                pos.* += 1;
+                b = self.parseAt(text, pos);
+            }
+            pos.* += 1; // '>'
+            return self.generic(kind, a, b);
+        }
+        return self.by_sig.get(name) orelse std.debug.panic("unknown type {s} in catalog signature {s}", .{ name, text });
+    }
+
+    /// Match a pattern (which may contain variables) against a concrete type.
+    pub fn unify(pat: *const Ty, ty: *const Ty, binds: *Binds) bool {
+        if (pat.kind == .variable) {
+            const slot = &binds.slots[Binds.index(pat.sig)];
+            if (slot.*) |bound| return bound == ty;
+            slot.* = ty;
+            return true;
+        }
+        if (pat == ty) return true;
+        if (pat.kind != ty.kind) return false;
+        switch (pat.kind) {
+            .option, .list, .set, .task, .source => return unify(pat.a.?, ty.a.?, binds),
+            .result, .map => return unify(pat.a.?, ty.a.?, binds) and unify(pat.b.?, ty.b.?, binds),
+            .tuple => {
+                if (pat.items.len != ty.items.len) return false;
+                for (pat.items, ty.items) |p, t| if (!unify(p, t, binds)) return false;
+                return true;
+            },
+            else => return false,
+        }
+    }
+};

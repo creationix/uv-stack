@@ -234,7 +234,8 @@ task main() -> Unit {
   }
   print("drained")
 }`);
-  assert.deepEqual([...out].sort(), ['drained', 'exit 3', 'late\n'].sort());
+  // "late\n" is printed with its own newline, so it shows up as "late" plus an empty line
+  assert.deepEqual([...out].sort(), ['', 'drained', 'exit 3', 'late'].sort());
   assert.equal(out[out.length - 1], 'drained');
 });
 

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compile, encodeModule, Runtime, Source, std, CompileError } from '../src/index.js';
-import { runSource, start, sleep, until } from './helpers.js';
+import { runSource, sleep, until, NATIVE } from './helpers.js';
 
 test('expressions, control flow and collections', async () => {
   const out = await runSource(`
@@ -133,7 +133,7 @@ task main() -> Unit {
   assert.deepEqual(out, ['true false']);
 });
 
-test('a wait only consumes the listed (source, kind) pairs', async () => {
+test('a wait only consumes the listed (source, kind) pairs', { skip: NATIVE && 'uses a JavaScript extension operation' }, async () => {
   // Extension operation handing the test direct control over two read sources.
   const sources = [];
   const catalog = [...std.CATALOG, { kind: 1, key: 'test.source', params: [], result: std.parseSig('Source<uv.ReadEvent>'), pure: false }];

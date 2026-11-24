@@ -12,25 +12,37 @@ let chunk = wait {
 }
 ```
 
-This repository is a reference implementation of the [UVStack 0.1 specification](docs/UVStack-0.1.md)
-in plain JavaScript on Node.js, with no dependencies. Node's own libuv loop is the host.
+This repository implements the [UVStack 0.1 specification](docs/UVStack-0.1.md) in two halves that meet
+at the UVSB binary module format:
+
+* **Tooling in JavaScript** (`src/`, no dependencies): the source compiler, the assembler and
+  disassembler, and the module writer.
+* **The VM in Zig** (`native/`): `uvstack-vm` loads a `.uvsb` module, verifies and links it, and runs it
+  directly on libuv, which it builds from source.
 
 | Layer | Where | What it does |
 |---|---|---|
 | Source compiler | `src/compiler/` | Lexer, parser, type and effect checking, lowering to typed stack code |
 | Assembler | `src/asm.js` | Text assembly with labels and named wait tables, plus a disassembler |
-| Binary format | `src/module.js` | UVSB 0.1 reader and writer |
-| Verifier and linker | `src/verify.js`, `src/std.js` | Declaration checks, import and event linking, forward-worklist body verification |
-| VM | `src/vm.js`, `src/source.js` | Interpreter, source-specific waits, tasks, `defer`, cancellation, stall detection |
-| Host | `src/host.js`, `src/corelib.js` | Timers, TCP, UDP, files, processes and the `core.*` library |
-| Codecs | `src/wire.js`, `src/json.js` | Canonical binary and JSON ADT encodings, usable without a loop |
+| Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.1 writer and readers |
+| Verifier and linker | `native/src/verify.zig`, `catalog.zig` | Declaration checks, import and event linking, forward-worklist body verification |
+| VM | `native/src/vm.zig` | Interpreter, source-specific waits, tasks, `defer`, cancellation, stall detection, garbage collector |
+| Host | `native/src/host.zig`, `corelib.zig` | Timers, TCP, UDP, files and processes on libuv, and the `core.*` library |
+| Codecs | `native/src/wire.zig`, `json.zig` | Canonical binary and JSON ADT encodings |
+
+The JavaScript side also keeps a complete reference VM (`src/vm.js`, `src/verify.js`, `src/host.js`,
+`src/wire.js`, `src/json.js`). It runs the same test suite, serves as the oracle for differential tests
+of the native codecs, and is what `uvstack run` falls back to when the native VM has not been built.
 
 ## Try it
 
-Requires Node.js 20 or newer.
+Requires Node.js 20 or newer, and Zig 0.17 for the native VM. libuv is fetched and compiled by
+`zig build`; Linux and macOS are supported.
 
 ```sh
-npm test                                        # spec vectors and conformance cases
+npm run build:native                            # zig build -Doptimize=ReleaseSafe in native/
+npm test                                        # the suite on the JavaScript reference VM
+npm run test:native                             # the same suite on uvstack-vm, plus differential codec tests
 node bin/uvstack.js run examples/timers.uvs
 node bin/uvstack.js run examples/tcp-echo.uvs   # then: nc 127.0.0.1 1337
 node bin/uvstack.js run examples/udp-pubsub.uvs # UDP server on 127.0.0.1:9000
@@ -38,16 +50,24 @@ node bin/uvstack.js run examples/cat.uvs README.md
 ```
 
 ```text
-uvstack run <file> [args...]        run .uvs source, .uva assembly or .uvsb bytecode
-uvstack build <file> [-o out.uvsb]  compile or assemble to a verified module
-uvstack dis <file>                  print a module as assembly
-uvstack check <file>                compile or decode, then verify
+uvstack run [--js|--native] <file> [args...]   run .uvs source, .uva assembly or .uvsb bytecode
+uvstack build <file> [-o out.uvsb]             compile or assemble to a verified module
+uvstack dis <file>                             print a module as assembly
+uvstack check <file>                           compile or decode, then verify
+
+uvstack-vm <module.uvsb> [args...]             verify and run a module (the native VM itself)
+uvstack-vm --check <module.uvsb>               verify without running
 ```
+
+`uvstack run` compiles in Node and executes on `uvstack-vm` when it is built, passing stdio and signals
+through. SIGINT and SIGTERM cancel every task, so deferred cleanup runs before the VM exits.
 
 `examples/tcp-echo.uvs` and `examples/udp-pubsub.uvs` are the worked programs from the specification,
 unmodified.
 
 ## Library use
+
+The tooling and the reference VM are importable:
 
 ```js
 import { compile, encodeModule, run } from 'uv-stack';
@@ -58,7 +78,7 @@ task main() -> Unit {
   defer t.close()
   wait { t.Tick => print("done") }
 }`));
-await run(bytes, { args: [] });   // verifies, links, then runs the entry task
+await run(bytes, { args: [] });   // reference VM: verifies, links, then runs the entry task
 ```
 
 The codecs work on their own. Types are described with the constructors in `src/types.js`:
@@ -76,7 +96,7 @@ decode(Command, bytes, (ty, s) => /^[\w.-]+$/.test(s));  // Result<Command, Deco
 ```
 
 Extension operations are linked by signature. Pass extra catalog entries to `compile` and to the
-runtime together with a provider; `test/vm.test.js` has a small example (`test.source`).
+JavaScript runtime together with a provider; `test/vm.test.js` has a small example (`test.source`).
 
 ## What is covered
 
@@ -87,16 +107,31 @@ runtime together with a provider; `test/vm.test.js` has a small example (`test.s
 * Deferred cleanup on return, early return, failure and cancellation, with unobserved child failures
   failing the run and a stalled-runtime diagnostic when nothing can wake a parked task.
 
+## Native VM notes
+
+* Values: scalars are inline; strings, bytes, aggregates, variants, maps, sources, tasks and handles are
+  heap objects under a mark-and-sweep collector that runs between task dispatches. Requests in flight
+  pin their source and their buffer, so a write buffer stays alive even if the guest drops it.
+  `UVSTACK_GC_STRESS=1` collects before every scheduler turn.
+* Types are interned, so type equality in the verifier and linker is pointer equality.
+* Reads follow the credit contract directly: `uv_read_start`, one chunk, `uv_read_stop`.
+* `Datagram.truncated` reflects `UV_UDP_PARTIAL`, UDP bind failures trap synchronously, and
+  `fs.stdout()` is a real `dup` of descriptor 1.
+* File operations on one handle are queued so they reach the thread pool in submission order.
+
 ## Host notes and known gaps
 
 * Published limits: stream chunks up to 64 KiB, `fs.read` up to 1 MiB, accepted-connection queue of
   `min(backlog, 1024)`, UDP receive queue of 1024 datagrams or 4 MiB per socket, 5,000,000 instructions
   per refinement validation.
-* Node does not report UDP truncation, so `Datagram.truncated` is always false.
-* `fs.stdout()` wraps descriptor 1 directly instead of duplicating it. Closing the handle leaves
-  standard output open, as the contract requires.
+* The native VM builds for Linux and macOS. Windows needs the libuv Windows source list in
+  `native/build.zig` and has not been tried.
+* The native VM has no extension-operation API yet; only the JavaScript reference VM can link extra
+  providers.
+* The JavaScript reference VM runs on Node's streams, so there `Datagram.truncated` is always false and
+  `fs.stdout()` wraps descriptor 1 directly.
 * The facilities listed under "Other libuv facilities" (DNS, signals, fs events, TTYs and so on) are
-  not provided. They can be added as extension operations.
+  not provided.
 * The legacy prototype `.uvm` assembly is not supported.
 * The compiler's validator-purity checks are conservative but not complete. The verifier enforces the
   bytecode rules for pure functions in every case.

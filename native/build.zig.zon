@@ -1,0 +1,13 @@
+.{
+    .name = .uvstack,
+    .version = "0.1.0",
+    .fingerprint = 0x79cd4259ab0bc724,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .libuv = .{
+            .url = "git+https://github.com/libuv/libuv?ref=v1.53.0#840404ce8ba7cc0204be52389a6cfff9f2c90fb6",
+            .hash = "N-V-__8AAJDFRwBAOnHfjLo8JKU56CoS83XDbuaNIxTM_WXo",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

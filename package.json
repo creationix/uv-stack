@@ -9,5 +9,9 @@
   "bin": { "uvstack": "bin/uvstack.js" },
   "exports": { ".": "./src/index.js" },
   "files": ["bin", "src", "docs", "examples"],
-  "scripts": { "test": "node --test test/*.test.js" }
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "build:native": "cd native && zig build -Doptimize=ReleaseSafe",
+    "test:native": "UVSTACK_VM=native node --test test/*.test.js"
+  }
 }

@@ -1,0 +1,960 @@
+//! Core host operations on libuv: timers, TCP, UDP, files and child
+//! processes, plus the handle lifecycle they share.
+//!
+//! Published limits: stream chunks up to 64 KiB; fs.read up to 1 MiB;
+//! accepted-connection queue min(backlog, 1024); UDP receive queue of 1024
+//! datagrams or 4 MiB per socket.
+const std = @import("std");
+const uv = @import("uv");
+const util = @import("util.zig");
+const value = @import("value.zig");
+const verify = @import("verify.zig");
+const vm = @import("vm.zig");
+const Value = value.Value;
+const Obj = value.Obj;
+const Runtime = vm.Runtime;
+const Source = vm.Source;
+const Trap = vm.Trap;
+
+const chunk = 65536;
+const fs_read_max = 1 << 20;
+const accept_max = 1024;
+const udp_queue = 1024;
+const udp_bytes = 4 << 20;
+const timer_max = std.math.maxInt(i32);
+
+// ---------------------------------------------------------------- utilities
+
+fn newUv(comptime T: type) *T {
+    const p = std.c.malloc(@sizeOf(T)) orelse util.oom();
+    return @ptrCast(@alignCast(p));
+}
+fn freeUv(p: anytype) void {
+    std.c.free(@ptrCast(p));
+}
+fn onClosedFree(h: [*c]uv.uv_handle_t) callconv(.c) void {
+    freeUv(h);
+}
+
+fn errName(code: anytype) []const u8 {
+    return std.mem.span(uv.uv_err_name(@intCast(code)));
+}
+fn errorValue(rt: *Runtime, code: anytype) Value {
+    const c: c_int = @intCast(code);
+    return rt.heap.errorValue(errName(c), std.mem.span(uv.uv_strerror(c)), c);
+}
+fn invalid(rt: *Runtime, comptime f: []const u8, args: anytype) Trap {
+    return rt.trap("InvalidArgument", f, args);
+}
+fn range(rt: *Runtime, v: i64, max: i64, what: []const u8) Trap!u32 {
+    if (v < 0 or v > max) return invalid(rt, "{s} {d} is out of range", .{ what, v });
+    return @intCast(v);
+}
+fn pin(obj: *Obj) void {
+    obj.pins += 1;
+}
+fn unpin(obj: *Obj) void {
+    obj.pins -= 1;
+}
+fn bufOf(data: []u8) uv.uv_buf_t {
+    return uv.uv_buf_init(data.ptr, @intCast(data.len));
+}
+
+/// Write `text` and a newline to a standard descriptor, synchronously.
+pub fn writeLine(fd: c_int, text: []const u8) void {
+    const line = util.alloc(u8, text.len + 1);
+    defer util.gpa.free(line);
+    @memcpy(line[0..text.len], text);
+    line[text.len] = '\n';
+    var off: usize = 0;
+    while (off < line.len) {
+        const n = std.c.write(fd, line.ptr + off, line.len - off);
+        if (n <= 0) return;
+        off += @intCast(n);
+    }
+}
+
+/// A pinned one-shot request source with `ok` and `err` kinds (plus optional extras).
+fn request(rt: *Runtime, kinds: []const vm.EventKind) *Source {
+    const src = rt.newSource(kinds, true);
+    pin(&src.obj);
+    rt.hold();
+    return src;
+}
+/// Publish a request's outcome and drop the in-flight references.
+fn settle(rt: *Runtime, src: *Source, kind: vm.EventKind, payload: Value) void {
+    rt.publish(src, kind, payload);
+    unpin(&src.obj);
+    rt.release();
+}
+
+// ---------------------------------------------------------------- endpoints
+
+const SockAddr = extern union {
+    any: uv.struct_sockaddr,
+    in: uv.struct_sockaddr_in,
+    in6: uv.struct_sockaddr_in6,
+    storage: uv.struct_sockaddr_storage,
+};
+
+fn fromSockaddr(rt: *Runtime, sa: *const SockAddr) Value {
+    const heap = &rt.heap;
+    if (sa.any.sa_family == uv.AF_INET6) {
+        const addr: *const [16]u8 = @ptrCast(&sa.in6.sin6_addr);
+        return heap.array(&.{ heap.variant(1, .unit), heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in6.sin6_port) }, .{ .int = sa.in6.sin6_scope_id } });
+    }
+    const addr: *const [4]u8 = @ptrCast(&sa.in.sin_addr);
+    return heap.array(&.{ heap.variant(0, .unit), heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in.sin_port) }, .{ .int = 0 } });
+}
+
+/// Validate an Endpoint record and convert it for libuv.
+fn toSockaddr(rt: *Runtime, ep: Value, out: *SockAddr) Trap!void {
+    const f = ep.array();
+    const addr = f[1].blob();
+    const port: c_int = @intCast(try range(rt, f[2].int, 65535, "port"));
+    const scope = f[3].int;
+    var text: [64]u8 = undefined;
+    out.* = std.mem.zeroes(SockAddr);
+    if (f[0].variant().tag == 0) {
+        if (addr.len != 4 or scope != 0) return invalid(rt, "malformed IPv4 endpoint", .{});
+        const s = std.fmt.bufPrint(text[0..63], "{d}.{d}.{d}.{d}", .{ addr[0], addr[1], addr[2], addr[3] }) catch unreachable;
+        text[s.len] = 0;
+        _ = uv.uv_ip4_addr(&text, port, &out.in);
+    } else {
+        if (addr.len != 16 or scope < 0 or scope > std.math.maxInt(u32)) return invalid(rt, "malformed IPv6 endpoint", .{});
+        var n: usize = 0;
+        for (0..8) |i| {
+            const group = (@as(u16, addr[2 * i]) << 8) | addr[2 * i + 1];
+            const s = std.fmt.bufPrint(text[n..63], "{s}{x}", .{ if (i == 0) "" else ":", group }) catch unreachable;
+            n += s.len;
+        }
+        text[n] = 0;
+        _ = uv.uv_ip6_addr(&text, port, &out.in6);
+        out.in6.sin6_scope_id = @intCast(scope);
+    }
+}
+
+fn parseAddress(rt: *Runtime, ip: []const u8, port: i64, out: *SockAddr) Trap!void {
+    const p: c_int = @intCast(try range(rt, port, 65535, "port"));
+    var text: [64]u8 = undefined;
+    var host = ip;
+    var scope: u32 = 0;
+    const zone_at = std.mem.indexOfScalar(u8, ip, '%');
+    if (zone_at) |i| {
+        host = ip[0..i];
+        scope = std.fmt.parseInt(u32, ip[i + 1 ..], 10) catch return invalid(rt, "IPv6 zone must be numeric: {s}", .{ip});
+        for (ip[i + 1 ..]) |ch| if (ch < '0' or ch > '9') return invalid(rt, "IPv6 zone must be numeric: {s}", .{ip});
+    }
+    if (host.len == 0 or host.len > 62 or std.mem.indexOfScalar(u8, host, 0) != null) return invalid(rt, "not a numeric IP literal: {s}", .{ip});
+    @memcpy(text[0..host.len], host);
+    text[host.len] = 0;
+    out.* = std.mem.zeroes(SockAddr);
+    if (std.mem.indexOfScalar(u8, host, ':') != null) {
+        if (uv.uv_ip6_addr(&text, p, &out.in6) != 0) return invalid(rt, "not a numeric IP literal: {s}", .{ip});
+        out.in6.sin6_scope_id = scope;
+    } else {
+        if (zone_at != null or uv.uv_ip4_addr(&text, p, &out.in) != 0) return invalid(rt, "not a numeric IP literal: {s}", .{ip});
+    }
+}
+
+// ------------------------------------------------------------------ handles
+
+const Kind = enum { timer, stream, listener, udp, file, child };
+
+const TimerState = struct { t: *uv.uv_timer_t, active: bool = false };
+const StreamState = struct {
+    s: *uv.uv_stream_t,
+    reads: ?*Source = null,
+    credit: bool = false,
+    terminal: ?vm.EventKind = null,
+    terminal_val: Value = .unit,
+};
+const ListenerState = struct { tcp: *uv.uv_tcp_t, live: bool = false, limit: usize = accept_max };
+const UdpState = struct { u: *uv.uv_udp_t, live: bool = false, queued: usize = 0 };
+const FileState = struct { fd: c_int, busy: bool = false, queue: util.Fifo(*Handle.FileOp) = .{} };
+const ChildState = struct {
+    proc: *uv.uv_process_t,
+    live: bool = false,
+    stdin: ?*uv.uv_pipe_t = null,
+    pipes: [2]*Handle = undefined, // stdout, stderr
+    claimed: [2]bool = .{ false, false },
+    input_ended: bool = false,
+};
+
+/// A resource controller. Source-capable handles carry their event kinds.
+pub const Handle = struct {
+    src: Source,
+    rt: *Runtime,
+    closed: bool = false,
+    released: bool = false,
+    close_held: bool = false,
+    release_error: c_int = 0,
+    /// Native handles whose close callbacks are still outstanding.
+    closing: u32 = 0,
+    observers: util.Vec(*Source) = .{},
+    prev: ?*Handle = null,
+    next: ?*Handle = null,
+    impl: union(Kind) { timer: TimerState, stream: StreamState, listener: ListenerState, udp: UdpState, file: FileState, child: ChildState },
+
+    fn new(rt: *Runtime, kinds: []const vm.EventKind) *Handle {
+        const h = util.create(Handle);
+        h.* = .{ .src = .{ .role = .handle }, .rt = rt, .impl = undefined };
+        h.src.setKinds(kinds);
+        rt.heap.track(&h.src.obj, @sizeOf(Handle));
+        h.next = rt.handles;
+        if (rt.handles) |head| head.prev = h;
+        rt.handles = h;
+        return h;
+    }
+    pub fn of(v: Value) *Handle {
+        return @fieldParentPtr("src", Source.of(v));
+    }
+    fn fromData(data: ?*anyopaque) *Handle {
+        return @ptrCast(@alignCast(data.?));
+    }
+    fn val(h: *Handle) Value {
+        return h.src.val();
+    }
+    fn use(h: *Handle) Trap!void {
+        if (h.closed) return h.rt.trap("ClosedHandle", "operation on a closed handle", .{});
+    }
+
+    /// Synchronously refuse new submissions and start native release. Idempotent.
+    pub fn close(h: *Handle) void {
+        if (h.closed) return;
+        h.closed = true;
+        h.rt.dispose(&h.src);
+        if (!h.released) {
+            h.close_held = true; // keep the run alive until native release
+            h.rt.hold();
+        }
+        switch (h.impl) {
+            .timer => |*t| {
+                _ = uv.uv_timer_stop(t.t);
+                if (t.active) {
+                    t.active = false;
+                    h.rt.release();
+                }
+                h.closeUv(t.t);
+            },
+            .stream => |*s| {
+                if (s.credit) {
+                    s.credit = false;
+                    h.rt.release();
+                }
+                if (s.reads) |r| h.rt.dispose(r);
+                _ = uv.uv_read_stop(s.s);
+                h.closeUv(s.s);
+            },
+            .listener => |*l| {
+                h.endProducer(&l.live);
+                h.closeUv(l.tcp);
+            },
+            .udp => |*u| {
+                h.endProducer(&u.live);
+                _ = uv.uv_udp_recv_stop(u.u);
+                h.closeUv(u.u);
+            },
+            .file => h.submit(.close_native, null, null, 0),
+            .child => |*c| {
+                h.endProducer(&c.live);
+                // Closing releases observation and unclaimed pipes; it does not signal the child.
+                for (c.pipes, c.claimed) |pipe, claimed| if (!claimed) pipe.close();
+                h.closeStdin();
+                h.closeUv(c.proc);
+            },
+        }
+    }
+    fn endProducer(h: *Handle, live: *bool) void {
+        if (!live.*) return;
+        live.* = false;
+        h.rt.release();
+    }
+    fn closeUv(h: *Handle, native: anytype) void {
+        const generic: *uv.uv_handle_t = @ptrCast(native);
+        generic.data = h;
+        h.closing += 1;
+        uv.uv_close(generic, onUvClosed);
+    }
+    fn onUvClosed(native: [*c]uv.uv_handle_t) callconv(.c) void {
+        const h = fromData(native.*.data);
+        freeUv(native);
+        h.closing -= 1;
+        if (h.closing == 0 and h.closed) h.didRelease(0);
+    }
+    fn didRelease(h: *Handle, err: c_int) void {
+        if (h.released) return;
+        h.released = true;
+        h.release_error = err;
+        for (h.observers.slice()) |src| h.notify(src);
+        h.observers.clear();
+        if (h.prev) |p| p.next = h.next else h.rt.handles = h.next;
+        if (h.next) |n| n.prev = h.prev;
+        if (h.close_held) h.rt.release();
+    }
+    fn notify(h: *Handle, src: *Source) void {
+        if (h.release_error != 0) h.rt.publish(src, .release_error, errorValue(h.rt, h.release_error)) else h.rt.publish(src, .release_done, .unit);
+    }
+    fn releasedSource(h: *Handle) Value {
+        const src = h.rt.newSource(&.{ .release_done, .release_error }, true);
+        if (h.released) h.notify(src) else h.observers.push(src);
+        return src.val();
+    }
+
+    /// GC: objects a handle refers to.
+    pub fn trace(h: *Handle, gray: *util.Vec(*Obj)) void {
+        for (h.observers.slice()) |src| Runtime.mark(gray, &src.obj);
+        switch (h.impl) {
+            .stream => |s| {
+                if (s.reads) |r| Runtime.mark(gray, &r.obj);
+                if (s.terminal_val == .obj) Runtime.mark(gray, s.terminal_val.obj);
+            },
+            .child => |c| for (c.pipes) |pipe| Runtime.mark(gray, &pipe.src.obj),
+            else => {},
+        }
+    }
+    /// GC: free a released, unreachable handle.
+    pub fn destroy(h: *Handle) void {
+        h.observers.deinit();
+        if (h.impl == .file) h.impl.file.queue.deinit();
+        util.gpa.destroy(h);
+    }
+
+    // ---- timers
+
+    fn onTimer(t: [*c]uv.uv_timer_t) callconv(.c) void {
+        const h = fromData(t.*.data);
+        const state = &h.impl.timer;
+        // libuv has already rearmed a repeating timer; coalesce while a tick is queued.
+        const again = uv.uv_timer_get_repeat(t) > 0;
+        if (h.src.find(.timer_tick).?.q.count() == 0) h.rt.publish(&h.src, .timer_tick, .unit);
+        if (!again) {
+            state.active = false;
+            h.rt.release();
+        }
+    }
+    fn timerAgain(h: *Handle) void {
+        const state = &h.impl.timer;
+        if (uv.uv_timer_get_repeat(state.t) > 0) {
+            _ = uv.uv_timer_again(state.t);
+            if (!state.active) {
+                state.active = true;
+                h.rt.hold();
+            }
+        } else {
+            _ = uv.uv_timer_stop(state.t);
+            h.endProducer(&state.active);
+        }
+    }
+
+    // ---- streams
+
+    fn newStream(rt: *Runtime, s: *uv.uv_stream_t, readable: bool) *Handle {
+        const h = new(rt, &.{});
+        h.impl = .{ .stream = .{ .s = s } };
+        s.data = h;
+        if (readable) h.impl.stream.reads = rt.newSource(&.{ .stream_data, .stream_eof, .stream_error }, false);
+        return h;
+    }
+    fn streamRead(h: *Handle) Trap!Value {
+        try h.use();
+        const rt = h.rt;
+        const s = &h.impl.stream;
+        const reads = s.reads orelse return rt.trap("InvalidArgument", "stream is not readable", .{});
+        if (reads.disposed) return rt.trap("ClosedSource", "the read source of this stream was disposed", .{});
+        if (s.terminal) |kind| {
+            // Reproduce the terminal result once per explicit read call.
+            if (reads.find(kind).?.q.count() == 0) rt.publish(reads, kind, s.terminal_val);
+        } else if (!s.credit and reads.find(.stream_data).?.q.count() == 0) {
+            s.credit = true;
+            rt.hold();
+            const rc = uv.uv_read_start(s.s, onAlloc, onRead);
+            if (rc < 0) h.finishRead(.stream_error, errorValue(rt, rc));
+        }
+        return reads.val();
+    }
+    fn onAlloc(native: [*c]uv.uv_handle_t, suggested: usize, buf: [*c]uv.uv_buf_t) callconv(.c) void {
+        _ = suggested;
+        buf.* = bufOf(&fromData(native.*.data).rt.scratch);
+    }
+    fn onRead(native: [*c]uv.uv_stream_t, nread: isize, buf: [*c]const uv.uv_buf_t) callconv(.c) void {
+        const h = fromData(native.*.data);
+        const s = &h.impl.stream;
+        if (nread == 0) return; // EAGAIN
+        _ = uv.uv_read_stop(native); // one chunk per credit
+        if (nread < 0) return h.finishRead(if (nread == uv.UV_EOF) .stream_eof else .stream_error, if (nread == uv.UV_EOF) .unit else errorValue(h.rt, nread));
+        if (!s.credit) return;
+        s.credit = false;
+        const data: [*]const u8 = @ptrCast(buf.*.base);
+        h.rt.publish(s.reads.?, .stream_data, h.rt.heap.bytes(data[0..@intCast(nread)]));
+        h.rt.release();
+    }
+    fn finishRead(h: *Handle, kind: vm.EventKind, payload: Value) void {
+        const s = &h.impl.stream;
+        const reads = s.reads orelse return;
+        if (s.terminal != null) return;
+        s.terminal = kind;
+        s.terminal_val = payload;
+        if (s.credit) {
+            s.credit = false;
+            h.rt.publish(reads, kind, payload);
+            h.rt.release();
+        }
+        h.rt.spend(reads, &.{ .stream_data, if (kind == .stream_eof) .stream_error else .stream_eof });
+    }
+
+    const WriteReq = struct { req: uv.uv_write_t, shutdown: uv.uv_shutdown_t, rt: *Runtime, src: *Source, blob: ?*Obj, child: ?*Handle = null };
+
+    fn streamWrite(h: *Handle, bytes: Value) Trap!Value {
+        try h.use();
+        const rt = h.rt;
+        const w = util.create(WriteReq);
+        w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = request(rt, &.{ .write_done, .write_error }), .blob = bytes.obj };
+        pin(bytes.obj); // the buffer stays live until the write completes
+        w.req.data = w;
+        var buf = bufOf(bytes.blob());
+        const src = w.src;
+        const rc = uv.uv_write(&w.req, h.impl.stream.s, &buf, 1, onWrite);
+        if (rc < 0) finishWrite(w, rc);
+        return src.val();
+    }
+    fn onWrite(req: [*c]uv.uv_write_t, status: c_int) callconv(.c) void {
+        finishWrite(@ptrCast(@alignCast(req.*.data.?)), status);
+    }
+    fn finishWrite(w: *WriteReq, status: c_int) void {
+        if (w.blob) |b| unpin(b);
+        if (status < 0) settle(w.rt, w.src, .write_error, errorValue(w.rt, status)) else settle(w.rt, w.src, .write_done, .unit);
+        util.gpa.destroy(w);
+    }
+    fn streamShutdown(h: *Handle) Trap!Value {
+        try h.use();
+        const rt = h.rt;
+        const w = util.create(WriteReq);
+        w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = request(rt, &.{ .shutdown_done, .shutdown_error }), .blob = null };
+        w.shutdown.data = w;
+        const src = w.src;
+        const rc = uv.uv_shutdown(&w.shutdown, h.impl.stream.s, onShutdown);
+        if (rc < 0) finishShutdown(w, rc);
+        return src.val();
+    }
+    fn onShutdown(req: [*c]uv.uv_shutdown_t, status: c_int) callconv(.c) void {
+        finishShutdown(@ptrCast(@alignCast(req.*.data.?)), status);
+    }
+    fn finishShutdown(w: *WriteReq, status: c_int) void {
+        if (status < 0) settle(w.rt, w.src, .shutdown_error, errorValue(w.rt, status)) else settle(w.rt, w.src, .shutdown_done, .unit);
+        util.gpa.destroy(w);
+    }
+
+    // ---- TCP
+
+    fn onConnection(server: [*c]uv.uv_stream_t, status: c_int) callconv(.c) void {
+        const h = fromData(server.*.data);
+        const rt = h.rt;
+        const l = &h.impl.listener;
+        if (status < 0) {
+            rt.publish(&h.src, .listener_error, errorValue(rt, status));
+            rt.spend(&h.src, &.{});
+            return h.endProducer(&l.live);
+        }
+        const client = newUv(uv.uv_tcp_t);
+        _ = uv.uv_tcp_init(rt.loop, client);
+        if (uv.uv_accept(server, @ptrCast(client)) != 0 or h.src.find(.listener_connection).?.q.count() >= l.limit) {
+            return uv.uv_close(@ptrCast(client), onClosedFree); // beyond the bounded queue
+        }
+        const peer = newStream(rt, @ptrCast(client), true);
+        rt.publishHook(&h.src, .listener_connection, peer.val(), .close_payload, null, 0);
+    }
+
+    const ConnectReq = struct { req: uv.uv_connect_t, rt: *Runtime, src: *Source, tcp: *uv.uv_tcp_t };
+    fn onConnect(req: [*c]uv.uv_connect_t, status: c_int) callconv(.c) void {
+        finishConnect(@ptrCast(@alignCast(req.*.data.?)), status);
+    }
+    fn finishConnect(c: *ConnectReq, status: c_int) void {
+        const rt = c.rt;
+        if (status < 0) {
+            uv.uv_close(@ptrCast(c.tcp), onClosedFree);
+            settle(rt, c.src, .connect_error, errorValue(rt, status));
+        } else {
+            // If the request was disposed meanwhile, the hook closes the stream at once.
+            const peer = newStream(rt, @ptrCast(c.tcp), true);
+            rt.publishHook(c.src, .connect_done, peer.val(), .close_payload, null, 0);
+            unpin(&c.src.obj);
+            rt.release();
+        }
+        util.gpa.destroy(c);
+    }
+
+    // ---- UDP
+
+    fn onRecv(native: [*c]uv.uv_udp_t, nread: isize, buf: [*c]const uv.uv_buf_t, addr: [*c]const uv.struct_sockaddr, flags: c_uint) callconv(.c) void {
+        const h = fromData(native.*.data);
+        const rt = h.rt;
+        const u = &h.impl.udp;
+        if (nread < 0) {
+            rt.publish(&h.src, .udp_error, errorValue(rt, nread));
+            rt.spend(&h.src, &.{});
+            return h.endProducer(&u.live);
+        }
+        if (addr == null) return; // nothing more to read
+        const n: usize = @intCast(nread);
+        if (h.src.find(.udp_datagram).?.q.count() >= udp_queue or u.queued + n > udp_bytes) {
+            // Drop the datagram and count it on the single pending Overflow event.
+            if (h.src.find(.udp_overflow).?.q.peek()) |pending| pending.payload.int +|= 1 else rt.publish(&h.src, .udp_overflow, .{ .int = 1 });
+            return;
+        }
+        u.queued += n;
+        const data: [*]const u8 = @ptrCast(buf.*.base);
+        const from = fromSockaddr(rt, @ptrCast(@alignCast(addr)));
+        const datagram = rt.heap.array(&.{ from, rt.heap.bytes(data[0..n]), .{ .boolean = flags & uv.UV_UDP_PARTIAL != 0 } });
+        rt.publishHook(&h.src, .udp_datagram, datagram, .udp_bytes, h, n);
+    }
+
+    const SendReq = struct { req: uv.uv_udp_send_t, rt: *Runtime, src: *Source, blob: *Obj };
+    fn udpSend(h: *Handle, to: Value, bytes: Value) Trap!Value {
+        try h.use();
+        const rt = h.rt;
+        var addr: SockAddr = undefined;
+        try toSockaddr(rt, to, &addr);
+        const s = util.create(SendReq);
+        s.* = .{ .req = undefined, .rt = rt, .src = request(rt, &.{ .send_done, .send_error }), .blob = bytes.obj };
+        pin(bytes.obj);
+        s.req.data = s;
+        var buf = bufOf(bytes.blob());
+        const src = s.src;
+        const rc = uv.uv_udp_send(&s.req, h.impl.udp.u, &buf, 1, &addr.any, onSend);
+        if (rc < 0) finishSend(s, rc);
+        return src.val();
+    }
+    fn onSend(req: [*c]uv.uv_udp_send_t, status: c_int) callconv(.c) void {
+        finishSend(@ptrCast(@alignCast(req.*.data.?)), status);
+    }
+    fn finishSend(s: *SendReq, status: c_int) void {
+        unpin(s.blob);
+        if (status < 0) settle(s.rt, s.src, .send_error, errorValue(s.rt, status)) else settle(s.rt, s.src, .send_done, .unit);
+        util.gpa.destroy(s);
+    }
+
+    // ---- files: operations on one file run strictly in submission order
+
+    const FileOpKind = enum { read, write, close_request, close_native };
+    const FileOp = struct { req: uv.uv_fs_t, h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, buf: []u8 = &.{}, off: usize = 0 };
+
+    fn submit(h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, read_len: usize) void {
+        const op = util.create(FileOp);
+        op.* = .{ .req = undefined, .h = h, .kind = kind, .src = src, .blob = blob };
+        if (blob) |b| pin(b);
+        if (kind == .read) op.buf = util.alloc(u8, read_len);
+        const file = &h.impl.file;
+        file.queue.push(op);
+        if (!file.busy) h.pump();
+    }
+    fn pump(h: *Handle) void {
+        const file = &h.impl.file;
+        while (file.queue.peek()) |slot| {
+            file.busy = true;
+            const op = slot.*;
+            const rc = h.startOp(op);
+            if (rc == 0) return; // completes in onFs
+            h.finishOp(op, rc);
+        }
+        file.busy = false;
+    }
+    /// Returns 0 when the operation is in flight, otherwise its immediate result (negative error or 1 for done).
+    fn startOp(h: *Handle, op: *FileOp) isize {
+        const loop = h.rt.loop;
+        const fd = h.impl.file.fd;
+        op.req.data = op;
+        const rc: c_int = switch (op.kind) {
+            .read => blk: {
+                var buf = bufOf(op.buf);
+                break :blk uv.uv_fs_read(loop, &op.req, fd, &buf, 1, -1, onFs);
+            },
+            .write => blk: {
+                const data = @as(*value.Blob, @fieldParentPtr("obj", op.blob.?)).data;
+                if (op.off >= data.len) return 1;
+                var buf = bufOf(data[op.off..]);
+                break :blk uv.uv_fs_write(loop, &op.req, fd, &buf, 1, -1, onFs);
+            },
+            .close_request, .close_native => uv.uv_fs_close(loop, &op.req, fd, onFs),
+        };
+        return if (rc < 0) rc else 0;
+    }
+    fn onFs(req: [*c]uv.uv_fs_t) callconv(.c) void {
+        const op: *FileOp = @ptrCast(@alignCast(req.*.data.?));
+        const result: isize = uv.uv_fs_get_result(req);
+        uv.uv_fs_req_cleanup(req);
+        const h = op.h;
+        if (op.kind == .write and result > 0) {
+            op.off += @intCast(result);
+            const rc = h.startOp(op); // continue a partial write
+            if (rc == 0) return;
+            h.finishOp(op, rc);
+        } else h.finishOp(op, if (result < 0) result else if (op.kind == .read) result + 1 else 1);
+        h.impl.file.busy = false;
+        h.pump();
+    }
+    /// `result` is a negative libuv error, or positive for success (bytes read + 1 for a read).
+    fn finishOp(h: *Handle, op: *FileOp, result: isize) void {
+        const rt = h.rt;
+        _ = h.impl.file.queue.shift();
+        const failed = result < 0;
+        const err = if (failed) errorValue(rt, result) else Value.unit;
+        if (op.blob) |b| unpin(b);
+        switch (op.kind) {
+            .read => {
+                if (failed) settle(rt, op.src.?, .fs_read_error, err) else if (result == 1) settle(rt, op.src.?, .fs_eof, .unit) else settle(rt, op.src.?, .fs_data, rt.heap.bytes(op.buf[0..@intCast(result - 1)]));
+                util.gpa.free(op.buf);
+            },
+            .write => if (failed) settle(rt, op.src.?, .fs_write_error, err) else settle(rt, op.src.?, .fs_written, .{ .int = @intCast(op.off) }),
+            .close_request => {
+                if (failed) settle(rt, op.src.?, .fs_close_error, err) else settle(rt, op.src.?, .fs_closed, .unit);
+                h.didRelease(if (failed) @intCast(result) else 0);
+            },
+            .close_native => h.didRelease(if (failed) @intCast(result) else 0),
+        }
+        util.gpa.destroy(op);
+    }
+
+    const OpenReq = struct { req: uv.uv_fs_t, rt: *Runtime, src: *Source, path: [:0]u8 };
+    fn onOpen(req: [*c]uv.uv_fs_t) callconv(.c) void {
+        const o: *OpenReq = @ptrCast(@alignCast(req.*.data.?));
+        const result: isize = uv.uv_fs_get_result(req);
+        uv.uv_fs_req_cleanup(req);
+        finishOpen(o, result);
+    }
+    fn finishOpen(o: *OpenReq, result: isize) void {
+        const rt = o.rt;
+        if (result < 0) settle(rt, o.src, .fs_open_error, errorValue(rt, result)) else {
+            const file = newFile(rt, @intCast(result));
+            rt.publishHook(o.src, .fs_opened, file.val(), .close_payload, null, 0);
+            unpin(&o.src.obj);
+            rt.release();
+        }
+        util.gpa.free(o.path);
+        util.gpa.destroy(o);
+    }
+    fn newFile(rt: *Runtime, fd: c_int) *Handle {
+        const h = new(rt, &.{});
+        h.impl = .{ .file = .{ .fd = fd } };
+        return h;
+    }
+
+    // ---- processes
+
+    fn onExit(proc: [*c]uv.uv_process_t, exit_status: i64, term_signal: c_int) callconv(.c) void {
+        const h = fromData(proc.*.data);
+        const rt = h.rt;
+        const c = &h.impl.child;
+        if (!c.live) return;
+        const status = if (term_signal != 0) rt.heap.variant(1, rt.heap.bytes(signalName(term_signal))) else rt.heap.variant(0, .{ .int = exit_status });
+        rt.publish(&h.src, .process_exit, status);
+        rt.spend(&h.src, &.{});
+        h.endProducer(&c.live);
+    }
+    fn closeStdin(h: *Handle) void {
+        const c = &h.impl.child;
+        if (c.stdin) |pipe| {
+            c.stdin = null;
+            h.closeUv(pipe);
+        }
+    }
+    fn endInput(h: *Handle, bytes: Value) Trap!Value {
+        try h.use();
+        const rt = h.rt;
+        const c = &h.impl.child;
+        if (c.input_ended) return rt.trap("InputEnded", "process.end_input was already called for this child", .{});
+        c.input_ended = true;
+        const w = util.create(WriteReq);
+        w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = request(rt, &.{ .input_finished, .input_error }), .blob = bytes.obj, .child = h };
+        pin(bytes.obj);
+        w.req.data = w;
+        w.shutdown.data = w;
+        const src = w.src;
+        const pipe = c.stdin orelse {
+            finishInput(w, uv.UV_EPIPE);
+            return src.val();
+        };
+        var buf = bufOf(bytes.blob());
+        const rc = uv.uv_write(&w.req, @ptrCast(pipe), &buf, 1, onInputWritten);
+        if (rc < 0) finishInput(w, rc);
+        return src.val();
+    }
+    fn onInputWritten(req: [*c]uv.uv_write_t, status: c_int) callconv(.c) void {
+        const w: *WriteReq = @ptrCast(@alignCast(req.*.data.?));
+        const pipe = w.child.?.impl.child.stdin;
+        if (status < 0 or pipe == null) return finishInput(w, if (status < 0) status else uv.UV_EPIPE);
+        const rc = uv.uv_shutdown(&w.shutdown, @ptrCast(pipe.?), onInputShutdown);
+        if (rc < 0) finishInput(w, rc);
+    }
+    fn onInputShutdown(req: [*c]uv.uv_shutdown_t, status: c_int) callconv(.c) void {
+        finishInput(@ptrCast(@alignCast(req.*.data.?)), status);
+    }
+    fn finishInput(w: *WriteReq, status: c_int) void {
+        unpin(w.blob.?);
+        w.child.?.closeStdin();
+        if (status < 0) settle(w.rt, w.src, .input_error, errorValue(w.rt, status)) else settle(w.rt, w.src, .input_finished, .unit);
+        util.gpa.destroy(w);
+    }
+};
+
+const signals = .{
+    .{ "SIGHUP", uv.SIGHUP },   .{ "SIGINT", uv.SIGINT },   .{ "SIGQUIT", uv.SIGQUIT }, .{ "SIGABRT", uv.SIGABRT },
+    .{ "SIGKILL", uv.SIGKILL }, .{ "SIGUSR1", uv.SIGUSR1 }, .{ "SIGUSR2", uv.SIGUSR2 }, .{ "SIGPIPE", uv.SIGPIPE },
+    .{ "SIGALRM", uv.SIGALRM }, .{ "SIGTERM", uv.SIGTERM }, .{ "SIGCONT", uv.SIGCONT }, .{ "SIGSTOP", uv.SIGSTOP },
+    .{ "SIGSEGV", uv.SIGSEGV }, .{ "SIGBUS", uv.SIGBUS },   .{ "SIGFPE", uv.SIGFPE },   .{ "SIGILL", uv.SIGILL },
+};
+fn signalName(num: c_int) []const u8 {
+    inline for (signals) |s| if (s[1] == num) return s[0];
+    return "SIGUNKNOWN";
+}
+fn signalNumber(name: []const u8) ?c_int {
+    inline for (signals) |s| if (std.mem.eql(u8, s[0], name)) return s[1];
+    return null;
+}
+
+/// UDP queue accounting when a datagram is consumed.
+pub fn udpConsumed(ctx: *anyopaque, n: usize) void {
+    const h: *Handle = @ptrCast(@alignCast(ctx));
+    h.impl.udp.queued -= n;
+}
+
+/// Shutdown: close every handle that is still open.
+pub fn closeAll(rt: *Runtime) void {
+    var it = rt.handles;
+    while (it) |h| {
+        it = h.next;
+        h.close();
+    }
+}
+
+// ---------------------------------------------------------------- providers
+
+pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Value {
+    const loop = rt.loop;
+    switch (imp.op) {
+        .handle_close => {
+            Handle.of(a[0]).close();
+            return .unit;
+        },
+        .handle_released => return Handle.of(a[0]).releasedSource(),
+        .source_dispose => {
+            rt.dispose(Source.of(a[0]));
+            return .unit;
+        },
+
+        .timer_start => {
+            const delay = try range(rt, a[0].int, timer_max, "delay");
+            const repeat = try range(rt, a[1].int, timer_max, "repeat");
+            const h = Handle.new(rt, &.{.timer_tick});
+            const t = newUv(uv.uv_timer_t);
+            _ = uv.uv_timer_init(loop, t);
+            t.data = h;
+            h.impl = .{ .timer = .{ .t = t, .active = true } };
+            _ = uv.uv_timer_start(t, Handle.onTimer, delay, repeat);
+            rt.hold();
+            return h.val();
+        },
+        .timer_set_repeat => {
+            const h = Handle.of(a[0]);
+            try h.use();
+            uv.uv_timer_set_repeat(h.impl.timer.t, try range(rt, a[1].int, timer_max, "repeat"));
+            return .unit;
+        },
+        .timer_again => {
+            const h = Handle.of(a[0]);
+            try h.use();
+            h.timerAgain();
+            return .unit;
+        },
+
+        .endpoint_parse => {
+            var addr: SockAddr = undefined;
+            try parseAddress(rt, a[0].blob(), a[1].int, &addr);
+            return fromSockaddr(rt, &addr);
+        },
+        .endpoint_equal => return .{ .boolean = value.equal(rt.prog.catalog.endpoint_t, a[0], a[1]) },
+
+        .tcp_listen => {
+            var addr: SockAddr = undefined;
+            try parseAddress(rt, a[0].blob(), a[1].int, &addr);
+            const backlog = try range(rt, a[2].int, timer_max, "backlog");
+            const h = Handle.new(rt, &.{ .listener_ready, .listener_connection, .listener_error });
+            const tcp = newUv(uv.uv_tcp_t);
+            _ = uv.uv_tcp_init(loop, tcp);
+            tcp.data = h;
+            h.impl = .{ .listener = .{ .tcp = tcp, .limit = @max(1, @min(backlog, accept_max)) } };
+            var rc = uv.uv_tcp_bind(tcp, &addr.any, 0);
+            if (rc == 0) rc = uv.uv_listen(@ptrCast(tcp), @intCast(@max(1, backlog)), Handle.onConnection);
+            var bound: SockAddr = undefined;
+            var len: c_int = @sizeOf(SockAddr);
+            if (rc == 0) rc = uv.uv_tcp_getsockname(tcp, &bound.any, &len);
+            if (rc < 0) {
+                rt.publish(&h.src, .listener_error, errorValue(rt, rc));
+                rt.spend(&h.src, &.{});
+            } else {
+                h.impl.listener.live = true;
+                rt.hold();
+                const port = if (bound.any.sa_family == uv.AF_INET6) bound.in6.sin6_port else bound.in.sin_port;
+                rt.publish(&h.src, .listener_ready, .{ .int = std.mem.bigToNative(u16, port) });
+                rt.spend(&h.src, &.{.listener_ready});
+            }
+            return h.val();
+        },
+        .tcp_connect => {
+            var addr: SockAddr = undefined;
+            try toSockaddr(rt, a[0], &addr);
+            const c = util.create(Handle.ConnectReq);
+            c.* = .{ .req = undefined, .rt = rt, .src = request(rt, &.{ .connect_done, .connect_error }), .tcp = newUv(uv.uv_tcp_t) };
+            _ = uv.uv_tcp_init(loop, c.tcp);
+            c.req.data = c;
+            const src = c.src;
+            const rc = uv.uv_tcp_connect(&c.req, c.tcp, &addr.any, Handle.onConnect);
+            if (rc < 0) Handle.finishConnect(c, rc);
+            return src.val();
+        },
+        .stream_read => return Handle.of(a[0]).streamRead(),
+        .stream_write => return Handle.of(a[0]).streamWrite(a[1]),
+        .stream_shutdown => return Handle.of(a[0]).streamShutdown(),
+
+        .udp_bind => {
+            var addr: SockAddr = undefined;
+            try toSockaddr(rt, a[0], &addr);
+            const u = newUv(uv.uv_udp_t);
+            _ = uv.uv_udp_init(loop, u);
+            const rc = uv.uv_udp_bind(u, &addr.any, 0);
+            if (rc < 0) {
+                uv.uv_close(@ptrCast(u), onClosedFree);
+                return rt.trap(errName(rc), "{s}", .{std.mem.span(uv.uv_strerror(rc))});
+            }
+            const h = Handle.new(rt, &.{ .udp_datagram, .udp_overflow, .udp_error });
+            u.data = h;
+            h.impl = .{ .udp = .{ .u = u, .live = true } };
+            _ = uv.uv_udp_recv_start(u, Handle.onAlloc, Handle.onRecv);
+            rt.hold();
+            return h.val();
+        },
+        .udp_local => {
+            const h = Handle.of(a[0]);
+            try h.use();
+            var addr: SockAddr = undefined;
+            var len: c_int = @sizeOf(SockAddr);
+            const rc = uv.uv_udp_getsockname(h.impl.udp.u, &addr.any, &len);
+            if (rc < 0) return rt.trap(errName(rc), "{s}", .{std.mem.span(uv.uv_strerror(rc))});
+            return fromSockaddr(rt, &addr);
+        },
+        .udp_send => return Handle.of(a[0]).udpSend(a[1], a[2]),
+
+        .fs_open => {
+            const flags: c_int = switch (a[1].variant().tag) {
+                0 => uv.UV_FS_O_RDONLY,
+                1 => uv.UV_FS_O_WRONLY | uv.UV_FS_O_CREAT | uv.UV_FS_O_TRUNC,
+                else => uv.UV_FS_O_WRONLY | uv.UV_FS_O_CREAT | uv.UV_FS_O_APPEND,
+            };
+            const o = util.create(Handle.OpenReq);
+            o.* = .{ .req = undefined, .rt = rt, .src = request(rt, &.{ .fs_opened, .fs_open_error }), .path = util.dupeZ(util.gpa, a[0].blob()) };
+            o.req.data = o;
+            const src = o.src;
+            const rc = uv.uv_fs_open(loop, &o.req, o.path.ptr, flags, 0o666, Handle.onOpen);
+            if (rc < 0) Handle.finishOpen(o, rc);
+            return src.val();
+        },
+        .fs_stdout => {
+            // An independently closeable duplicate; its file offset is shared with descriptor 1.
+            const fd = std.c.dup(1);
+            if (fd < 0) return rt.trap("EBADF", "cannot duplicate standard output", .{});
+            return Handle.newFile(rt, fd).val();
+        },
+        .fs_read => {
+            const h = Handle.of(a[0]);
+            try h.use();
+            const n = try range(rt, a[1].int, fs_read_max, "read length");
+            if (n == 0) return invalid(rt, "read length must be positive", .{});
+            const src = request(rt, &.{ .fs_data, .fs_eof, .fs_read_error });
+            h.submit(.read, src, null, n);
+            return src.val();
+        },
+        .fs_write_all => {
+            const h = Handle.of(a[0]);
+            try h.use();
+            const src = request(rt, &.{ .fs_written, .fs_write_error });
+            h.submit(.write, src, a[1].obj, 0);
+            return src.val();
+        },
+        .fs_close => {
+            const h = Handle.of(a[0]);
+            try h.use();
+            h.closed = true; // consume access; the close is observed on its own request
+            h.close_held = true;
+            rt.hold();
+            const src = request(rt, &.{ .fs_closed, .fs_close_error });
+            h.submit(.close_request, src, null, 0);
+            return src.val();
+        },
+
+        .process_spawn => return spawn(rt, a[0].blob(), a[1].array()),
+        .process_kill => {
+            const h = Handle.of(a[0]);
+            try h.use();
+            const sig = signalNumber(a[1].blob()) orelse return invalid(rt, "unknown signal {s}", .{a[1].blob()});
+            if (!h.impl.child.live) return .unit; // already exited or never started
+            const rc = uv.uv_process_kill(h.impl.child.proc, sig);
+            if (rc < 0 and rc != uv.UV_ESRCH) return rt.trap(errName(rc), "{s}", .{std.mem.span(uv.uv_strerror(rc))});
+            return .unit;
+        },
+        .process_stdout, .process_stderr => {
+            const h = Handle.of(a[0]);
+            try h.use();
+            const i: usize = @intFromBool(imp.op == .process_stderr);
+            h.impl.child.claimed[i] = true; // the guest now owns closing this pipe
+            return h.impl.child.pipes[i].val();
+        },
+        .process_end_input => return Handle.of(a[0]).endInput(a[1]),
+
+        else => unreachable, // core operations are handled in corelib.zig
+    }
+}
+
+fn spawn(rt: *Runtime, exe: []const u8, args: []const Value) Trap!Value {
+    var arena_state = std.heap.ArenaAllocator.init(util.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (args) |arg| if (std.mem.indexOfScalar(u8, arg.blob(), 0) != null) return invalid(rt, "arguments cannot contain NUL", .{});
+    if (std.mem.indexOfScalar(u8, exe, 0) != null) return invalid(rt, "executable path cannot contain NUL", .{});
+
+    const argv = arena.alloc([*c]u8, args.len + 2) catch util.oom();
+    argv[0] = util.dupeZ(arena, exe).ptr;
+    for (args, 1..) |arg, i| argv[i] = util.dupeZ(arena, arg.blob()).ptr;
+    argv[args.len + 1] = null;
+
+    const h = Handle.new(rt, &.{ .process_exit, .process_error });
+    const proc = newUv(uv.uv_process_t);
+    proc.data = h;
+    var pipes: [3]*uv.uv_pipe_t = undefined;
+    var stdio: [3]uv.uv_stdio_container_t = undefined;
+    for (&pipes, &stdio, 0..) |*pipe, *slot, i| {
+        pipe.* = newUv(uv.uv_pipe_t);
+        _ = uv.uv_pipe_init(rt.loop, pipe.*, 0);
+        slot.* = std.mem.zeroes(uv.uv_stdio_container_t);
+        slot.flags = @intCast(uv.UV_CREATE_PIPE | (if (i == 0) uv.UV_READABLE_PIPE else uv.UV_WRITABLE_PIPE));
+        slot.data.stream = @ptrCast(pipe.*);
+    }
+    h.impl = .{ .child = .{ .proc = proc, .stdin = pipes[0] } };
+    const c = &h.impl.child;
+    c.pipes = .{ Handle.newStream(rt, @ptrCast(pipes[1]), true), Handle.newStream(rt, @ptrCast(pipes[2]), true) };
+
+    var options = std.mem.zeroes(uv.uv_process_options_t);
+    options.file = argv[0];
+    options.args = argv.ptr;
+    options.exit_cb = Handle.onExit;
+    options.stdio_count = 3;
+    options.stdio = &stdio;
+    const rc = uv.uv_spawn(rt.loop, proc, &options);
+    if (rc < 0) {
+        rt.publish(&h.src, .process_error, errorValue(rt, rc));
+        rt.spend(&h.src, &.{});
+    } else {
+        c.live = true;
+        rt.hold();
+    }
+    return h.val();
+}

@@ -1,0 +1,359 @@
+//! UVSB 0.1 binary module reader.
+const std = @import("std");
+const util = @import("util.zig");
+const invalid = util.invalid;
+const Invalid = util.Invalid;
+
+pub const Op = enum(u8) {
+    unit = 0x00,
+    boolean = 0x01,
+    byte = 0x02,
+    int = 0x03,
+    string = 0x04,
+    bytes = 0x05,
+    get = 0x06,
+    set = 0x07,
+    drop = 0x08,
+    dup = 0x09,
+    swap = 0x0a,
+    iadd = 0x10,
+    isub = 0x11,
+    imul = 0x12,
+    idiv = 0x13,
+    irem = 0x14,
+    ilt = 0x15,
+    eq = 0x16,
+    not = 0x17,
+    jmp = 0x20,
+    jtrue = 0x21,
+    jfalse = 0x22,
+    record = 0x23,
+    field = 0x24,
+    case = 0x25,
+    @"switch" = 0x26,
+    refine = 0x27,
+    base = 0x28,
+    encode = 0x29,
+    decode = 0x2a,
+    encode_json = 0x2b,
+    decode_json = 0x2c,
+    call = 0x30,
+    spawn = 0x31,
+    ret = 0x32,
+    fail = 0x33,
+    @"defer" = 0x34,
+    cancel = 0x35,
+    uv = 0x36,
+    native = 0x37,
+    wait_event = 0x38,
+    _,
+};
+
+pub const Arm = struct { slot: u32, event: u32, target: u32 };
+
+/// One decoded instruction. `a` and `b` are the first two numeric operands.
+pub const Instr = struct {
+    op: Op,
+    a: u32 = 0,
+    b: u32 = 0,
+    int: i64 = 0,
+    /// STRING or BYTES payload.
+    data: []const u8 = "",
+    /// SWITCH targets.
+    targets: []const u32 = &.{},
+    /// WAIT_EVENT arms.
+    arms: []const Arm = &.{},
+};
+
+pub const tag = struct {
+    pub const record = 0x10;
+    pub const enumeration = 0x11;
+    pub const newtype = 0x12;
+    pub const handle = 0x13;
+    pub const option = 0x14;
+    pub const result = 0x15;
+    pub const list = 0x16;
+    pub const map = 0x17;
+    pub const set = 0x18;
+    pub const task = 0x19;
+    pub const source = 0x1a;
+    pub const tuple = 0x1b;
+};
+
+pub const FieldDef = struct { name: []const u8, type: u32 };
+pub const CaseDef = struct { name: []const u8, wire_tag: u32, field_count: u32, payload: u32 };
+pub const TypeDef = struct {
+    tag: u8,
+    key: []const u8 = "",
+    flags: u8 = 0,
+    fields: []const FieldDef = &.{},
+    cases: []const CaseDef = &.{},
+    base: u32 = 0,
+    validator: u32 = 0,
+    args: []const u32 = &.{},
+};
+pub const Import = struct { kind: u8, key: []const u8, params: []const u32, result: u32, pure: u8 };
+pub const Event = struct { key: []const u8, owner: u32, payload: u32 };
+pub const Function = struct {
+    name: []const u8,
+    mode: u8,
+    params: []const u32,
+    result: u32,
+    locals: []const u32,
+    code: []const Instr = &.{},
+};
+pub const Module = struct {
+    types: []const TypeDef,
+    imports: []const Import,
+    events: []const Event,
+    functions: []Function,
+    entry: u32,
+};
+
+const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x01 };
+
+const Reader = struct {
+    buf: []const u8,
+    pos: usize,
+    end: usize,
+
+    fn byte(r: *Reader) Invalid!u8 {
+        if (r.pos >= r.end) return invalid("unexpected end of module", .{});
+        r.pos += 1;
+        return r.buf[r.pos - 1];
+    }
+    fn remaining(r: *const Reader) usize {
+        return r.end - r.pos;
+    }
+    /// Unsigned LEB128 u32 in shortest form.
+    fn uint(r: *Reader) Invalid!u32 {
+        var v: u64 = 0;
+        var i: u6 = 0;
+        while (true) : (i += 1) {
+            const c = try r.byte();
+            if (i == 4 and c > 0x0f) return invalid("u32 varint overflow", .{});
+            v |= @as(u64, c & 0x7f) << (7 * i);
+            if (c & 0x80 == 0) {
+                if (i > 0 and c == 0) return invalid("overlong varint", .{});
+                return @intCast(v);
+            }
+        }
+    }
+    /// Signed LEB128 i64 in shortest form.
+    fn sint(r: *Reader) Invalid!i64 {
+        var v: u64 = 0;
+        var shift: u7 = 0;
+        var n: usize = 0;
+        var c: u8 = 0;
+        while (true) {
+            c = try r.byte();
+            n += 1;
+            if (n > 10) return invalid("i64 varint overflow", .{});
+            if (shift < 64) v |= @as(u64, c & 0x7f) << @intCast(shift);
+            if (n == 10 and c != 0x00 and c != 0x7f) return invalid("i64 varint overflow", .{});
+            shift += 7;
+            if (c & 0x80 == 0) break;
+        }
+        if (c & 0x40 != 0 and shift < 64) v |= ~@as(u64, 0) << @intCast(shift);
+        const value: i64 = @bitCast(v);
+        if (n == 10 and ((c == 0x7f) != (value < 0))) return invalid("i64 varint overflow", .{});
+        if (n != signedLength(value)) return invalid("overlong signed varint", .{});
+        return value;
+    }
+    fn blob(r: *Reader) Invalid![]const u8 {
+        const n = try r.uint();
+        if (n > r.remaining()) return invalid("blob exceeds its section", .{});
+        r.pos += n;
+        return r.buf[r.pos - n .. r.pos];
+    }
+    fn count(r: *Reader) Invalid!usize {
+        const n = try r.uint();
+        if (n > r.remaining()) return invalid("vector count exceeds its section", .{});
+        return n;
+    }
+    fn vecU(r: *Reader) Invalid![]const u32 {
+        const n = try r.count();
+        const out = util.alloc(u32, n);
+        for (out) |*x| x.* = try r.uint();
+        return out;
+    }
+    fn bit(r: *Reader, what: []const u8) Invalid!u8 {
+        const b = try r.byte();
+        if (b > 1) return invalid("invalid {s}", .{what});
+        return b;
+    }
+};
+
+/// Number of bytes in the shortest signed LEB128 encoding of `value`.
+fn signedLength(value: i64) usize {
+    var v = value;
+    var n: usize = 1;
+    while (true) : (n += 1) {
+        const b: u8 = @truncate(@as(u64, @bitCast(v)) & 0x7f);
+        v >>= 7;
+        if ((v == 0 and b & 0x40 == 0) or (v == -1 and b & 0x40 != 0)) return n;
+    }
+}
+
+pub fn decode(bytes: []const u8) Invalid!Module {
+    if (bytes.len < 6 or !std.mem.eql(u8, bytes[0..6], &magic)) return invalid("not a UVSB 0.1 module", .{});
+    var top: Reader = .{ .buf = bytes, .pos = 6, .end = bytes.len };
+    var sections: [7]Reader = undefined;
+    for (&sections, 1..) |*s, id| {
+        if (try top.byte() != id) return invalid("expected section {d}", .{id});
+        const len = try top.uint();
+        if (len > top.remaining()) return invalid("section {d} exceeds the module", .{id});
+        s.* = .{ .buf = bytes, .pos = top.pos, .end = top.pos + len };
+        top.pos += len;
+    }
+    if (top.pos != bytes.len) return invalid("trailing bytes after the last section", .{});
+
+    // 1: string pool
+    var rs = &sections[0];
+    const pool = util.alloc([]const u8, try rs.count());
+    for (pool) |*s| {
+        s.* = try rs.blob();
+        if (!std.unicode.utf8ValidateSlice(s.*)) return invalid("string pool entry is not UTF-8", .{});
+    }
+    try done(rs, 1);
+    const Strings = struct {
+        pool: []const []const u8,
+        fn get(self: @This(), r: *Reader, allow_empty: bool) Invalid![]const u8 {
+            const idx = try r.uint();
+            if (idx >= self.pool.len) return invalid("string index out of range", .{});
+            if (!allow_empty and self.pool[idx].len == 0) return invalid("names and keys must be nonempty", .{});
+            return self.pool[idx];
+        }
+    };
+    const strs: Strings = .{ .pool = pool };
+
+    // 2: types
+    var rt = &sections[1];
+    const types = util.alloc(TypeDef, try rt.count());
+    for (types) |*t| {
+        const tg = try rt.byte();
+        t.* = .{ .tag = tg };
+        switch (tg) {
+            tag.record => {
+                t.key = try strs.get(rt, false);
+                t.flags = try rt.bit("type flags");
+                const fields = util.alloc(FieldDef, try rt.count());
+                for (fields) |*f| f.* = .{ .name = try strs.get(rt, false), .type = try rt.uint() };
+                t.fields = fields;
+            },
+            tag.enumeration => {
+                t.key = try strs.get(rt, false);
+                t.flags = try rt.bit("type flags");
+                const cases = util.alloc(CaseDef, try rt.count());
+                for (cases) |*c| c.* = .{ .name = try strs.get(rt, false), .wire_tag = try rt.uint(), .field_count = try rt.uint(), .payload = try rt.uint() };
+                t.cases = cases;
+            },
+            tag.newtype => {
+                t.key = try strs.get(rt, false);
+                t.flags = try rt.bit("type flags");
+                t.base = try rt.uint();
+                t.validator = try rt.uint();
+            },
+            tag.handle => t.key = try strs.get(rt, false),
+            tag.tuple => t.args = try rt.vecU(),
+            tag.option, tag.list, tag.set, tag.task, tag.source => t.args = util.dupe(u32, &.{try rt.uint()}),
+            tag.result, tag.map => {
+                const a = try rt.uint();
+                t.args = util.dupe(u32, &.{ a, try rt.uint() });
+            },
+            else => return invalid("reserved type tag 0x{x}", .{tg}),
+        }
+    }
+    try done(rt, 2);
+
+    // 3: imports
+    var ri = &sections[2];
+    const imports = util.alloc(Import, try ri.count());
+    for (imports) |*m| {
+        const kind = try ri.bit("import kind");
+        const key = try strs.get(ri, false);
+        const params = try ri.vecU();
+        const result = try ri.uint();
+        m.* = .{ .kind = kind, .key = key, .params = params, .result = result, .pure = try ri.bit("purity flag") };
+    }
+    try done(ri, 3);
+
+    // 4: events
+    var re = &sections[3];
+    const events = util.alloc(Event, try re.count());
+    for (events) |*e| e.* = .{ .key = try strs.get(re, false), .owner = try re.uint(), .payload = try re.uint() };
+    try done(re, 4);
+
+    // 5: functions
+    var rf = &sections[4];
+    const functions = util.alloc(Function, try rf.count());
+    for (functions) |*f| {
+        const name = try strs.get(rf, false);
+        const mode = try rf.byte();
+        if (mode > 2) return invalid("invalid definition mode", .{});
+        const params = try rf.vecU();
+        const result = try rf.uint();
+        f.* = .{ .name = name, .mode = mode, .params = params, .result = result, .locals = try rf.vecU() };
+    }
+    try done(rf, 5);
+
+    // 6: bodies
+    var rb = &sections[5];
+    if (try rb.count() != functions.len) return invalid("body count differs from function count", .{});
+    for (functions) |*f| {
+        const code = util.alloc(Instr, try rb.count());
+        if (code.len == 0) return invalid("a body needs at least one instruction", .{});
+        for (code) |*ins| {
+            const opcode = try rb.byte();
+            const op: Op = @fromBackingInt(@intCast(opcode));
+            ins.* = .{ .op = op };
+            switch (op) {
+                .unit, .drop, .dup, .swap, .iadd, .isub, .imul, .idiv, .irem, .ilt, .not, .ret, .fail, .cancel => {},
+                .boolean => ins.a = try rb.bit("BOOL operand"),
+                .byte => ins.a = try rb.byte(),
+                .int => ins.int = try rb.sint(),
+                .string => ins.data = try strs.get(rb, true),
+                .bytes => ins.data = try rb.blob(),
+                .get, .set, .eq, .jmp, .jtrue, .jfalse, .record, .refine, .base, .encode, .decode, .encode_json, .decode_json, .call, .spawn, .uv, .native => ins.a = try rb.uint(),
+                .field, .case => {
+                    ins.a = try rb.uint();
+                    ins.b = try rb.uint();
+                },
+                .@"switch" => {
+                    ins.a = try rb.uint();
+                    ins.targets = try rb.vecU();
+                },
+                .@"defer" => {
+                    ins.a = try rb.byte();
+                    ins.b = try rb.uint();
+                },
+                .wait_event => {
+                    ins.a = try rb.uint();
+                    const arms = util.alloc(Arm, try rb.count());
+                    for (arms) |*arm| arm.* = .{ .slot = try rb.uint(), .event = try rb.uint(), .target = try rb.uint() };
+                    ins.arms = arms;
+                },
+                _ => return invalid("unknown opcode 0x{x}", .{opcode}),
+            }
+        }
+        f.code = code;
+    }
+    try done(rb, 6);
+
+    // 7: entry
+    var rent = &sections[6];
+    const entry = try rent.uint();
+    try done(rent, 7);
+    return .{ .types = types, .imports = imports, .events = events, .functions = functions, .entry = entry };
+}
+
+fn done(r: *const Reader, id: usize) Invalid!void {
+    if (r.pos != r.end) return invalid("unconsumed bytes in section {d}", .{id});
+}
+
+test "signed LEB128 lengths" {
+    try std.testing.expectEqual(@as(usize, 1), signedLength(-1));
+    try std.testing.expectEqual(@as(usize, 1), signedLength(63));
+    try std.testing.expectEqual(@as(usize, 2), signedLength(64));
+    try std.testing.expectEqual(@as(usize, 10), signedLength(std.math.minInt(i64)));
+}
