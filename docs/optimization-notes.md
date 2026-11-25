@@ -1,8 +1,8 @@
 # Optimization and simplification notes
 
 Findings from a review of the Zig VM and of the bytecode it executes. Part 1 is done and measured.
-Part 2 lists changes to the bytecode itself. The first group became UVSB 0.2 and is applied. The rest
-is still open.
+Part 2 lists changes to the bytecode itself: what became UVSB 0.2, what became UVSB 0.3, and what is
+still open.
 
 ## 1. Done in the VM
 
@@ -44,12 +44,9 @@ Tried and dropped:
 
 Not done, and why:
 
-* **Untagged 8-byte values.** The verifier makes operand types static, so tags are redundant for
-  execution. The collector still needs to know which slots hold pointers, which means stack maps per
-  safepoint. That is the largest remaining interpreter win and also the largest change.
 * **One-shot request sources.** Every write, send or file operation allocates a source with two or three
-  event queues. A source with an inline single-event slot would be cheaper. `events` and the echo test
-  did not show it mattering yet.
+  event queues. A source with an inline single-event slot would be cheaper. The `requests` benchmark
+  spends its time in the thread pool round trip, so it would not show.
 
 ## 2. Changes to the bytecode
 
@@ -86,6 +83,52 @@ the table above:
 | `alloc` | 1067 ms | 763 ms |
 | `events` | 109 ms | 96 ms |
 
+### Applied in UVSB 0.3
+
+* **Two operand stacks, scalars and references.** Unit, Bool, Byte and Int live on one stack and
+  everything else on the other. Each instruction takes an operand from the stack of its type, and the
+  instructions that move a value of any type come in two forms (`GET`/`GETR`, `SET`/`SETR`,
+  `DROP`/`DROPR`, `DUP`/`DUPR`, `SWAP`/`SWAPR`, `FIELD`/`FIELDR`, `LIST_AT`/`LIST_ATR`, `RET`/`RETR`).
+  A value is now one untagged 8-byte slot instead of a 16-byte tagged union. The collector scans a
+  task's reference stack and never looks at the scalar one, so it needs no stack maps. Heap aggregates
+  carry a 64-bit mask of their reference fields, which limits a record, tuple or case to 64 fields.
+  Locals are split the same way inside the VM: a frame's scalar locals sit at its base on the scalar
+  stack and its reference locals at its base on the reference stack, so a call still copies nothing.
+* **Empty operand stacks at every suspension.** `WAIT_EVENT`, `AWAIT` and a `CALL` to a task require
+  that nothing but their arguments is on the stacks. The compiler spills pending operands to locals
+  around a wait that sits inside a larger expression; a wait as a statement produces no extra code.
+  A parked task is then its locals and a resume point per frame. In this VM that bought nothing
+  measurable once the stacks were split. It is a guarantee for other implementations (heap frames,
+  state machines, a JIT) more than a simplification here.
+* **`AWAIT import V(target)`.** `let r = op(...)` followed by a wait on every kind of `r`, with `r`
+  unused elsewhere, is one instruction with a target per event kind. The request never becomes a value:
+  no local, no `SET`/`GET`, no wait table. Semantics are exactly those of `UV` plus `WAIT_EVENT`. The
+  VM still allocates the request source internally, so this shrinks code rather than run time.
+* **Fused instructions, chosen from n-gram counts over compiler output.** `TEE`/`TEER` (a `SET` followed
+  by a `GET`, nearly always of the same local, was the most common pair: 56 of 773 instructions), `IADDI`, `INC local k`, `RET_UNIT`, and six
+  compare-and-branch forms `JILT JIGT JILE JIGE JIEQ JINE`. Each is defined as the sequence it replaces.
+* **A peephole pass in the compiler** (`src/compiler/peephole.js`): jump threading, removal of values
+  pushed only to be dropped across a jump, a conditional branch over a `JMP` becoming the opposite
+  branch, and the fusions above.
+
+Static counts over the four examples and the five original benchmarks: 756 instructions in 0.2, 577 in
+0.3. The echo task went from 37 instructions to 25, and the inner loop of `loop` from 19 to 13.
+
+Run times, best of five with the two VMs alternating on the same machine (it was slower that day than
+for the tables above, so compare columns, not tables):
+
+| Benchmark | 0.2 | 0.3 | Change |
+|---|---|---|---|
+| `calls` | 445 ms | 341 ms | -23% |
+| `loop` | 1360 ms | 925 ms | -32% |
+| `lists` | 926 ms | 610 ms | -34% |
+| `alloc` | 780 ms | 579 ms | -26% |
+| `events` | 111 ms | 110 ms | none |
+| `requests` (new: one awaited file write per iteration) | 2865 ms | 2808 ms | none |
+
+Splitting the stacks alone gave `calls` -25%, `lists` -20 to -28%, `alloc` -16 to -19% and `loop` -1%.
+The fused instructions and the peephole pass gave `loop` the rest.
+
 ### Considered and not applied
 
 * **One index space for functions and imports.** It would merge `UV`, `NATIVE` and `CALL`, and the
@@ -94,6 +137,16 @@ the table above:
   type operand and need no import entry.
 
 ### Still open
+
+* **Block-scoped defer.** With `defer` scoped to its block as in Zig, the compiler can emit cleanup
+  inline on normal exits and a static pc-range table can cover traps and cancellation. The run-time
+  defer stack, its captured arguments and both `DEFER` opcodes would go. It changes the language.
+* **Unboxed sums.** `Option` of a reference as a null pointer and field-free enums as small integers,
+  with `SOME`, `NONE`, `JNONE` and a `TRY` for `?`.
+* **A list iteration instruction.** A `for` header is still four instructions and its step two.
+* **Dead stores.** `TEER x` where `x` is never read again is common after a wait arm binds a field
+  only to use it once. Removing it needs liveness, which the peephole pass does not have.
+* **Fixed-width instructions on disk**, so that a loader verifies in place and decodes nothing.
 
 **A ready wait may continue within its quantum** (small, semantic).
 

@@ -88,6 +88,11 @@ fn settle(rt: *Runtime, src: *Source, kind: u32, payload: ?Value) void {
     unpin(&src.obj);
     rt.release();
 }
+fn settleScalar(rt: *Runtime, src: *Source, kind: u32, payload: Value) void {
+    rt.publishScalar(src, kind, payload);
+    unpin(&src.obj);
+    rt.release();
+}
 
 // ---------------------------------------------------------------- endpoints
 
@@ -102,10 +107,10 @@ fn fromSockaddr(rt: *Runtime, sa: *const SockAddr) Value {
     const heap = &rt.heap;
     if (sa.any.sa_family == uv.AF_INET6) {
         const addr: *const [16]u8 = @ptrCast(&sa.in6.sin6_addr);
-        return heap.array(&.{ heap.variant(1, &.{}), heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in6.sin6_port) }, .{ .int = sa.in6.sin6_scope_id } });
+        return heap.array(&.{ heap.variant(1, &.{}, 0), heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in6.sin6_port) }, .{ .int = sa.in6.sin6_scope_id } }, 0b0011);
     }
     const addr: *const [4]u8 = @ptrCast(&sa.in.sin_addr);
-    return heap.array(&.{ heap.variant(0, &.{}), heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in.sin_port) }, .{ .int = 0 } });
+    return heap.array(&.{ heap.variant(0, &.{}, 0), heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in.sin_port) }, .{ .int = 0 } }, 0b0011);
 }
 
 /// Validate an Endpoint record and convert it for libuv.
@@ -309,7 +314,7 @@ pub const Handle = struct {
         switch (h.impl) {
             .stream => |s| {
                 if (s.reads) |r| Runtime.mark(gray, &r.obj);
-                if (s.terminal_val) |v| if (v == .obj) Runtime.mark(gray, v.obj);
+                if (s.terminal_val) |v| Runtime.mark(gray, v.obj);
             },
             .child => |c| for (c.pipes) |pipe| Runtime.mark(gray, &pipe.src.obj),
             else => {},
@@ -501,13 +506,13 @@ pub const Handle = struct {
         const n: usize = @intCast(nread);
         if (h.src.kinds[K.udp_datagram].q.count() >= udp_queue or u.queued + n > udp_bytes) {
             // Drop the datagram and count it on the single pending Overflow event.
-            if (h.src.kinds[K.udp_overflow].q.peek()) |pending| pending.payload.?.int +|= 1 else rt.publish(&h.src, K.udp_overflow, .{ .int = 1 });
+            if (h.src.kinds[K.udp_overflow].q.peek()) |pending| pending.payload.?.int +|= 1 else rt.publishScalar(&h.src, K.udp_overflow, .{ .int = 1 });
             return;
         }
         u.queued += n;
         const data: [*]const u8 = @ptrCast(buf.*.base);
         const from = fromSockaddr(rt, @ptrCast(@alignCast(addr)));
-        const datagram = rt.heap.array(&.{ from, rt.heap.bytes(data[0..n]), .{ .boolean = flags & uv.UV_UDP_PARTIAL != 0 } });
+        const datagram = rt.heap.array(&.{ from, rt.heap.bytes(data[0..n]), .{ .boolean = flags & uv.UV_UDP_PARTIAL != 0 } }, 0b011);
         rt.publishHook(&h.src, K.udp_datagram, datagram, .udp_bytes, h, n);
     }
 
@@ -607,7 +612,7 @@ pub const Handle = struct {
                 if (failed) settle(rt, op.src.?, K.fs_read_error, err) else if (result == 1) settle(rt, op.src.?, K.fs_eof, null) else settle(rt, op.src.?, K.fs_data, rt.heap.bytes(op.buf[0..@intCast(result - 1)]));
                 util.gpa.free(op.buf);
             },
-            .write => if (failed) settle(rt, op.src.?, K.fs_write_error, err) else settle(rt, op.src.?, K.fs_written, .{ .int = @intCast(op.off) }),
+            .write => if (failed) settle(rt, op.src.?, K.fs_write_error, err) else settleScalar(rt, op.src.?, K.fs_written, .{ .int = @intCast(op.off) }),
             .close_request => {
                 if (failed) settle(rt, op.src.?, K.fs_close_error, err) else settle(rt, op.src.?, K.fs_closed, null);
                 h.didRelease(if (failed) @intCast(result) else 0);
@@ -648,7 +653,7 @@ pub const Handle = struct {
         const rt = h.rt;
         const c = &h.impl.child;
         if (!c.live) return;
-        const status = if (term_signal != 0) rt.heap.variant(1, &.{rt.heap.bytes(signalName(term_signal))}) else rt.heap.variant(0, &.{.{ .int = exit_status }});
+        const status = if (term_signal != 0) rt.heap.variant(1, &.{rt.heap.bytes(signalName(term_signal))}, 1) else rt.heap.variant(0, &.{.{ .int = exit_status }}, 0);
         rt.publish(&h.src, K.process_exit, status);
         rt.spend(&h.src, &.{});
         h.endProducer(&c.live);
@@ -797,7 +802,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
                 h.impl.listener.live = true;
                 rt.hold();
                 const port = if (bound.any.sa_family == uv.AF_INET6) bound.in6.sin6_port else bound.in.sin_port;
-                rt.publish(&h.src, K.listener_ready, .{ .int = std.mem.bigToNative(u16, port) });
+                rt.publishScalar(&h.src, K.listener_ready, .{ .int = std.mem.bigToNative(u16, port) });
                 rt.spend(&h.src, &.{K.listener_ready});
             }
             return h.val();

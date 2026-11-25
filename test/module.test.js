@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import { assemble, disassemble, encodeModule, decodeModule, compile, FormatError } from '../src/index.js';
 import { hex, runSource, check as checkBytes, VerifyError, LoadError } from './helpers.js';
 
-const MINIMAL = hex(`55 56 53 42 00 02  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00
+const MINIMAL = hex(`55 56 53 42 00 03  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00
   04 06 01 00 01 00 00 00  05 04 01 02 00 42  06 01 00`);
-const asm = (body, meta = '') => `.module 0.2\n${meta}\n${body}\n.entry main`;
+const asm = (body, meta = '') => `.module 0.3\n${meta}\n${body}\n.entry main`;
 const check = (text) => checkBytes(encodeModule(assemble(text)));
 
 test('minimal module from the specification', () => {
@@ -27,7 +27,7 @@ test('hello assembly runs; INT -1 encodes as 03 7f', async () => {
 test('malformed binaries are rejected', () => {
   const mutate = (fn) => { const b = MINIMAL.slice(); return fn(b) ?? b; };
   const bad = [
-    mutate((b) => { b[5] = 1; }),                                  // a 0.1 module
+    mutate((b) => { b[5] = 2; }),                                  // a 0.2 module
     mutate((b) => Uint8Array.from([...b, 0])),                     // trailing byte
     mutate((b) => { b[b.length - 4] = 0x3f; }),                    // unknown opcode
     mutate((b) => b.slice(0, b.length - 3)),                       // missing entry section
@@ -47,11 +47,11 @@ test('wait tables name locals and event kinds', () => {
   INT 50
   INT 50
   UV timer.start
-  SET interval
+  SETR interval
   INT 1
   INT 0
   UV timer.start
-  SET deadline
+  SETR deadline
   WAIT_EVENT [
     interval Tick -> tick
     deadline Tick -> expired_tick
@@ -80,6 +80,8 @@ save:
 test('hand-written bytecode: cases with fields, list access, comparisons, deferred calls', async () => {
   const program = (tail) => asm(`.func fn show [["n",3]] -> 0 locals []
   GET n
+  CONST "between"
+  DROPR
   NATIVE core.int.to_string
   NATIVE core.print
   RET
@@ -88,8 +90,11 @@ test('hand-written bytecode: cases with fields, list access, comparisons, deferr
   INT 99
   DEFER_FN show
   INT 4
+  CONST "a reference between two scalars does not separate them"
   INT 5
   CASE 6 1
+  SWAPR
+  DROPR
   SWITCH 6 dot rect
 dot:
   UNIT
@@ -106,7 +111,7 @@ rect:
   INT 20
   INT 30
   NATIVE core.list.new
-  DUP
+  DUPR
   LIST_LEN
   CALL show
   DROP
@@ -139,10 +144,148 @@ bad:
   await assert.rejects(runSource(program('  INT 3\n  LIST_AT\n  CALL show\n  RET')), (e) => e.code === 'IndexOutOfRange');
 });
 
+test('fused instructions behave like the sequences they replace', async () => {
+  const meta = '.import [0,"core.int.to_string",[3],4,1]\n.import [0,"core.print",[4],0,0]';
+  const program = (body) => asm(`.func fn show [["n",3]] -> 0 locals []
+  GET n
+  NATIVE core.int.to_string
+  NATIVE core.print
+  RET
+.end
+.func task main [] -> 0 locals [["i",3],["sum",3],["s",4]]
+${body}
+.end`, meta);
+  // sum of 0..4 with INC and a compare-and-branch; TEE and TEER keep the value they store
+  const out = await runSource(program(`  INT 0
+  TEE i
+  SET sum
+loop:
+  GET i
+  INT 5
+  JIGE done
+  GET sum
+  GET i
+  IADD
+  SET sum
+  INC i 1
+  JMP loop
+done:
+  GET sum
+  IADDI -3
+  CALL show
+  DROP
+  CONST "kept"
+  TEER s
+  NATIVE core.print
+  DROP
+  GETR s
+  NATIVE core.print
+  DROP
+  INT 2
+  INT 2
+  JINE bad
+  INT 3
+  INT 2
+  JILE bad
+  INT 2
+  INT 3
+  JIGT bad
+  INT 1
+  INT 1
+  JILT bad
+  INT 7
+  INT 7
+  JIEQ good
+bad:
+  CONST "bad"
+  FAIL
+good:
+  RET_UNIT`));
+  assert.deepEqual(out, ['7', 'kept', 'kept']);
+  const overflow = (ins) => program(`  INT 9223372036854775807\n  SET i\n${ins}\n  RET_UNIT`);
+  await assert.rejects(runSource(overflow('  INC i 1')), (e) => e.code === 'Overflow');
+  await assert.rejects(runSource(overflow('  GET i\n  IADDI 1\n  DROP')), (e) => e.code === 'Overflow');
+  for (const [name, body] of Object.entries({
+    'INC of a local that is not an Int': '  CONST "s"\n  SETR s\n  INC s 1\n  RET_UNIT',
+    'INC of an uninitialized local': '  INC i 1\n  RET_UNIT',
+    'TEE of a reference': '  CONST "s"\n  TEE s\n  DROPR\n  RET_UNIT',
+    'TEER without a value': '  TEER s\n  DROPR\n  RET_UNIT',
+    'RET_UNIT with a value left over': '  INT 1\n  RET_UNIT',
+    'compare-and-branch on a Bool': '  BOOL 1\n  BOOL 1\n  JIEQ 0\n  RET_UNIT',
+  })) assert.throws(() => check(program(body)), VerifyError, name);
+  assert.throws(() => check(asm('.func task main [] -> 0 locals []\n UNIT\n RET\n.end\n.func fn f [] -> 3 locals []\n RET_UNIT\n.end')), VerifyError);
+});
+
+test('the peephole pass threads jumps and fuses pairs without changing behavior', async () => {
+  const src = `task main() -> Unit {
+  let mut i = 0
+  let mut acc = 0
+  loop {
+    if i == 5 { break }
+    if i % 2 == 0 { acc = acc + i } else { acc = i - 1 }
+    i = i + 1
+  }
+  print("\\(acc) \\(i)")
+}`;
+  const mod = compile(src), ops = mod.functions[0].code.map((ins) => ins[0]);
+  for (const op of ['INC', 'JIEQ', 'IADDI']) assert.ok(ops.includes(op), op);
+  assert.ok(!ops.includes('UNIT'), 'no value is pushed just to be dropped');
+  assert.deepEqual(await runSource(src), ['6 5']);
+});
+
+const RELEASE = ['.type [19,"uv.Timer"]', '.type [20,3]', '.type [16,"core.Error",0,[["code",4],["message",4],["native",7]]]',
+  '.type [17,"uv.ReleaseEvent",0,[["Done",0,[]],["Error",1,[8]]]]', '.type [26,9]',
+  '.import [1,"timer.start",[3,3],6,0]', '.import [1,"handle.released",[6],10,0]', '.import [1,"handle.close",[6],0,0]',
+  '.import [0,"core.print",[4],0,0]'].join('\n');
+
+test('AWAIT submits an operation and branches on the event of its request', async () => {
+  const program = (tail) => asm(`.func task main [] -> 0 locals [["t",6]]
+  INT 1000
+  INT 0
+  UV timer.start
+  SETR t
+  GETR t
+  UV handle.close
+  DROP
+  GETR t
+${tail}
+done:
+  CONST "released"
+  NATIVE core.print
+  RET
+failed:
+  DROPR
+  UNIT
+  RET
+.end`, RELEASE);
+  assert.deepEqual(await runSource(program('  AWAIT handle.released done failed')), ['released']);
+  const mod = assemble(program('  AWAIT handle.released done failed'));
+  assert.deepEqual(mod.functions[0].code[8], ['AWAIT', 1, [9, 12]]);
+  assert.deepEqual(assemble(disassemble(mod)), mod);
+  for (const [name, tail] of Object.entries({
+    'a target per event kind': '  AWAIT handle.released done',
+    'the Error target must take the error': '  AWAIT handle.released done done',
+    'an operation that returns a Source': '  AWAIT handle.close done failed',
+    'nothing beneath the arguments': '  INT 1\n  SET n\n  AWAIT handle.released done failed'.replace('INT 1\n  SET n\n', 'DROPR\n  INT 1\n  GETR t\n'),
+  })) assert.throws(() => check(program(tail)), VerifyError, name);
+});
+
+test('the compiler turns a request and the wait on it into AWAIT', () => {
+  const ops = (body) => compile(`task main() -> Unit {\n let t = timer.start(1, 0)\n${body}\n}`).functions[0].code.map((i) => i[0]);
+  const both = 'wait { r.Done => {}\n r.Error(e) => log(e) }';
+  assert.ok(ops(` let r = t.released()\n ${both}`).includes('AWAIT'));
+  assert.ok(ops(` let r = t.released()\n let n = ${both.replace('{}', '1').replace('log(e)', '2')}`).includes('AWAIT'));
+  // not when the request is used again, the wait is partial, or something comes between
+  assert.ok(!ops(` let r = t.released()\n ${both}\n r.dispose()`).includes('AWAIT'));
+  assert.ok(!ops(` let r = t.released()\n wait { r.Done => {} }`).includes('AWAIT'));
+  assert.ok(!ops(` let r = t.released()\n t.close()\n ${both}`).includes('AWAIT'));
+  assert.ok(!ops(` let r = t.released()\n wait { r.Done => {}\n r.Error(e) => log(e)\n t.Tick => {} }`).includes('AWAIT'));
+});
+
 test('verifier rejects invalid modules before execution', () => {
   const timer = '.type [19,"uv.Timer"]\n.import [1,"timer.start",[3,3],6,0]';
   const main = (body, locals = '[]') => `.func task main [] -> 0 locals ${locals}\n${body}\n.end`;
-  const start = ' INT 1\n INT 0\n UV timer.start\n SET t\n';
+  const start = ' INT 1\n INT 0\n UV timer.start\n SETR t\n';
   const cases = {
     'branch into another procedure': asm(`.func fn other [] -> 0 locals []\n UNIT\n UNIT\n DROP\n RET\n.end\n${main(' JMP 3')}`),
     'jump past the final instruction': asm(main(' BOOL 1\n JFALSE 4\n UNIT\n RET')),
@@ -161,14 +304,25 @@ test('verifier rejects invalid modules before execution', () => {
     'stack underflow': asm(main(' DROP\n UNIT\n RET')),
     'RET with extra values': asm(main(' UNIT\n UNIT\n RET')),
     'wait in a fn': asm(`.func fn f [["t",6]] -> 0 locals []\n WAIT_EVENT t:0:d\nd:\n UNIT\n RET\n.end\n${main(' UNIT\n RET')}`, timer),
-    'CASE without its fields': asm(main(' CASE 6 1\n DROP\n UNIT\n RET'), '.type [20,3]'),
-    'CASE with a field of the wrong type': asm(main(' CONST "x"\n CASE 6 1\n DROP\n UNIT\n RET'), '.type [20,3]'),
+    'CASE without its fields': asm(main(' CASE 6 1\n DROPR\n UNIT\n RET'), '.type [20,3]'),
+    'CASE with a field of the wrong type': asm(main(' CONST "x"\n CASE 6 1\n DROPR\n UNIT\n RET'), '.type [20,3]'),
     'SWITCH with too few targets': asm(main(' CASE 6 0\n SWITCH 6 a\na:\n UNIT\n RET'), '.type [20,3]'),
     'SWITCH target ignoring the fields': asm(main(' INT 1\n CASE 6 1\n SWITCH 6 a a\na:\n UNIT\n RET'), '.type [20,3]'),
     'EQ_BYTES on integers': asm(main(' INT 1\n INT 2\n EQ_BYTES\n DROP\n UNIT\n RET')),
     'EQ_BYTES on a string and bytes': asm(main(' CONST "a"\n CONST b"a"\n EQ_BYTES\n DROP\n UNIT\n RET')),
     'ordering an Int against a Byte': asm(main(' INT 1\n BYTE 2\n ILT\n DROP\n UNIT\n RET')),
     'LIST_AT without a list': asm(main(' INT 0\n INT 0\n LIST_AT\n DROP\n UNIT\n RET')),
+    'GET of a reference local': asm(main(' CONST "s"\n SETR x\n GET x\n DROP\n UNIT\n RET', '[["x",4]]')),
+    'SETR of a scalar local': asm(main(' INT 1\n SETR x\n UNIT\n RET', '[["x",3]]')),
+    'DROP of a reference': asm(main(' CONST "s"\n DROP\n UNIT\n RET')),
+    'DUPR of a scalar': asm(main(' INT 1\n DUPR\n DROP\n DROP\n UNIT\n RET')),
+    'FIELD of a reference field': asm(main(' INT 1\n CONST "s"\n RECORD 6\n FIELD 6 1\n DROP\n UNIT\n RET'), '.type [27,[3,4]]'),
+    'LIST_AT of a reference element': asm(main(' CONST "s"\n NATIVE 0\n INT 0\n LIST_AT\n DROP\n UNIT\n RET'), '.type [22,4]\n.import [0,"core.list.new",[4],6,1]'),
+    'RET of a reference result': asm(`.func fn f [] -> 4 locals []\n CONST "s"\n RET\n.end\n${main(' UNIT\n RET')}`),
+    'RETR of a scalar result': asm(main(' UNIT\n RETR')),
+    'wait with an operand on the stack': asm(main(`${start} INT 1\n WAIT_EVENT t:0:done\ndone:\n DROP\n UNIT\n RET`, '[["t",6]]'), timer),
+    'task call with an operand beneath its arguments': asm(`.func task t [["n",3]] -> 3 locals []\n GET n\n RET\n.end\n${main(' INT 1\n INT 2\n CALL t\n IADD\n DROP\n UNIT\n RET')}`),
+    'AWAIT in a fn': asm(`.func fn f [["t",6]] -> 0 locals []\n GETR t\n AWAIT 1 d d\nd:\n UNIT\n RET\n.end\n${main(' UNIT\n RET')}`, RELEASE),
     'unknown import': asm(main(' UNIT\n RET'), '.import [0,"core.nope",[],0,1]'),
     'wrong import signature': asm(main(' UNIT\n RET'), '.import [0,"core.print",[3],0,0]'),
     'wrong purity': asm(main(' UNIT\n RET'), '.import [0,"core.print",[4],0,1]'),
@@ -178,7 +332,7 @@ test('verifier rejects invalid modules before execution', () => {
     'unhashable map key': asm(main(' UNIT\n RET'), '.type [22,3]\n.type [23,6,3]'),
     'ordinary enum with wire tags': asm(main(' UNIT\n RET'), '.type [17,"app.E",0,[["A",5,[]]]]'),
     'non-task entry': asm('.func fn main [] -> 0 locals []\n UNIT\n RET\n.end'),
-    'impure call in a validator': asm(`.func pure v [["s",4]] -> 1 locals []\n GET s\n NATIVE 0\n BOOL 1\n RET\n.end\n${main(' UNIT\n RET')}`, '.import [0,"core.print",[4],0,0]'),
+    'impure call in a validator': asm(`.func pure v [["s",4]] -> 1 locals []\n GETR s\n NATIVE 0\n BOOL 1\n RET\n.end\n${main(' UNIT\n RET')}`, '.import [0,"core.print",[4],0,0]'),
   };
   for (const [name, text] of Object.entries(cases)) {
     assert.throws(() => check(text), VerifyError, name);
@@ -187,10 +341,12 @@ test('verifier rejects invalid modules before execution', () => {
   check(asm(main(`${start} WAIT_EVENT t:0:done\ndone:\n UNIT\n RET`, '[["t",6]]'), timer));
 });
 
-test('compiled worked programs verify and survive an assembly round trip', async () => {
+test('every example verifies and survives an assembly round trip', async () => {
   const fs = await import('node:fs');
-  for (const name of ['tcp-echo', 'udp-pubsub']) {
-    const bytes = encodeModule(compile(fs.readFileSync(new URL(`../examples/${name}.uvs`, import.meta.url), 'utf8')));
+  const dir = new URL('../examples/', import.meta.url);
+  for (const name of fs.readdirSync(dir)) {
+    const text = fs.readFileSync(new URL(name, dir), 'utf8');
+    const bytes = encodeModule(name.endsWith('.uva') ? assemble(text) : compile(text));
     checkBytes(bytes);
     assert.deepEqual(encodeModule(assemble(disassemble(decodeModule(bytes)))), bytes, name);
   }

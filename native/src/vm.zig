@@ -37,6 +37,8 @@ pub const Event = struct {
     seq: u64,
     /// The kind's single field, or null for a kind that carries nothing.
     payload: ?Value,
+    /// The field is a scalar rather than a reference.
+    scalar: bool = false,
     hook: Hook = .none,
     ctx: ?*anyopaque = null,
     n: usize = 0,
@@ -79,13 +81,19 @@ pub const Wait = struct { task: *Task, arms: []Arm };
 // -------------------------------------------------------------------- tasks
 
 /// A deferred call: a function or an import, with its captured arguments.
+/// The arguments are in declaration order.
 pub const Defer = struct { import: bool, index: u32, args: []Value };
+
+fn truth(b: bool) Value {
+    return .{ .int = @intFromBool(b) };
+}
 
 pub const Frame = struct {
     func: *const verify.Function,
     pc: u32 = 0,
-    /// Index of this frame's first local in the stack's value array.
-    base: usize,
+    /// This frame's first scalar local and first reference local.
+    sbase: usize,
+    rbase: usize,
     defers: util.Vec(Defer) = .{},
 
     fn deinit(f: *Frame) void {
@@ -94,48 +102,127 @@ pub const Frame = struct {
     }
 };
 
-/// A guest call stack. Locals and operands of every frame live in one
-/// contiguous array: a frame's locals start where its arguments were pushed,
-/// and its operands follow them, so a call copies nothing and allocates
-/// nothing unless the array has to grow.
+/// A guest call stack: one array of scalars and one of references. Each
+/// frame's locals sit at its base on the array of their kind and its operands
+/// follow them. Arguments are pushed where the callee's parameters live, so a
+/// call copies nothing. The collector scans the reference array and never
+/// looks at the scalar one.
 pub const Stack = struct {
     frames: util.Vec(Frame) = .{},
-    vals: []Value = &.{},
-    /// One past the top operand of the innermost frame (valid while not executing).
+    s: []Value = &.{},
+    r: []Value = &.{},
+    /// One past the top scalar and the top reference of the innermost frame
+    /// (valid while not executing).
     sp: usize = 0,
+    rp: usize = 0,
 
-    fn ensure(s: *Stack, need: usize) void {
-        if (need <= s.vals.len) return;
-        s.vals = util.gpa.realloc(s.vals, @max(need, s.vals.len * 2, 32)) catch util.oom();
+    /// Both arrays share one allocation: scalars first, references after them.
+    fn block(st: *Stack) []Value {
+        return st.s.ptr[0 .. st.s.len + st.r.len];
     }
-    /// Enter `func`, whose arguments are the top `func.params.len` values.
-    fn enter(s: *Stack, func: *const verify.Function) void {
-        const base = s.sp - func.params.len;
-        const operands = base + func.locals.len;
-        s.ensure(operands + func.max_stack);
-        @memset(s.vals[s.sp..operands], .unit);
-        s.sp = operands;
-        s.frames.push(.{ .func = func, .base = base });
+    fn ensure(st: *Stack, need_s: usize, need_r: usize) void {
+        if (need_s <= st.s.len and need_r <= st.r.len) return;
+        const cap_s = if (need_s > st.s.len) @max(need_s, st.s.len * 2, 16) else st.s.len;
+        const cap_r = if (need_r > st.r.len) @max(need_r, st.r.len * 2, 16) else st.r.len;
+        const fresh = util.alloc(Value, cap_s + cap_r);
+        @memcpy(fresh[0..st.sp], st.s[0..st.sp]);
+        @memcpy(fresh[cap_s..][0..st.rp], st.r[0..st.rp]);
+        if (st.block().len > 0) util.gpa.free(st.block());
+        st.s = fresh[0..cap_s];
+        st.r = fresh[cap_s..];
     }
-    fn init(func: *const verify.Function, args: []const Value) Stack {
-        var s: Stack = .{};
-        s.ensure(args.len);
-        @memcpy(s.vals[0..args.len], args);
-        s.sp = args.len;
-        s.enter(func);
-        return s;
+    /// Room for the first frame, so that entering it does not reallocate.
+    fn reserve(st: *Stack, func: *const verify.Function) void {
+        st.ensure(func.scalar_locals + func.max_stack, func.ref_locals + func.max_stack);
     }
-    fn deinit(s: *Stack) void {
-        for (s.frames.slice()) |*f| f.deinit();
-        s.frames.deinit();
-        util.gpa.free(s.vals);
-        s.* = .{};
+    /// Enter `func`, whose arguments are on top of the two stacks.
+    fn enter(st: *Stack, func: *const verify.Function) void {
+        const sbase = st.sp - func.scalar_params;
+        const rbase = st.rp - func.ref_params;
+        const s_operands = sbase + func.scalar_locals;
+        const r_operands = rbase + func.ref_locals;
+        st.ensure(s_operands + func.max_stack, r_operands + func.max_stack);
+        @memset(st.s[st.sp..s_operands], Value.unit);
+        @memset(st.r[st.rp..r_operands], Value.nil);
+        st.sp = s_operands;
+        st.rp = r_operands;
+        st.frames.push(.{ .func = func, .sbase = sbase, .rbase = rbase });
     }
-    fn push(s: *Stack, v: Value) void {
-        s.vals[s.sp] = v;
-        s.sp += 1;
+    fn init(func: *const verify.Function, scalars: []const Value, refs: []const Value) Stack {
+        var st: Stack = .{};
+        st.reserve(func);
+        @memcpy(st.s[0..scalars.len], scalars);
+        @memcpy(st.r[0..refs.len], refs);
+        st.sp = scalars.len;
+        st.rp = refs.len;
+        st.enter(func);
+        return st;
+    }
+    /// Like `init`, with the arguments in declaration order.
+    fn initOrdered(func: *const verify.Function, args: []const Value) Stack {
+        var st: Stack = .{};
+        st.reserve(func);
+        for (func.params, args) |t, v| st.push(v, t.isRef());
+        st.enter(func);
+        return st;
+    }
+    fn deinit(st: *Stack) void {
+        for (st.frames.slice()) |*f| f.deinit();
+        st.frames.deinit();
+        if (st.block().len > 0) util.gpa.free(st.block());
+        st.* = .{};
+    }
+    fn push(st: *Stack, v: Value, is_ref: bool) void {
+        if (is_ref) {
+            st.r[st.rp] = v;
+            st.rp += 1;
+        } else {
+            st.s[st.sp] = v;
+            st.sp += 1;
+        }
     }
 };
+
+/// Pop `dst.len` values, last on top, each from the stack its mask bit names.
+fn gather(dst: []Value, mask: u64, sp: *[*]Value, rp: *[*]Value) void {
+    var i = dst.len;
+    while (i > 0) {
+        i -= 1;
+        if (value.refAt(mask, i)) {
+            rp.* -= 1;
+            dst[i] = rp.*[0];
+        } else {
+            sp.* -= 1;
+            dst[i] = sp.*[0];
+        }
+    }
+}
+/// Push `src` in order, each value onto the stack its mask bit names.
+fn spread(src: []const Value, mask: u64, sp: *[*]Value, rp: *[*]Value) void {
+    for (src, 0..) |v, i| {
+        if (value.refAt(mask, i)) {
+            rp.*[0] = v;
+            rp.* += 1;
+        } else {
+            sp.*[0] = v;
+            sp.* += 1;
+        }
+    }
+}
+/// Pop the arguments of a call in declaration order.
+fn gatherArgs(dst: []Value, params: []const *const Ty, sp: *[*]Value, rp: *[*]Value) void {
+    var i = dst.len;
+    while (i > 0) {
+        i -= 1;
+        if (params[i].isRef()) {
+            rp.* -= 1;
+            dst[i] = rp.*[0];
+        } else {
+            sp.* -= 1;
+            dst[i] = sp.*[0];
+        }
+    }
+}
 
 const Failure = struct { trap: TrapInfo, seq: u64, observed: bool = false };
 
@@ -146,7 +233,10 @@ pub const Task = struct {
     wait: ?*Wait = null,
     pending: ?TrapInfo = null,
     cancel_requested: bool = false,
-    result: Value = .unit,
+    /// The request an AWAIT is parked on.
+    awaiting: ?*Source = null,
+    /// The task function returns a reference.
+    result_ref: bool = false,
     prev: ?*Task = null,
     next: ?*Task = null,
 
@@ -155,8 +245,8 @@ pub const Task = struct {
     }
 };
 
-const Ctx = struct { stack: *Stack, task: ?*Task, result: Value = .unit };
-const Status = enum { yield, done, park, ready };
+/// How a run of the interpreter ended; `done` carries the function's result.
+const Status = union(enum) { yield, done: Value, park, ready };
 
 // ------------------------------------------------------------------ runtime
 
@@ -208,7 +298,7 @@ pub const Runtime = struct {
 
     /// Start the entry task. The caller then runs the loop.
     pub fn start(rt: *Runtime) void {
-        rt.root = rt.spawn(rt.prog.entry, &.{});
+        rt.root = rt.spawn(rt.prog.entry, &.{}, &.{});
     }
 
     pub fn trap(rt: *Runtime, code: []const u8, comptime f: []const u8, args: anytype) Trap {
@@ -226,12 +316,21 @@ pub const Runtime = struct {
         return s;
     }
 
-    /// Publish an event of `kind`. `payload` is the kind's field, or null if it has none.
+    /// Publish an event of `kind`. `payload` is the kind's field when that is
+    /// a reference, or null if the kind has no field.
     pub fn publish(rt: *Runtime, src: *Source, kind: u32, payload: ?Value) void {
-        rt.publishHook(src, kind, payload, .none, null, 0);
+        rt.post(src, kind, .{ .seq = 0, .payload = payload });
+    }
+    /// Publish an event whose field is a scalar.
+    pub fn publishScalar(rt: *Runtime, src: *Source, kind: u32, payload: Value) void {
+        rt.post(src, kind, .{ .seq = 0, .payload = payload, .scalar = true });
     }
     pub fn publishHook(rt: *Runtime, src: *Source, kind: u32, payload: ?Value, hook: Hook, ctx: ?*anyopaque, n: usize) void {
-        const ev: Event = .{ .seq = rt.seq, .payload = payload, .hook = hook, .ctx = ctx, .n = n };
+        rt.post(src, kind, .{ .seq = 0, .payload = payload, .hook = hook, .ctx = ctx, .n = n });
+    }
+    fn post(rt: *Runtime, src: *Source, kind: u32, event: Event) void {
+        var ev = event;
+        ev.seq = rt.seq;
         if (src.disposed) return rt.discard(ev);
         rt.seq += 1;
         const k = &src.kinds[kind];
@@ -268,12 +367,13 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------ scheduling
 
-    pub fn spawn(rt: *Runtime, fi: u32, args: []const Value) *Task {
+    pub fn spawn(rt: *Runtime, fi: u32, scalars: []const Value, refs: []const Value) *Task {
         const task = util.create(Task);
-        task.* = .{ .src = .{ .role = .task, .one_shot = true } };
+        const func = &rt.prog.functions[fi];
+        task.* = .{ .src = .{ .role = .task, .one_shot = true }, .result_ref = func.result.isRef() };
         task.src.setKinds(2); // Done, Error
         rt.heap.track(&task.src.obj, @sizeOf(Task));
-        task.stack = Stack.init(&rt.prog.functions[fi], args);
+        task.stack = Stack.init(func, scalars, refs);
         task.next = rt.tasks;
         if (rt.tasks) |head| head.prev = task;
         rt.tasks = task;
@@ -333,9 +433,9 @@ pub const Runtime = struct {
             return;
         };
         switch (status) {
-            .done => {
+            .done => |result| {
                 task.stack.deinit();
-                rt.finishTask(task, null, task.result);
+                rt.finishTask(task, null, result);
             },
             .park => {},
             .yield, .ready => rt.makeReady(task),
@@ -348,10 +448,7 @@ pub const Runtime = struct {
             return error.Trap;
         }
         if (task.cancel_requested) return rt.trap("Cancelled", "task was cancelled", .{});
-        var ctx: Ctx = .{ .stack = &task.stack, .task = task };
-        const status = try rt.exec(&ctx, quantum);
-        if (status == .done) task.result = ctx.result;
-        return status;
+        return rt.exec(&task.stack, task, quantum);
     }
 
     /// Run the deferred calls of every remaining frame, then free the stack.
@@ -391,7 +488,7 @@ pub const Runtime = struct {
                 if (!rt.stopped and rt.failure == null) rt.failure = info;
                 rt.cancelAll();
             } else if (!cancelled) rt.failed.push(failure);
-        } else rt.publish(&task.src, K.task_done, result);
+        } else if (task.result_ref) rt.publish(&task.src, K.task_done, result) else rt.publishScalar(&task.src, K.task_done, result);
         rt.schedule();
     }
 
@@ -453,18 +550,19 @@ pub const Runtime = struct {
             arm.q.waiter = null;
         };
         wait.task.wait = null;
+        wait.task.awaiting = null;
         util.gpa.free(wait.arms);
         util.gpa.destroy(wait);
     }
     /// Take the head event of `arm`, running its consumption hook.
-    fn take(arm: *const Arm) ?Value {
+    fn take(arm: *const Arm) Event {
         const ev = arm.q.q.shift().?;
         switch (ev.hook) {
             .udp_bytes => host.udpConsumed(ev.ctx.?, ev.n),
             .observe_failure => @as(*Failure, @ptrCast(@alignCast(ev.ctx.?))).observed = true,
             else => {},
         }
-        return ev.payload;
+        return ev;
     }
     fn reevaluate(rt: *Runtime, wait: *Wait) void {
         const task = wait.task;
@@ -474,11 +572,36 @@ pub const Runtime = struct {
             // The parked frame resumes at the arm's target with the payload on top.
             const frames = task.stack.frames.slice();
             frames[frames.len - 1].pc = chosen.target;
-            if (take(&chosen)) |payload| task.stack.push(payload);
+            const ev = take(&chosen);
+            if (ev.payload) |payload| task.stack.push(payload, !ev.scalar);
             rt.makeReady(task);
         } else if (allSpent(wait.arms)) {
             rt.trapWaiter(wait, .{ .code = "ExhaustedSource", .message = "every arm of this wait is permanently spent" });
         }
+    }
+    /// Take an event that is already queued for one of `arms`, or park
+    /// `task` until one is published. The caller has written the stack tops
+    /// back; `arms` now belongs to the wait.
+    fn waitOn(rt: *Runtime, st: *Stack, task: *Task, arms: []Arm) Trap!Status {
+        errdefer task.awaiting = null;
+        if (pick(arms)) |arm| {
+            // Even an already-ready wait yields before its target runs.
+            const ev = take(arm);
+            if (ev.payload) |payload| st.push(payload, !ev.scalar);
+            st.frames.slice()[st.frames.len() - 1].pc = arm.target;
+            util.gpa.free(arms);
+            task.awaiting = null;
+            return .ready;
+        }
+        if (allSpent(arms)) return rt.trap("ExhaustedSource", "every arm of this wait is permanently spent", .{});
+        const wait = util.create(Wait);
+        wait.* = .{ .task = task, .arms = arms };
+        for (arms) |arm| {
+            if (!arm.q.spent) arm.q.waiter = wait;
+        }
+        task.wait = wait;
+        task.state = .parked;
+        return .park; // the chosen arm's field, if any, is pushed on wake-up
     }
     fn trapWaiter(rt: *Runtime, wait: *Wait, info: TrapInfo) void {
         const task = wait.task;
@@ -490,21 +613,25 @@ pub const Runtime = struct {
     // ---------------------------------------------------- interpreter
 
     /// Run a non-suspending function to completion (deferred calls, validators).
+    /// `args` are in declaration order.
     pub fn callSync(rt: *Runtime, fi: u32, args: []const Value, fuel: u64) Trap!Value {
-        var stack = Stack.init(&rt.prog.functions[fi], args);
-        var ctx: Ctx = .{ .stack = &stack, .task = null };
-        const status = rt.exec(&ctx, fuel) catch |e| {
+        var stack = Stack.initOrdered(&rt.prog.functions[fi], args);
+        const status = rt.exec(&stack, null, fuel) catch |e| {
             const info = rt.cur;
             rt.unwind(&stack);
             rt.cur = info;
             return e;
         };
-        if (status != .done) {
-            rt.unwind(&stack);
-            return rt.trap("ValidationBudget", "validation work limit exhausted", .{});
+        switch (status) {
+            .done => |result| {
+                stack.deinit();
+                return result;
+            },
+            else => {
+                rt.unwind(&stack);
+                return rt.trap("ValidationBudget", "validation work limit exhausted", .{});
+            },
         }
-        stack.deinit();
-        return ctx.result;
     }
 
     pub fn validate(rt: *Runtime, ty: *const Ty, s: Value) Trap!bool {
@@ -517,53 +644,61 @@ pub const Runtime = struct {
     }
 
     /// The interpreter loop. The verifier has already proved operand types,
-    /// stack depth and branch targets, so the innermost frame's state is kept
-    /// in locals (`pc`, `sp`, `locals`, `code`) and written back only when
-    /// control leaves the frame.
-    fn exec(rt: *Runtime, ctx: *Ctx, limit: u64) Trap!Status {
+    /// stack depths and branch targets, so no handler inspects a value to
+    /// find out what it is. The innermost frame's state is kept in locals
+    /// (`pc`, the two stack pointers, the two local bases, `code`) and written
+    /// back only when control leaves the frame.
+    ///
+    /// `sp` and `sl` are the scalar stack and this frame's scalar locals;
+    /// `rp` and `rl` are the same for references.
+    fn exec(rt: *Runtime, st: *Stack, running: ?*Task, limit: u64) Trap!Status {
         const prog = rt.prog;
         const tys = prog.tys;
-        const st = ctx.stack;
 
         var frame: *Frame = &st.frames.slice()[st.frames.len() - 1];
         var code: [*]const module.Instr = frame.func.code.ptr;
         var consts = rt.constsOf(frame.func);
-        var locals: [*]Value = st.vals.ptr + frame.base;
-        var sp: [*]Value = st.vals.ptr + st.sp; // one past the top operand
+        var sl: [*]Value = st.s.ptr + frame.sbase;
+        var rl: [*]Value = st.r.ptr + frame.rbase;
+        var sp: [*]Value = st.s.ptr + st.sp; // one past the top scalar
+        var rp: [*]Value = st.r.ptr + st.rp; // one past the top reference
         var pc: u32 = frame.pc;
 
-        // A handler that overwrites a stack slot computes its result into a
-        // local first: `slot = .{ .boolean = slot.int < x }` would set the
-        // union tag before reading the operand.
         var fuel = limit;
         while (fuel > 0) : (fuel -= 1) {
             const ins = code[pc];
             pc += 1;
             switch (ins.op) {
-                // ---- constants and the operand stack
+                // ---- constants
                 .unit => {
                     sp[0] = .unit;
                     sp += 1;
                 },
                 .boolean => {
-                    sp[0] = .{ .boolean = ins.a == 1 };
+                    sp[0] = .{ .int = ins.a };
                     sp += 1;
                 },
                 .byte => {
-                    sp[0] = .{ .byte = @intCast(ins.a) };
+                    sp[0] = .{ .int = ins.a };
                     sp += 1;
                 },
-                .int, .string, .bytes => {
+                .int => {
                     sp[0] = consts[ins.a];
                     sp += 1;
                 },
+                .string, .bytes => {
+                    rp[0] = consts[ins.a];
+                    rp += 1;
+                },
+
+                // ---- the scalar stack
                 .get => {
-                    sp[0] = locals[ins.a];
+                    sp[0] = sl[ins.a];
                     sp += 1;
                 },
                 .set => {
                     sp -= 1;
-                    locals[ins.a] = sp[0];
+                    sl[ins.a] = sp[0];
                 },
                 .drop => sp -= 1,
                 .dup => {
@@ -572,24 +707,78 @@ pub const Runtime = struct {
                 },
                 .swap => std.mem.swap(Value, &(sp - 1)[0], &(sp - 2)[0]),
 
+                // ---- the reference stack
+                .getr => {
+                    rp[0] = rl[ins.a];
+                    rp += 1;
+                },
+                .setr => {
+                    rp -= 1;
+                    rl[ins.a] = rp[0];
+                },
+                .dropr => rp -= 1,
+                .dupr => {
+                    rp[0] = (rp - 1)[0];
+                    rp += 1;
+                },
+                .swapr => std.mem.swap(Value, &(rp - 1)[0], &(rp - 2)[0]),
+
+                // ---- fused forms: each does what the sequence in its comment does
+                .tee => sl[ins.a] = (sp - 1)[0], // SET a; GET a
+                .teer => rl[ins.a] = (rp - 1)[0], // SETR a; GETR a
+                .iaddi => { // INT k; IADD
+                    const r = @addWithOverflow((sp - 1)[0].int, consts[ins.a].int);
+                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
+                    (sp - 1)[0].int = r[0];
+                },
+                .inc => { // GET a; INT k; IADD; SET a
+                    const r = @addWithOverflow(sl[ins.a].int, consts[ins.b].int);
+                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
+                    sl[ins.a].int = r[0];
+                },
+                .jilt => { // ILT; JTRUE
+                    sp -= 2;
+                    if (sp[0].int < sp[1].int) pc = ins.a;
+                },
+                .jigt => {
+                    sp -= 2;
+                    if (sp[0].int > sp[1].int) pc = ins.a;
+                },
+                .jile => {
+                    sp -= 2;
+                    if (sp[0].int <= sp[1].int) pc = ins.a;
+                },
+                .jige => {
+                    sp -= 2;
+                    if (sp[0].int >= sp[1].int) pc = ins.a;
+                },
+                .jieq => {
+                    sp -= 2;
+                    if (sp[0].int == sp[1].int) pc = ins.a;
+                },
+                .jine => {
+                    sp -= 2;
+                    if (sp[0].int != sp[1].int) pc = ins.a;
+                },
+
                 // ---- Int arithmetic and Bool negation
                 .iadd => {
                     sp -= 1;
                     const r = @addWithOverflow((sp - 1)[0].int, sp[0].int);
                     if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0] = .{ .int = r[0] };
+                    (sp - 1)[0].int = r[0];
                 },
                 .isub => {
                     sp -= 1;
                     const r = @subWithOverflow((sp - 1)[0].int, sp[0].int);
                     if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0] = .{ .int = r[0] };
+                    (sp - 1)[0].int = r[0];
                 },
                 .imul => {
                     sp -= 1;
                     const r = @mulWithOverflow((sp - 1)[0].int, sp[0].int);
                     if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0] = .{ .int = r[0] };
+                    (sp - 1)[0].int = r[0];
                 },
                 .idiv => {
                     sp -= 1;
@@ -597,82 +786,68 @@ pub const Runtime = struct {
                     const b = sp[0].int;
                     if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
                     if (b == -1 and a == std.math.minInt(i64)) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0] = .{ .int = @divTrunc(a, b) };
+                    (sp - 1)[0].int = @divTrunc(a, b);
                 },
                 .irem => {
                     sp -= 1;
                     const a = (sp - 1)[0].int;
                     const b = sp[0].int;
                     if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
-                    (sp - 1)[0] = .{ .int = if (b == -1) 0 else @rem(a, b) };
+                    (sp - 1)[0].int = if (b == -1) 0 else @rem(a, b);
                 },
-                .not => {
-                    const r = !(sp - 1)[0].boolean;
-                    (sp - 1)[0] = .{ .boolean = r };
-                },
+                .not => (sp - 1)[0] = truth(!(sp - 1)[0].boolean),
 
                 // ---- ordered comparison
                 .ilt => {
                     sp -= 1;
-                    const r = (sp - 1)[0].int < sp[0].int;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].int < sp[0].int);
                 },
                 .igt => {
                     sp -= 1;
-                    const r = (sp - 1)[0].int > sp[0].int;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].int > sp[0].int);
                 },
                 .ile => {
                     sp -= 1;
-                    const r = (sp - 1)[0].int <= sp[0].int;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].int <= sp[0].int);
                 },
                 .ige => {
                     sp -= 1;
-                    const r = (sp - 1)[0].int >= sp[0].int;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].int >= sp[0].int);
                 },
                 .blt => {
                     sp -= 1;
-                    const r = (sp - 1)[0].byte < sp[0].byte;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].byte < sp[0].byte);
                 },
                 .bgt => {
                     sp -= 1;
-                    const r = (sp - 1)[0].byte > sp[0].byte;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].byte > sp[0].byte);
                 },
                 .ble => {
                     sp -= 1;
-                    const r = (sp - 1)[0].byte <= sp[0].byte;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].byte <= sp[0].byte);
                 },
                 .bge => {
                     sp -= 1;
-                    const r = (sp - 1)[0].byte >= sp[0].byte;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].byte >= sp[0].byte);
                 },
 
                 // ---- equality
                 .eq_int => {
                     sp -= 1;
-                    const r = (sp - 1)[0].int == sp[0].int;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].int == sp[0].int);
                 },
                 .eq_bool => {
                     sp -= 1;
-                    const r = (sp - 1)[0].boolean == sp[0].boolean;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].boolean == sp[0].boolean);
                 },
                 .eq_byte => {
                     sp -= 1;
-                    const r = (sp - 1)[0].byte == sp[0].byte;
-                    (sp - 1)[0] = .{ .boolean = r };
+                    (sp - 1)[0] = truth((sp - 1)[0].byte == sp[0].byte);
                 },
                 .eq_bytes => {
-                    sp -= 1;
-                    const r = std.mem.eql(u8, (sp - 1)[0].blob(), sp[0].blob());
-                    (sp - 1)[0] = .{ .boolean = r };
+                    rp -= 2;
+                    sp[0] = truth(std.mem.eql(u8, rp[0].blob(), rp[1].blob()));
+                    sp += 1;
                 },
 
                 // ---- control
@@ -687,176 +862,221 @@ pub const Runtime = struct {
                 },
                 .@"switch" => {
                     // Replace the value with its case's fields and branch on the case.
-                    const v = (sp - 1)[0].variant();
-                    const fields = v.fields();
-                    sp -= 1;
-                    @memcpy(sp[0..fields.len], fields);
-                    sp += fields.len;
+                    rp -= 1;
+                    const v = rp[0].variant();
+                    spread(v.fields(), v.mask, &sp, &rp);
                     pc = frame.func.tables[ins.b][v.tag];
                 },
 
                 // ---- aggregates
                 .record => {
-                    const n = tys[ins.a].items.len;
-                    sp -= n;
-                    const made = rt.heap.array(sp[0..n]);
-                    sp[0] = made;
-                    sp += 1;
+                    const t = tys[ins.a];
+                    const made = rt.heap.newArray(t.items.len, t.mask);
+                    gather(made.items(), t.mask, &sp, &rp);
+                    rp[0] = .{ .obj = &made.obj };
+                    rp += 1;
                 },
                 .field => {
-                    const item = (sp - 1)[0].array()[ins.b];
-                    (sp - 1)[0] = item;
-                },
-                .case => {
-                    const n = tys[ins.a].cases[ins.b].fields.len;
-                    sp -= n;
-                    const made = rt.heap.variant(ins.b, sp[0..n]);
-                    sp[0] = made;
+                    rp -= 1;
+                    sp[0] = rp[0].array()[ins.b];
                     sp += 1;
                 },
+                .fieldr => {
+                    const item = (rp - 1)[0].array()[ins.b];
+                    (rp - 1)[0] = item;
+                },
+                .case => {
+                    const c = &tys[ins.a].cases[ins.b];
+                    const made = rt.heap.newVariant(ins.b, c.fields.len);
+                    if (c.fields.len > 0) {
+                        gather(made.fields(), c.mask, &sp, &rp);
+                        made.mask = c.mask;
+                    }
+                    rp[0] = .{ .obj = &made.obj };
+                    rp += 1;
+                },
                 .list_len => {
-                    const n = (sp - 1)[0].array().len;
-                    (sp - 1)[0] = .{ .int = @intCast(n) };
+                    rp -= 1;
+                    sp[0] = .{ .int = @intCast(rp[0].array().len) };
+                    sp += 1;
                 },
                 .list_at => {
-                    sp -= 1;
-                    const index = sp[0].int;
-                    const items = (sp - 1)[0].array();
+                    rp -= 1;
+                    const items = rp[0].array();
+                    const index = (sp - 1)[0].int;
                     if (index < 0 or index >= items.len) return rt.trap("IndexOutOfRange", "list index {d} is out of range for length {d}", .{ index, items.len });
-                    const item = items[@intCast(index)];
-                    (sp - 1)[0] = item;
+                    (sp - 1)[0] = items[@intCast(index)];
+                },
+                .list_atr => {
+                    sp -= 1;
+                    const items = (rp - 1)[0].array();
+                    const index = sp[0].int;
+                    if (index < 0 or index >= items.len) return rt.trap("IndexOutOfRange", "list index {d} is out of range for length {d}", .{ index, items.len });
+                    (rp - 1)[0] = items[@intCast(index)];
                 },
 
                 // ---- refinements and codecs
                 .refine => {
-                    const s = (sp - 1)[0]; // stays on the stack while the validator runs
-                    const refined = if (try rt.validate(tys[ins.a], s)) rt.heap.some(s) else rt.heap.none();
-                    (sp - 1)[0] = refined;
+                    const s = (rp - 1)[0]; // stays on the stack while the validator runs
+                    const refined = if (try rt.validate(tys[ins.a], s)) rt.heap.some(s, true) else rt.heap.none();
+                    (rp - 1)[0] = refined;
                 },
                 .base => {}, // a refinement is represented by its base string
-                .encode => {
-                    const packet = try wire.encode(rt, tys[ins.a], (sp - 1)[0]);
-                    (sp - 1)[0] = packet;
-                },
-                .encode_json => {
-                    const packet = try json.encode(rt, tys[ins.a], (sp - 1)[0]);
-                    (sp - 1)[0] = packet;
+                .encode, .encode_json => {
+                    // The root is usually a reference; a scalar root moves from one stack to the other.
+                    const t = tys[ins.a];
+                    if (!t.isRef()) {
+                        sp -= 1;
+                        rp[0] = sp[0];
+                        rp += 1;
+                    }
+                    const packet = if (ins.op == .encode) try wire.encode(rt, t, (rp - 1)[0]) else try json.encode(rt, t, (rp - 1)[0]);
+                    (rp - 1)[0] = packet;
                 },
                 .decode => {
-                    const result = try wire.decode(rt, tys[ins.a], (sp - 1)[0].blob());
-                    (sp - 1)[0] = result;
+                    const result = try wire.decode(rt, tys[ins.a], (rp - 1)[0].blob());
+                    (rp - 1)[0] = result;
                 },
                 .decode_json => {
-                    const result = try json.decode(rt, tys[ins.a], (sp - 1)[0].blob());
-                    (sp - 1)[0] = result;
+                    const result = try json.decode(rt, tys[ins.a], (rp - 1)[0].blob());
+                    (rp - 1)[0] = result;
                 },
 
                 // ---- calls, tasks and waits
                 .call => {
                     if (st.frames.len() >= call_depth) return rt.trap("StackOverflow", "call depth limit exceeded", .{});
                     frame.pc = pc;
-                    st.sp = sp - st.vals.ptr;
-                    st.enter(&prog.functions[ins.a]); // may move both the frame list and the value array
+                    st.sp = sp - st.s.ptr;
+                    st.rp = rp - st.r.ptr;
+                    st.enter(&prog.functions[ins.a]); // may move the frame list and both value arrays
                     frame = &st.frames.slice()[st.frames.len() - 1];
                     code = frame.func.code.ptr;
                     consts = rt.constsOf(frame.func);
-                    locals = st.vals.ptr + frame.base;
-                    sp = st.vals.ptr + st.sp;
+                    sl = st.s.ptr + frame.sbase;
+                    rl = st.r.ptr + frame.rbase;
+                    sp = st.s.ptr + st.sp;
+                    rp = st.r.ptr + st.rp;
                     pc = 0;
                 },
                 .spawn => {
-                    const n = prog.functions[ins.a].params.len;
-                    sp -= n;
-                    const task = rt.spawn(ins.a, sp[0..n]);
-                    sp[0] = task.src.val();
-                    sp += 1;
+                    const callee = &prog.functions[ins.a];
+                    sp -= callee.scalar_params;
+                    rp -= callee.ref_params;
+                    const task = rt.spawn(ins.a, sp[0..callee.scalar_params], rp[0..callee.ref_params]);
+                    rp[0] = task.src.val();
+                    rp += 1;
                 },
-                .ret => {
-                    const result = (sp - 1)[0];
+                .ret, .retr, .ret_unit => {
+                    const result = switch (ins.op) {
+                        .ret => (sp - 1)[0],
+                        .retr => (rp - 1)[0],
+                        else => Value.unit,
+                    };
                     var finished = st.frames.pop().?;
-                    st.sp = finished.base;
+                    st.sp = finished.sbase;
+                    st.rp = finished.rbase;
                     if (rt.runDefers(&finished, false)) |info| {
                         rt.cur = info;
                         return error.Trap;
                     }
-                    if (st.frames.len() == 0) {
-                        ctx.result = result;
-                        return .done;
-                    }
-                    // The result lands where the callee's arguments were.
+                    if (st.frames.len() == 0) return .{ .done = result };
+                    // The result lands where the callee's arguments began.
                     frame = &st.frames.slice()[st.frames.len() - 1];
                     code = frame.func.code.ptr;
                     consts = rt.constsOf(frame.func);
-                    locals = st.vals.ptr + frame.base;
-                    sp = st.vals.ptr + st.sp;
+                    sl = st.s.ptr + frame.sbase;
+                    rl = st.r.ptr + frame.rbase;
+                    sp = st.s.ptr + st.sp;
+                    rp = st.r.ptr + st.rp;
                     pc = frame.pc;
-                    sp[0] = result;
-                    sp += 1;
+                    if (ins.op == .retr) {
+                        rp[0] = result;
+                        rp += 1;
+                    } else {
+                        sp[0] = result;
+                        sp += 1;
+                    }
                 },
-                .fail => return rt.trap("Fail", "{s}", .{(sp - 1)[0].blob()}),
+                .fail => return rt.trap("Fail", "{s}", .{(rp - 1)[0].blob()}),
                 .defer_fn => {
-                    const n = prog.functions[ins.a].params.len;
-                    sp -= n;
-                    frame.defers.push(.{ .import = false, .index = ins.a, .args = util.dupe(Value, sp[0..n]) });
+                    const params = prog.functions[ins.a].params;
+                    const args = util.alloc(Value, params.len);
+                    gatherArgs(args, params, &sp, &rp);
+                    frame.defers.push(.{ .import = false, .index = ins.a, .args = args });
                 },
                 .defer_import => {
-                    const n = prog.imports[ins.a].params.len;
-                    sp -= n;
-                    frame.defers.push(.{ .import = true, .index = ins.a, .args = util.dupe(Value, sp[0..n]) });
+                    const params = prog.imports[ins.a].params;
+                    const args = util.alloc(Value, params.len);
+                    gatherArgs(args, params, &sp, &rp);
+                    frame.defers.push(.{ .import = true, .index = ins.a, .args = args });
                 },
                 .cancel => {
-                    rt.cancel(Task.of((sp - 1)[0]));
-                    (sp - 1)[0] = .unit;
-                },
-                .uv, .native => {
-                    const imp = &prog.imports[ins.a];
-                    const n = imp.params.len;
-                    sp -= n;
-                    const result = try corelib.call(rt, imp, sp[0..n]);
-                    sp[0] = result;
+                    rp -= 1;
+                    rt.cancel(Task.of(rp[0]));
+                    sp[0] = .unit;
                     sp += 1;
                 },
+                .uv, .native => {
+                    // Imports take their arguments in declaration order.
+                    const imp = &prog.imports[ins.a];
+                    var few: [8]Value = undefined;
+                    const args = if (imp.params.len <= few.len) few[0..imp.params.len] else util.alloc(Value, imp.params.len);
+                    defer if (imp.params.len > few.len) util.gpa.free(args);
+                    gatherArgs(args, imp.params, &sp, &rp);
+                    const result = try corelib.call(rt, imp, args);
+                    if (imp.result.isRef()) {
+                        rp[0] = result;
+                        rp += 1;
+                    } else {
+                        sp[0] = result;
+                        sp += 1;
+                    }
+                },
                 .wait_event => {
-                    const task = ctx.task.?;
+                    const task = running.?;
                     const specs = frame.func.waits[ins.a];
                     const arms = util.alloc(Arm, specs.len);
                     errdefer util.gpa.free(arms);
                     // Validate every arm before touching any queue or registration.
                     for (specs, 0..) |spec, i| {
-                        const src = Source.of(locals[spec.local]);
-                        if (src.disposed) return rt.trap("ClosedSource", "wait on a disposed source (local {d})", .{spec.local});
+                        const src = Source.of(rl[spec.local]);
+                        if (src.disposed) return rt.trap("ClosedSource", "wait on a disposed source", .{});
                         const q = &src.kinds[spec.kind];
-                        for (arms[0..i]) |prev| if (prev.q == q) return rt.trap("DuplicateArm", "two arms name the same source and kind (local {d})", .{spec.local});
-                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the source in local {d}", .{spec.local});
+                        for (arms[0..i]) |prev| if (prev.q == q) return rt.trap("DuplicateArm", "two arms name the same source and kind", .{});
+                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
                         arms[i] = .{ .q = q, .target = spec.target };
                     }
-                    if (pick(arms)) |arm| {
-                        // Even an already-ready wait yields before its target runs.
-                        if (take(arm)) |payload| {
-                            sp[0] = payload;
-                            sp += 1;
-                        }
-                        frame.pc = arm.target;
-                        st.sp = sp - st.vals.ptr;
-                        util.gpa.free(arms);
-                        return .ready;
+                    st.sp = sp - st.s.ptr;
+                    st.rp = rp - st.r.ptr;
+                    return rt.waitOn(st, task, arms);
+                },
+                .await => {
+                    // Submit a UV operation and wait for whichever event its request publishes.
+                    const task = running.?;
+                    const imp = &prog.imports[ins.a];
+                    var few: [8]Value = undefined;
+                    const args = if (imp.params.len <= few.len) few[0..imp.params.len] else util.alloc(Value, imp.params.len);
+                    defer if (imp.params.len > few.len) util.gpa.free(args);
+                    gatherArgs(args, imp.params, &sp, &rp);
+                    const src = Source.of(try corelib.call(rt, imp, args));
+                    const targets = frame.func.tables[ins.b];
+                    const arms = util.alloc(Arm, targets.len);
+                    errdefer util.gpa.free(arms);
+                    for (targets, arms, src.kinds) |target, *arm, *q| {
+                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
+                        arm.* = .{ .q = q, .target = target };
                     }
-                    if (allSpent(arms)) return rt.trap("ExhaustedSource", "every arm of this wait is permanently spent", .{});
-                    const wait = util.create(Wait);
-                    wait.* = .{ .task = task, .arms = arms };
-                    for (arms) |arm| {
-                        if (!arm.q.spent) arm.q.waiter = wait;
-                    }
-                    task.wait = wait;
-                    task.state = .parked;
-                    st.sp = sp - st.vals.ptr; // the chosen arm's field, if any, is pushed here on wake-up
-                    return .park;
+                    st.sp = sp - st.s.ptr;
+                    st.rp = rp - st.r.ptr;
+                    task.awaiting = src; // no local holds the request, so the task keeps it alive
+                    return rt.waitOn(st, task, arms);
                 },
                 _ => unreachable, // rejected by the verifier
             }
         }
         frame.pc = pc;
-        st.sp = sp - st.vals.ptr;
+        st.sp = sp - st.s.ptr;
+        st.rp = rp - st.r.ptr;
         return .yield;
     }
 
@@ -877,24 +1097,35 @@ pub const Runtime = struct {
 
         while (gray.pop()) |obj| switch (obj.kind) {
             .blob => {},
-            .array => for (@as(*value.Array, @fieldParentPtr("obj", obj)).items()) |v| markValue(&gray, v),
-            .variant => for (@as(*value.Variant, @fieldParentPtr("obj", obj)).fields()) |v| markValue(&gray, v),
-            .map => for (@as(*value.MapObj, @fieldParentPtr("obj", obj)).entries.values()) |e| {
-                markValue(&gray, e.key);
-                markValue(&gray, e.val);
+            .array => {
+                const a: *value.Array = @fieldParentPtr("obj", obj);
+                if (a.mask != 0) for (a.items(), 0..) |v, i| if (value.refAt(a.mask, i)) mark(&gray, v.obj);
+            },
+            .variant => {
+                const v: *value.Variant = @fieldParentPtr("obj", obj);
+                for (v.fields(), 0..) |f, i| if (value.refAt(v.mask, i)) mark(&gray, f.obj);
+            },
+            .map => {
+                const m: *value.MapObj = @fieldParentPtr("obj", obj);
+                if (m.key_ref or m.val_ref) for (m.entries.values()) |e| {
+                    if (m.key_ref) mark(&gray, e.key.obj);
+                    if (m.val_ref) mark(&gray, e.val.obj);
+                };
             },
             .source => {
                 const src: *Source = @fieldParentPtr("obj", obj);
-                for (src.kinds) |*k| for (k.q.items()) |ev| if (ev.payload) |v| markValue(&gray, v);
+                for (src.kinds) |*k| for (k.q.items()) |ev| if (ev.payload) |v| if (!ev.scalar) mark(&gray, v.obj);
                 switch (src.role) {
                     .plain => {},
                     .task => {
                         const task: *Task = @fieldParentPtr("src", src);
-                        markValue(&gray, task.result);
-                        for (task.stack.vals[0..task.stack.sp]) |v| markValue(&gray, v);
-                        for (task.stack.frames.slice()) |f| {
-                            for (f.defers.slice()) |d| for (d.args) |v| markValue(&gray, v);
-                        }
+                        // Every live reference a task holds is on its reference stack or captured by a defer.
+                        if (task.awaiting) |awaited| mark(&gray, &awaited.obj);
+                        for (task.stack.r[0..task.stack.rp]) |v| if (v.ref()) |held| mark(&gray, held);
+                        for (task.stack.frames.slice()) |f| for (f.defers.slice()) |d| {
+                            const params = if (d.import) rt.prog.imports[d.index].params else rt.prog.functions[d.index].params;
+                            for (params, d.args) |param, v| if (param.isRef()) mark(&gray, v.obj);
+                        };
                     },
                     .handle => host.Handle.trace(@fieldParentPtr("src", src), &gray),
                 }
@@ -922,9 +1153,6 @@ pub const Runtime = struct {
         if (obj.marked) return;
         obj.marked = true;
         gray.push(obj);
-    }
-    fn markValue(gray: *util.Vec(*Obj), v: Value) void {
-        if (v == .obj) mark(gray, v.obj);
     }
     fn sizeOf(obj: *Obj) usize {
         return switch (obj.kind) {

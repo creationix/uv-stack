@@ -1,4 +1,4 @@
-// UDP publish/subscribe server from the UVStack 0.1 specification.
+// UDP publish/subscribe server from the UVStack specification.
 fn valid_topic(s: String) -> Bool {
   if s.is_empty() { return false }
   for b in s.bytes().to_list() {

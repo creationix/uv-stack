@@ -9,6 +9,8 @@ pub const Case = struct {
     name: []const u8,
     tag: u32,
     fields: []const *const Ty,
+    /// Bit i is set when field i is a reference (filled in when the type is interned).
+    mask: u64 = 0,
 };
 
 pub const Ty = struct {
@@ -26,6 +28,8 @@ pub const Ty = struct {
     cases: []const Case = &.{},
     /// Function index of a newtype's validator.
     validator: u32 = 0,
+    /// Record or tuple: bit i is set when item i is a reference (filled in when the type is interned).
+    mask: u64 = 0,
 
     pub fn isPrim(self: *const Ty) bool {
         return @backingInt(self.kind) <= @backingInt(Kind.bytes);
@@ -36,7 +40,28 @@ pub const Ty = struct {
     pub fn isAggregate(self: *const Ty) bool {
         return self.kind == .record or self.kind == .tuple;
     }
+    /// Scalars (Unit, Bool, Byte, Int) live on the scalar stack; every other
+    /// value is a reference to a heap object and lives on the reference stack.
+    pub fn isRef(self: *const Ty) bool {
+        return @backingInt(self.kind) > @backingInt(Kind.int);
+    }
 };
+
+/// The most fields a record, tuple or case may have: one mask bit each.
+pub const max_fields = 64;
+
+/// Bit i is set when field i is a reference.
+pub fn maskOf(fields: []const *const Ty) u64 {
+    var mask: u64 = 0;
+    for (fields, 0..) |t, i| if (t.isRef()) {
+        mask |= @as(u64, 1) << @intCast(i);
+    };
+    return mask;
+}
+/// The mask of a list whose elements have type `elem`.
+pub fn listMask(elem: *const Ty) u64 {
+    return if (elem.isRef()) ~@as(u64, 0) else 0;
+}
 
 pub const unit_t: Ty = .{ .kind = .unit, .sig = "Unit" };
 pub const bool_t: Ty = .{ .kind = .boolean, .sig = "Bool" };
@@ -125,6 +150,10 @@ pub const Store = struct {
         if (self.by_sig.get(ty.sig)) |known| return known;
         const p = util.create(Ty);
         p.* = ty;
+        p.mask = maskOf(ty.items);
+        const cases = util.dupe(Case, ty.cases);
+        for (cases) |*c| c.mask = maskOf(c.fields);
+        p.cases = cases;
         self.by_sig.put(util.gpa, p.sig, p) catch util.oom();
         return p;
     }

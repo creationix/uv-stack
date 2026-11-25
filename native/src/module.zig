@@ -1,4 +1,4 @@
-//! UVSB 0.2 binary module reader.
+//! UVSB 0.3 binary module reader.
 const std = @import("std");
 const util = @import("util.zig");
 const invalid = util.invalid;
@@ -17,6 +17,12 @@ pub const Op = enum(u8) {
     drop = 0x08,
     dup = 0x09,
     swap = 0x0a,
+    // the same five on the reference stack
+    getr = 0x0b,
+    setr = 0x0c,
+    dropr = 0x0d,
+    dupr = 0x0e,
+    swapr = 0x0f,
     // Int arithmetic and Bool negation
     iadd = 0x10,
     isub = 0x11,
@@ -49,6 +55,8 @@ pub const Op = enum(u8) {
     case = 0x32,
     list_len = 0x33,
     list_at = 0x34,
+    fieldr = 0x35,
+    list_atr = 0x36,
     // refinements and codecs
     refine = 0x38,
     base = 0x39,
@@ -67,6 +75,20 @@ pub const Op = enum(u8) {
     uv = 0x47,
     native = 0x48,
     wait_event = 0x49,
+    retr = 0x4a,
+    await = 0x4b,
+    // fused forms of common sequences
+    tee = 0x50,
+    teer = 0x51,
+    iaddi = 0x52,
+    inc = 0x53,
+    ret_unit = 0x54,
+    jilt = 0x58,
+    jigt = 0x59,
+    jile = 0x5a,
+    jige = 0x5b,
+    jieq = 0x5c,
+    jine = 0x5d,
     _,
 };
 
@@ -78,6 +100,9 @@ pub const Arm = struct { local: u32, kind: u32, target: u32 };
 /// per-function side tables.
 ///   INT, STRING, BYTES   a = index into Function.consts
 ///   SWITCH               a = type, b = index into Function.tables
+///   AWAIT                a = import, b = index into Function.tables
+///   IADDI                a = index into Function.consts
+///   INC                  a = local, b = index into Function.consts
 ///   WAIT_EVENT           a = index into Function.waits
 ///   everything else      a and b are the first two numeric operands
 pub const Instr = struct {
@@ -134,7 +159,7 @@ pub const Module = struct {
     entry: u32,
 };
 
-const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x02 };
+const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x03 };
 
 const Reader = struct {
     buf: []const u8,
@@ -220,7 +245,7 @@ fn signedLength(value: i64) usize {
 }
 
 pub fn decode(bytes: []const u8) Invalid!Module {
-    if (bytes.len < 6 or !std.mem.eql(u8, bytes[0..6], &magic)) return invalid("not a UVSB 0.2 module", .{});
+    if (bytes.len < 6 or !std.mem.eql(u8, bytes[0..6], &magic)) return invalid("not a UVSB 0.3 module", .{});
     var top: Reader = .{ .buf = bytes, .pos = 6, .end = bytes.len };
     var sections: [6]Reader = undefined;
     for (&sections, 1..) |*s, id| {
@@ -329,9 +354,9 @@ pub fn decode(bytes: []const u8) Invalid!Module {
             const op: Op = @fromBackingInt(@intCast(opcode));
             ins.* = .{ .op = op };
             switch (op) {
-                .unit, .drop, .dup, .swap, .iadd, .isub, .imul, .idiv, .irem, .not => {},
+                .unit, .drop, .dup, .swap, .dropr, .dupr, .swapr, .iadd, .isub, .imul, .idiv, .irem, .not => {},
                 .ilt, .igt, .ile, .ige, .blt, .bgt, .ble, .bge => {},
-                .eq_int, .eq_bool, .eq_byte, .eq_bytes, .list_len, .list_at, .ret, .fail, .cancel => {},
+                .eq_int, .eq_bool, .eq_byte, .eq_bytes, .list_len, .list_at, .list_atr, .ret, .retr, .ret_unit, .fail, .cancel => {},
                 .boolean => ins.a = try rb.bit("BOOL operand"),
                 .byte => ins.a = try rb.byte(),
                 .int, .string, .bytes => {
@@ -342,14 +367,23 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                         else => .{ .bytes = try rb.blob() },
                     });
                 },
-                .get, .set, .jmp, .jtrue, .jfalse, .record, .refine, .base => ins.a = try rb.uint(),
+                .get, .set, .getr, .setr, .tee, .teer, .jilt, .jigt, .jile, .jige, .jieq, .jine, .jmp, .jtrue, .jfalse, .record, .refine, .base => ins.a = try rb.uint(),
                 .encode, .decode, .encode_json, .decode_json => ins.a = try rb.uint(),
                 .call, .spawn, .defer_fn, .defer_import, .uv, .native => ins.a = try rb.uint(),
-                .field, .case => {
+                .iaddi => {
+                    ins.a = @intCast(consts.len());
+                    consts.push(.{ .int = try rb.sint() });
+                },
+                .inc => {
+                    ins.a = try rb.uint();
+                    ins.b = @intCast(consts.len());
+                    consts.push(.{ .int = try rb.sint() });
+                },
+                .field, .fieldr, .case => {
                     ins.a = try rb.uint();
                     ins.b = try rb.uint();
                 },
-                .@"switch" => {
+                .@"switch", .await => {
                     ins.a = try rb.uint();
                     ins.b = @intCast(tables.len());
                     tables.push(try rb.vecU());

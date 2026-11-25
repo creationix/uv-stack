@@ -281,18 +281,18 @@ const SchemaDecoder = struct {
                 const out = util.alloc(Value, n.array.len);
                 errdefer util.gpa.free(out);
                 for (n.array, out) |*item, *slot| slot.* = try d.dec(ty.a.?, item, depth + 1);
-                return heap.arrayOwned(out);
+                return heap.arrayOwned(out, types.listMask(ty.a.?));
             },
             .tuple => {
                 if (n.* != .array or n.array.len != ty.items.len) return d.fail(.JsonShape);
-                return heap.arrayOwned(try d.fields(ty.items, n.array, depth));
+                return heap.arrayOwned(try d.fields(ty.items, n.array, depth), types.maskOf(ty.items));
             },
             .record => {
                 if (n.* != .object or n.object.len != ty.names.len) return d.fail(.JsonShape);
                 const ordered = util.alloc(Node, ty.names.len);
                 defer util.gpa.free(ordered);
                 for (ty.names, ordered) |name, *slot| slot.* = (member(n.object, name) orelse return d.fail(.JsonShape)).*;
-                return heap.arrayOwned(try d.fields(ty.items, ordered, depth));
+                return heap.arrayOwned(try d.fields(ty.items, ordered, depth), types.maskOf(ty.items));
             },
             .option, .result, .enumeration => {
                 if (n.* != .object or n.object.len != 2) return d.fail(.JsonShape);
@@ -306,7 +306,7 @@ const SchemaDecoder = struct {
                 if (items.array.len != c.fields.len) return d.fail(.JsonShape);
                 const vals = try d.fields(c.fields, items.array, depth);
                 defer util.gpa.free(vals);
-                return heap.variant(@intCast(ord), vals);
+                return heap.variant(@intCast(ord), vals, types.maskOf(c.fields));
             },
             else => unreachable,
         }
@@ -319,7 +319,7 @@ pub fn decode(rt: *Runtime, ty: *const Ty, buf: []const u8) vm.Trap!Value {
     defer arena_state.deinit();
     var budget: wire.Budget = .{};
     const outcome = decodeRoot(rt, ty, buf, arena_state.allocator(), &budget);
-    return wire.finish(rt, outcome, budget.err);
+    return wire.finish(rt, ty, outcome, budget.err);
 }
 
 fn decodeRoot(rt: *Runtime, ty: *const Ty, buf: []const u8, arena: std.mem.Allocator, budget: *wire.Budget) Fail!Value {

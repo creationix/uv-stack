@@ -7,7 +7,8 @@ export class AsmError extends Error {
   constructor(message, line) { super(line ? `line ${line}: ${message}` : message); }
 }
 
-const JUMPS = new Set(['JMP', 'JTRUE', 'JFALSE']);
+const JUMPS = new Set(['JMP', 'JTRUE', 'JFALSE', 'JILT', 'JIGT', 'JILE', 'JIGE', 'JIEQ', 'JINE']);
+const LOCAL_OPS = new Set(['GET', 'SET', 'GETR', 'SETR', 'TEE', 'TEER']);
 const TAG_ARITY = { [TAG.OPTION]: 1, [TAG.RESULT]: 2, [TAG.LIST]: 1, [TAG.MAP]: 2, [TAG.SET]: 1, [TAG.TASK]: 1, [TAG.SOURCE]: 1 };
 
 export function assemble(text) {
@@ -24,7 +25,7 @@ export function assemble(text) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     if (!sawModule) {
-      if (line !== '.module 0.2') err('a module must begin with ".module 0.2"');
+      if (line !== '.module 0.3') err('a module must begin with ".module 0.3"');
       sawModule = true;
       continue;
     }
@@ -152,10 +153,12 @@ export function assemble(text) {
         code.push(['BYTES', Uint8Array.from(hex.match(/../g) ?? [], (h) => parseInt(h, 16))]);
       } else if (op === 'BOOL') { need(1); if (a[0] !== '0' && a[0] !== '1') err('BOOL takes 0 or 1'); code.push(['BOOL', +a[0]]); }
       else if (op === 'BYTE') { need(1); if (num(a[0]) > 255) err('BYTE is out of range'); code.push(['BYTE', +a[0]]); }
-      else if (op === 'INT') { need(1); if (!/^-?\d+$/.test(a[0])) err('INT needs a decimal integer'); code.push(['INT', BigInt(a[0])]); }
-      else if (op === 'GET' || op === 'SET') { need(1); code.push([op, local(a[0])]); }
+      else if (op === 'INT' || op === 'IADDI') { need(1); if (!/^-?\d+$/.test(a[0])) err(`${op} needs a decimal integer`); code.push([op, BigInt(a[0])]); }
+      else if (op === 'INC') { need(2); if (!/^-?\d+$/.test(a[1])) err('INC needs a local and a decimal integer'); code.push([op, local(a[0]), BigInt(a[1])]); }
+      else if (LOCAL_OPS.has(op)) { need(1); code.push([op, local(a[0])]); }
       else if (JUMPS.has(op)) { need(1); code.push([op, target(a[0])]); }
       else if (op === 'SWITCH') { if (a.length < 2) err('SWITCH needs a type and targets'); code.push([op, num(a[0]), a.slice(1).map(target)]); }
+      else if (op === 'AWAIT') { if (a.length < 2) err('AWAIT needs an import and targets'); code.push([op, importIndex(a[0], 1), a.slice(1).map(target)]); }
       else if (op === 'CALL' || op === 'SPAWN') { need(1); code.push([op, fnIndex(a[0])]); }
       else if (op === 'UV' || op === 'NATIVE') { need(1); code.push([op, importIndex(a[0], op === 'UV' ? 1 : 0)]); }
       else if (op === 'DEFER_FN') { need(1); code.push([op, fnIndex(a[0])]); }
@@ -173,7 +176,7 @@ export function assemble(text) {
     };
     for (const ins of code) {
       if (JUMPS.has(ins[0])) ins[1] = resolve(ins[1]);
-      else if (ins[0] === 'SWITCH') ins[2] = ins[2].map(resolve);
+      else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2] = ins[2].map(resolve);
       else if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) arm[2] = resolve(arm[2]);
     }
     fn.code = code;
@@ -183,7 +186,7 @@ export function assemble(text) {
 
 /** Render a module as assembly that `assemble` accepts. */
 export function disassemble(mod) {
-  const out = ['.module 0.2'];
+  const out = ['.module 0.3'];
   const J = JSON.stringify;
   for (const t of mod.types) {
     let a;
@@ -204,7 +207,7 @@ export function disassemble(mod) {
     const targets = new Set();
     for (const ins of f.code) {
       if (JUMPS.has(ins[0])) targets.add(ins[1]);
-      else if (ins[0] === 'SWITCH') ins[2].forEach((t) => targets.add(t));
+      else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2].forEach((t) => targets.add(t));
       else if (ins[0] === 'WAIT_EVENT') ins[1].forEach((arm) => targets.add(arm[2]));
     }
     f.code.forEach((ins, pc) => {
@@ -213,9 +216,10 @@ export function disassemble(mod) {
       let text;
       if (op === 'STRING') text = J(a[0]);
       else if (op === 'BYTES') text = J(Buffer.from(a[0]).toString('hex'));
-      else if (op === 'GET' || op === 'SET') text = names[a[0]] ?? String(a[0]);
+      else if (LOCAL_OPS.has(op)) text = names[a[0]] ?? String(a[0]);
+      else if (op === 'INC') text = `${names[a[0]] ?? a[0]} ${a[1]}`;
       else if (JUMPS.has(op)) text = `L${a[0]}`;
-      else if (op === 'SWITCH') text = `${a[0]} ${a[1].map((t) => `L${t}`).join(' ')}`;
+      else if (op === 'SWITCH' || op === 'AWAIT') text = `${a[0]} ${a[1].map((t) => `L${t}`).join(' ')}`;
       else if (op === 'CALL' || op === 'SPAWN') text = mod.functions[a[0]]?.name ?? String(a[0]);
       else if (op === 'WAIT_EVENT') text = a[0].map(([slot, kind, t]) => `${names[slot] ?? slot}:${kind}:L${t}`).join(' ');
       else if (op === 'DEFER_FN') text = mod.functions[a[0]]?.name ?? String(a[0]);

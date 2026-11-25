@@ -1,6 +1,9 @@
 //! Runtime values and heap objects.
 //!
-//! Scalars are stored inline. Everything else is a garbage-collected object:
+//! A value is one untagged 8-byte slot: the verifier has proved every type, so
+//! nothing at run time needs to ask what a slot holds. Unit, Bool, Byte and Int
+//! are scalars, stored inline. Everything else is a reference to a
+//! garbage-collected object:
 //!   Blob     String and Bytes
 //!   Array    records, tuples and lists
 //!   Variant  enum, Option and Result values: a case ordinal and that case's fields
@@ -34,6 +37,8 @@ pub const Blob = struct {
 pub const Array = struct {
     obj: Obj,
     len: usize,
+    /// Bit i is set when item i is a reference; bit 63 also covers every later item.
+    mask: u64,
 
     pub fn items(a: *Array) []Value {
         const first: [*]Value = @ptrCast(@alignCast(@as([*]u8, @ptrCast(a)) + @sizeOf(Array)));
@@ -46,6 +51,8 @@ pub const Variant = struct {
     /// Ordinal of the case.
     tag: u32,
     len: u32,
+    /// Bit i is set when field i is a reference.
+    mask: u64,
 
     pub fn fields(v: *Variant) []Value {
         const first: [*]Value = @ptrCast(@alignCast(@as([*]u8, @ptrCast(v)) + @sizeOf(Variant)));
@@ -53,14 +60,27 @@ pub const Variant = struct {
     }
 };
 pub const Entry = struct { key: Value, val: Value };
-pub const MapObj = struct { obj: Obj, entries: std.StringArrayHashMapUnmanaged(Entry) = .empty };
+pub const MapObj = struct { obj: Obj, key_ref: bool, val_ref: bool, entries: std.StringArrayHashMapUnmanaged(Entry) = .empty };
 
-pub const Value = union(enum) {
-    unit,
+/// Does item `i` of an aggregate with this mask hold a reference?
+pub fn refAt(mask: u64, i: usize) bool {
+    return (mask >> @intCast(@min(i, 63))) & 1 != 0;
+}
+
+pub const Value = extern union {
+    int: i64,
     boolean: bool,
     byte: u8,
-    int: i64,
     obj: *Obj,
+
+    pub const unit: Value = .{ .int = 0 };
+    /// An empty reference slot (an uninitialized local).
+    pub const nil: Value = .{ .int = 0 };
+
+    /// The object in a reference slot, or null if the slot is empty.
+    pub fn ref(v: Value) ?*Obj {
+        return @ptrFromInt(@as(usize, @bitCast(v.int)));
+    }
 
     pub fn blob(v: Value) []u8 {
         return @as(*Blob, @fieldParentPtr("obj", v.obj)).data();
@@ -163,14 +183,14 @@ pub const Heap = struct {
         return .{ .obj = &b.obj };
     }
     /// A new array of `len` values for the caller to fill before the next collection.
-    pub fn newArray(h: *Heap, len: usize) *Array {
+    pub fn newArray(h: *Heap, len: usize, mask: u64) *Array {
         const a: *Array = @ptrCast(@alignCast(h.alloc(arraySize(len))));
-        a.* = .{ .obj = .{ .kind = .array }, .len = len };
+        a.* = .{ .obj = .{ .kind = .array }, .len = len, .mask = mask };
         h.link(&a.obj);
         return a;
     }
-    pub fn array(h: *Heap, items: []const Value) Value {
-        const a = h.newArray(items.len);
+    pub fn array(h: *Heap, items: []const Value, mask: u64) Value {
+        const a = h.newArray(items.len, mask);
         @memcpy(a.items(), items);
         return .{ .obj = &a.obj };
     }
@@ -180,50 +200,59 @@ pub const Heap = struct {
         return h.bytes(data);
     }
     /// Copy `items` (owned by `util.gpa`) into an array and release them.
-    pub fn arrayOwned(h: *Heap, items: []Value) Value {
+    pub fn arrayOwned(h: *Heap, items: []Value, mask: u64) Value {
         defer util.gpa.free(items);
-        return h.array(items);
+        return h.array(items, mask);
     }
-    /// The value of case `tag` with the given fields.
-    pub fn variant(h: *Heap, tag: u32, fields: []const Value) Value {
-        const shareable = fields.len == 0 and tag < h.nullary.len;
+    /// A new value of case `tag` with room for `len` fields, for the caller to
+    /// fill (and set `mask`) before the next collection.
+    pub fn newVariant(h: *Heap, tag: u32, len: usize) *Variant {
+        const shareable = len == 0 and tag < h.nullary.len;
         if (shareable) {
             // Values are immutable and compared structurally, so every use can share one object.
-            if (h.nullary[tag]) |shared| return .{ .obj = &shared.obj };
+            if (h.nullary[tag]) |shared| return shared;
         }
-        const v: *Variant = @ptrCast(@alignCast(h.alloc(variantSize(fields.len))));
-        v.* = .{ .obj = .{ .kind = .variant }, .tag = tag, .len = @intCast(fields.len) };
-        @memcpy(v.fields(), fields);
+        const v: *Variant = @ptrCast(@alignCast(h.alloc(variantSize(len))));
+        v.* = .{ .obj = .{ .kind = .variant }, .tag = tag, .len = @intCast(len), .mask = 0 };
         h.link(&v.obj);
         if (shareable) {
             v.obj.pins = 1;
             h.nullary[tag] = v;
         }
+        return v;
+    }
+    /// The value of case `tag` with the given fields; `mask` marks the reference fields.
+    pub fn variant(h: *Heap, tag: u32, fields: []const Value, mask: u64) Value {
+        const v = h.newVariant(tag, fields.len);
+        if (fields.len > 0) {
+            @memcpy(v.fields(), fields);
+            v.mask = mask;
+        }
         return .{ .obj = &v.obj };
     }
-    pub fn map(h: *Heap) Value {
+    pub fn map(h: *Heap, key_ref: bool, val_ref: bool) Value {
         const m = util.create(MapObj);
-        m.* = .{ .obj = .{ .kind = .map } };
+        m.* = .{ .obj = .{ .kind = .map }, .key_ref = key_ref, .val_ref = val_ref };
         h.track(&m.obj, @sizeOf(MapObj));
         return .{ .obj = &m.obj };
     }
 
     pub fn none(h: *Heap) Value {
-        return h.variant(0, &.{});
+        return h.variant(0, &.{}, 0);
     }
-    pub fn some(h: *Heap, v: Value) Value {
-        return h.variant(1, &.{v});
+    pub fn some(h: *Heap, v: Value, is_ref: bool) Value {
+        return h.variant(1, &.{v}, @intFromBool(is_ref));
     }
-    pub fn ok(h: *Heap, v: Value) Value {
-        return h.variant(0, &.{v});
+    pub fn ok(h: *Heap, v: Value, is_ref: bool) Value {
+        return h.variant(0, &.{v}, @intFromBool(is_ref));
     }
-    pub fn err(h: *Heap, v: Value) Value {
-        return h.variant(1, &.{v});
+    pub fn err(h: *Heap, v: Value, is_ref: bool) Value {
+        return h.variant(1, &.{v}, @intFromBool(is_ref));
     }
     /// core.Error record: (code, message, native: Option<Int>).
     pub fn errorValue(h: *Heap, code: []const u8, message: []const u8, native: ?i64) Value {
-        const n = if (native) |x| h.some(.{ .int = x }) else h.none();
-        return h.array(&.{ h.bytes(code), h.bytes(message), n });
+        const n = if (native) |x| h.some(.{ .int = x }, false) else h.none();
+        return h.array(&.{ h.bytes(code), h.bytes(message), n }, 0b111);
     }
 };
 

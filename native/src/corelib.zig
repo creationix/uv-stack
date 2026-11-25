@@ -27,8 +27,8 @@ fn key(ty: *const types.Ty, v: Value) []const u8 {
     return key_scratch.slice();
 }
 
-/// Call a linked import. `a` aliases the caller's operand stack, so anything
-/// kept past the call must be copied.
+/// Call a linked import. `a` holds the arguments in declaration order and
+/// is only valid during the call, so anything kept past it must be copied.
 pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!Value {
     const heap = &rt.heap;
     switch (imp.op) {
@@ -46,7 +46,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .args => {
             const items = util.alloc(Value, rt.args.len);
             for (rt.args, items) |arg, *slot| slot.* = heap.bytes(arg);
-            return heap.arrayOwned(items);
+            return heap.arrayOwned(items, ~@as(u64, 0));
         },
 
         .string_bytes => return heap.bytes(a[0].blob()),
@@ -61,21 +61,21 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         },
         .string_from_utf8 => {
             const b = a[0].blob();
-            return if (std.unicode.utf8ValidateSlice(b)) heap.some(heap.bytes(b)) else heap.none();
+            return if (std.unicode.utf8ValidateSlice(b)) heap.some(heap.bytes(b), true) else heap.none();
         },
 
         .bytes_len => return int(a[0].blob().len),
         .bytes_contains => return boolean(std.mem.indexOfScalar(u8, a[0].blob(), a[1].byte) != null),
         .bytes_to_list => {
             const b = a[0].blob();
-            const list = heap.newArray(b.len);
+            const list = heap.newArray(b.len, 0);
             for (b, list.items()) |x, *slot| slot.* = .{ .byte = x };
             return .{ .obj = &list.obj };
         },
         .bytes_split_once_byte => {
             const b = a[0].blob();
             const i = std.mem.indexOfScalar(u8, b, a[1].byte) orelse return heap.none();
-            return heap.some(heap.array(&.{ heap.bytes(b[0..i]), heap.bytes(b[i + 1 ..]) }));
+            return heap.some(heap.array(&.{ heap.bytes(b[0..i]), heap.bytes(b[i + 1 ..]) }, 0b11), true);
         },
         .bytes_concat => {
             var total: usize = 0;
@@ -101,13 +101,14 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .list_get => {
             const items = a[0].array();
             const i = a[1].int;
-            return if (i >= 0 and i < items.len) heap.some(items[@intCast(i)]) else heap.none();
+            return if (i >= 0 and i < items.len) heap.some(items[@intCast(i)], imp.binds.get('T').isRef()) else heap.none();
         },
-        .list_new => return heap.array(a),
+        .list_new => return heap.array(a, types.listMask(imp.binds.get('T'))),
 
-        .map_new, .set_new => return heap.map(),
+        .map_new => return heap.map(imp.binds.get('K').isRef(), imp.binds.get('V').isRef()),
+        .set_new => return heap.map(imp.binds.get('T').isRef(), false),
         .map_get => {
-            return if (a[0].map().entries.get(key(imp.binds.get('K'), a[1]))) |e| heap.some(e.val) else heap.none();
+            return if (a[0].map().entries.get(key(imp.binds.get('K'), a[1]))) |e| heap.some(e.val, imp.binds.get('V').isRef()) else heap.none();
         },
         .map_set => {
             const slot = a[0].map().entries.getOrPut(util.gpa, key(imp.binds.get('K'), a[1])) catch util.oom();
@@ -136,7 +137,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .set_is_empty => return boolean(a[0].map().entries.count() == 0),
         .set_values => {
             const entries = a[0].map().entries.values();
-            const list = heap.newArray(entries.len);
+            const list = heap.newArray(entries.len, types.listMask(imp.binds.get('T')));
             for (entries, list.items()) |e, *slot| slot.* = e.key;
             return .{ .obj = &list.obj };
         },

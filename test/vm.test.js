@@ -70,6 +70,38 @@ task main() -> Unit {
     'n=1', 'n=3', 'n=4', '3 true 3 true', 'true true', 'a=2', '2 false', '1 true', 'true true false', 'tab\there \u{1F600} 2']);
 });
 
+test('a task suspends with empty operand stacks: pending operands are spilled to locals', async () => {
+  const src = `
+fn add3(a: Int, b: Int, c: Int) -> Int { a + b + c }
+fn pick(s: String, n: Int, t: String) -> String { "\\(s)\\(n)\\(t)" }
+task slow(n: Int) -> Int {
+  let t = timer.start(1, 0)
+  wait { t.Tick => n * 2 }
+}
+task label(s: String) -> String {
+  let t = timer.start(1, 0)
+  wait { t.Tick => s }
+}
+task main() -> Unit {
+  let t = timer.start(1, 0)
+  let x = add3(1, wait { t.Tick => 10 }, slow(50))
+  print("\\(x)")
+  print("a\\(label("b"))c\\(slow(4))")
+  print(pick("p", slow(1), label("q")))
+  let mut i = 0
+  loop {
+    let u = timer.start(1, 0)
+    i = i + add3(i, wait { u.Tick => { if i > 5 { break }; 1 } }, 0)
+  }
+  print("\\(i)")
+}
+`;
+  assert.deepEqual(await runSource(src), ['111', 'abc8', 'p2q', '7']);
+  // statement-level waits and task calls need no spill code at all
+  const plain = compile('task t() -> Int { 1 }\ntask main() -> Unit { let a = t(); let u = timer.start(1, 0); wait { u.Tick => print("\\(a)") } }');
+  assert.equal(plain.functions[1].locals.length, 2);
+});
+
 test('wire codecs and refinements from source', async () => {
   const out = await runSource(`
 fn valid_topic(s: String) -> Bool {

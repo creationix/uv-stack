@@ -1,4 +1,4 @@
-// TCP echo server from the UVStack 0.1 specification.
+// TCP echo server from the UVStack specification.
 task main() -> Unit {
   let listener = tcp.listen("127.0.0.1", 1337, 128)
   defer listener.close()

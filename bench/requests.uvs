@@ -1,0 +1,19 @@
+// Request-heavy: one file write per iteration, each awaited.
+task main() -> Unit {
+  let opening = fs.open("/dev/null", CreateAppend)
+  let out = wait {
+    opening.Opened(file) => file
+    opening.Error(err) => { log(err); return }
+  }
+  let chunk = "0123456789abcdef".bytes()
+  let mut i = 0
+  loop {
+    if i == 100000 { break }
+    let writing = out.write_all(chunk)
+    wait {
+      writing.Written(n) => { i = i + 1 }
+      writing.Error(err) => { log(err); return }
+    }
+  }
+  print("wrote \(i)")
+}

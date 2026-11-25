@@ -12,7 +12,7 @@ let chunk = wait {
 }
 ```
 
-This repository implements the [UVStack 0.2 specification](docs/UVStack-0.2.md) in two halves that meet
+This repository implements the [UVStack 0.3 specification](docs/UVStack-0.3.md) in two halves that meet
 at the UVSB binary module format:
 
 * **Tooling in JavaScript** (`src/`, no dependencies): the source compiler, the assembler and
@@ -22,9 +22,9 @@ at the UVSB binary module format:
 
 | Layer | Where | What it does |
 |---|---|---|
-| Source compiler | `src/compiler/` | Lexer, parser, type and effect checking, lowering to typed stack code |
+| Source compiler | `src/compiler/` | Lexer, parser, type and effect checking, lowering to typed stack code, peephole pass |
 | Assembler | `src/asm.js` | Text assembly with labels and named wait tables, plus a disassembler |
-| Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.2 writer and reader |
+| Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.3 writer and reader |
 | Verifier and linker | `native/src/verify.zig`, `catalog.zig` | Declaration checks, import linking, forward-worklist body verification |
 | VM | `native/src/vm.zig` | Interpreter, source-specific waits, tasks, `defer`, cancellation, stall detection, garbage collector |
 | Host | `native/src/host.zig`, `corelib.zig` | Timers, TCP, UDP, files and processes on libuv, and the `core.*` library |
@@ -85,7 +85,7 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 
 ## What is covered
 
-* Every instruction in the 0.2 catalog, the module format, and the minimal module fixture.
+* Every instruction in the 0.3 catalog, the module format, and the minimal module fixture.
 * All binary and JSON interoperability vectors from the specification, plus 581 golden codec vectors in
   `test/fixtures/codec-vectors.json` (edge cases and mutated packets) covering every `DecodeError`.
 * The negative verifier cases and the behavioral conformance table from the specification, including
@@ -95,15 +95,16 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 
 ## Native VM notes
 
-* Values: scalars are inline; strings, bytes, aggregates, variants, maps, sources, tasks and handles are
-  heap objects under a mark-and-sweep collector that runs between task dispatches. Requests in flight
+* Values are untagged 8-byte slots. Unit, Bool, Byte and Int are inline; strings, bytes, aggregates,
+  variants, maps, sources, tasks and handles are heap objects under a mark-and-sweep collector that runs between task dispatches. Requests in flight
   pin their source and their buffer, so a write buffer stays alive even if the guest drops it.
   `UVSTACK_GC_STRESS=1` collects before every scheduler turn and gives each object its own block, which
   is the mode to run under Valgrind.
-* Each task has one contiguous value stack. A frame's locals begin where its arguments were pushed, so a
-  call allocates nothing unless the stack grows.
+* Each task has two stacks, one of scalars and one of references. A frame's locals begin where its
+  arguments were pushed on the stack of their kind, so a call allocates nothing unless a stack grows.
+  The collector scans the reference stack and never has to ask what a slot holds.
 * `sh bench/run.sh` times a few micro-benchmarks. [docs/optimization-notes.md](docs/optimization-notes.md)
-  records what was measured and changed, and proposes simplifications to the bytecode itself.
+  records what was measured and changed, in the VM and in the bytecode itself.
 * Types are interned, so type equality in the verifier and linker is pointer equality.
 * Reads follow the credit contract directly: `uv_read_start`, one chunk, `uv_read_stop`.
 * `Datagram.truncated` reflects `UV_UDP_PARTIAL`, UDP bind failures trap synchronously, and

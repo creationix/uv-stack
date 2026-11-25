@@ -22,8 +22,17 @@ pub const Function = struct {
     consts: []const module.Const,
     tables: []const []const u32,
     waits: []const []const module.Arm,
-    /// Deepest operand stack, as computed by the verifier.
+    /// Deepest operand stack (scalars plus references), as computed by the verifier.
     max_stack: u32 = 0,
+    /// Where each local lives: its index among the locals of its own kind.
+    /// Scalar locals sit at the base of the frame on the scalar stack and
+    /// reference locals at its base on the reference stack. After
+    /// verification, instructions and wait arms name these slots directly.
+    slots: []const u32 = &.{},
+    scalar_params: u32 = 0,
+    ref_params: u32 = 0,
+    scalar_locals: u32 = 0,
+    ref_locals: u32 = 0,
 };
 pub const Import = struct {
     op: cat.NativeOp,
@@ -76,6 +85,7 @@ const TypeResolver = struct {
     fn build(r: *TypeResolver, d: *const module.TypeDef) Invalid!*const Ty {
         switch (d.tag) {
             tag.record => {
+                if (d.fields.len > types.max_fields) return invalid("{s} has more than {d} fields", .{ d.key, types.max_fields });
                 const names = util.alloc([]const u8, d.fields.len);
                 const items = util.alloc(*const Ty, d.fields.len);
                 for (d.fields, 0..) |f, i| {
@@ -96,6 +106,7 @@ const TypeResolver = struct {
                         if (prev.tag == cd.wire_tag) return invalid("duplicate wire tag {d} in {s}", .{ cd.wire_tag, d.key });
                     }
                     if (d.flags == 0 and cd.wire_tag != i) return invalid("ordinary enum {s} must use declaration ordinals as tags", .{d.key});
+                    if (cd.fields.len > types.max_fields) return invalid("case {s} of {s} has more than {d} fields", .{ cd.name, d.key, types.max_fields });
                     const fields = util.alloc(*const Ty, cd.fields.len);
                     for (cd.fields, fields) |id, *f| f.* = try r.get(id);
                     cases[i] = .{ .name = cd.name, .tag = cd.wire_tag, .fields = fields };
@@ -113,6 +124,7 @@ const TypeResolver = struct {
             tag.handle => return r.nominal(.{ .kind = .handle, .sig = d.key }),
             tag.tuple => {
                 if (d.args.len < 2) return invalid("a tuple needs at least two fields", .{});
+                if (d.args.len > types.max_fields) return invalid("a tuple has more than {d} fields", .{types.max_fields});
                 const items = util.alloc(*const Ty, d.args.len);
                 for (d.args, 0..) |a, i| items[i] = try r.get(a);
                 return r.store.tuple(items);
@@ -190,6 +202,17 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
         @memcpy(locals[0..params.len], params);
         @memcpy(locals[params.len..], extra);
         fns[i] = .{ .name = f.name, .mode = f.mode, .params = params, .locals = locals, .result = try typeAt(tys, f.result), .code = f.code, .consts = f.consts, .tables = f.tables, .waits = f.waits };
+        const slots = util.alloc(u32, locals.len);
+        for (locals, slots, 0..) |t, *slot, n| {
+            const count = if (t.isRef()) &fns[i].ref_locals else &fns[i].scalar_locals;
+            slot.* = count.*;
+            count.* += 1;
+            if (n + 1 == params.len) {
+                fns[i].scalar_params = fns[i].scalar_locals;
+                fns[i].ref_params = fns[i].ref_locals;
+            }
+        }
+        fns[i].slots = slots;
         if (f.mode == 2) {
             if (types.hasRef(fns[i].result)) return invalid("pure function {s} uses a reference type", .{f.name});
             for (locals) |t| if (types.hasRef(t)) return invalid("pure function {s} uses a reference type", .{f.name});
@@ -201,6 +224,7 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
 
     var program: Program = .{ .store = store, .catalog = catalog, .tys = tys, .imports = imports, .functions = fns, .entry = mod.entry };
     for (fns) |*f| try verifyBody(&program, f);
+    for (fns) |*f| resolveSlots(f);
 
     // Pure functions must form an acyclic call graph.
     const state = util.alloc(u8, fns.len);
@@ -230,7 +254,26 @@ fn typeList(tys: []const *const Ty, ids: []const u32) Invalid![]const *const Ty 
 
 // --------------------------------------------------------- body verification
 
-const State = struct { stack: []const *const Ty, init: []u64 };
+/// Rewrite local operands from declaration indices to stack slots.
+fn resolveSlots(f: *Function) void {
+    const code = util.dupe(module.Instr, f.code);
+    for (code) |*ins| switch (ins.op) {
+        .get, .set, .getr, .setr, .tee, .teer, .inc => ins.a = f.slots[ins.a],
+        else => {},
+    };
+    f.code = code;
+    const waits = util.alloc([]const module.Arm, f.waits.len);
+    for (f.waits, waits) |arms, *out| {
+        const copy = util.dupe(module.Arm, arms);
+        for (copy) |*arm| arm.local = f.slots[arm.local];
+        out.* = copy;
+    }
+    f.waits = waits;
+}
+
+/// The verifier's view at one instruction: the types on the scalar stack, the
+/// types on the reference stack, and which locals are definitely initialized.
+const State = struct { s: []const *const Ty, r: []const *const Ty, init: []u64 };
 
 const Body = struct {
     p: *const Program,
@@ -240,7 +283,8 @@ const Body = struct {
     pc: u32 = 0,
     max_stack: usize = 0,
     // working copy for the instruction being checked
-    st: util.Vec(*const Ty) = .{},
+    ss: util.Vec(*const Ty) = .{},
+    rs: util.Vec(*const Ty) = .{},
     init: []u64,
 
     fn err(b: *Body, comptime f: []const u8, args: anytype) Invalid {
@@ -248,43 +292,57 @@ const Body = struct {
         return invalid("{s}@{d}: {s}", .{ b.f.name, b.pc, detail });
     }
 
-    fn flow(b: *Body, target: u32, stack: []const *const Ty) Invalid!void {
+    fn flow(b: *Body, target: u32) Invalid!void {
+        const s = b.ss.slice();
+        const r = b.rs.slice();
         if (target >= b.states.len) {
             if (target == b.states.len) return b.err("control reaches the end of the body", .{});
             return b.err("branch target {d} is outside the body", .{target});
         }
-        if (b.states[target]) |*s| {
-            if (s.stack.len != stack.len or !std.mem.eql(*const Ty, s.stack, stack)) return b.err("operand stacks disagree at join {d}", .{target});
+        if (b.states[target]) |*known| {
+            if (!std.mem.eql(*const Ty, known.s, s) or !std.mem.eql(*const Ty, known.r, r)) return b.err("operand stacks disagree at join {d}", .{target});
             var changed = false;
-            for (s.init, b.init) |*have, new| {
+            for (known.init, b.init) |*have, new| {
                 const merged = have.* & new;
                 if (merged != have.*) changed = true;
                 have.* = merged;
             }
             if (changed) b.work.push(target);
         } else {
-            b.states[target] = .{ .stack = util.dupe(*const Ty, stack), .init = util.dupe(u64, b.init) };
+            b.states[target] = .{ .s = util.dupe(*const Ty, s), .r = util.dupe(*const Ty, r), .init = util.dupe(u64, b.init) };
             b.work.push(target);
-            b.max_stack = @max(b.max_stack, stack.len);
+            b.max_stack = @max(b.max_stack, s.len + r.len);
         }
     }
     fn next(b: *Body) Invalid!void {
-        return b.flow(b.pc + 1, b.st.slice());
+        return b.flow(b.pc + 1);
     }
-    /// Flow to `target` with `extra` pushed on top of the current stack.
+    /// Flow to `target` with `extra` pushed, each value on the stack of its kind.
     fn flowWith(b: *Body, target: u32, extra: []const *const Ty) Invalid!void {
-        const depth = b.st.len();
-        b.st.pushSlice(extra);
-        defer b.st.list.shrinkRetainingCapacity(depth);
-        return b.flow(target, b.st.slice());
+        const s_depth = b.ss.len();
+        const r_depth = b.rs.len();
+        for (extra) |t| b.put(t);
+        defer b.ss.list.shrinkRetainingCapacity(s_depth);
+        defer b.rs.list.shrinkRetainingCapacity(r_depth);
+        return b.flow(target);
     }
 
-    fn pop(b: *Body) Invalid!*const Ty {
-        return b.st.pop() orelse b.err("stack underflow", .{});
+    fn popScalar(b: *Body) Invalid!*const Ty {
+        return b.ss.pop() orelse b.err("scalar stack underflow", .{});
+    }
+    fn popRef(b: *Body) Invalid!*const Ty {
+        return b.rs.pop() orelse b.err("reference stack underflow", .{});
     }
     fn expect(b: *Body, want: *const Ty) Invalid!void {
-        const got = try b.pop();
+        const got = if (want.isRef()) try b.popRef() else try b.popScalar();
         if (got != want) return b.err("expected {s} on the stack, found {s}", .{ want.sig, got.sig });
+    }
+    /// Push without flowing on.
+    fn put(b: *Body, t: *const Ty) void {
+        if (t.isRef()) b.rs.push(t) else b.ss.push(t);
+    }
+    fn initialized(b: *Body, slot: u32) Invalid!void {
+        if ((b.init[slot / 64] >> @intCast(slot % 64)) & 1 == 0) return b.err("local {d} may be uninitialized", .{slot});
     }
     fn popArgs(b: *Body, params: []const *const Ty) Invalid!void {
         var i = params.len;
@@ -313,6 +371,11 @@ const Body = struct {
         if (slot >= b.f.locals.len) return b.err("local {d} is out of range", .{slot});
         return b.f.locals[slot];
     }
+    /// A task parks with nothing but its locals: both operand stacks of the
+    /// suspending frame, and of every frame beneath it, are empty.
+    fn suspends(b: *Body) Invalid!void {
+        if (b.ss.len() + b.rs.len() != 0) return b.err("the operand stacks must be empty where a task can suspend", .{});
+    }
     fn noPure(b: *Body) Invalid!void {
         if (b.f.mode == 2) return b.err("not allowed in a pure function", .{});
     }
@@ -326,7 +389,7 @@ const Body = struct {
         return t;
     }
     fn push(b: *Body, t: *const Ty) Invalid!void {
-        b.st.push(t);
+        b.put(t);
         return b.next();
     }
 
@@ -341,29 +404,74 @@ const Body = struct {
             .int => try b.push(&T.int_t),
             .string => try b.push(&T.string_t),
             .bytes => try b.push(&T.bytes_t),
-            .get => {
+            .get, .getr => {
                 const t = try b.local(ins.a);
-                if ((b.init[ins.a / 64] >> @intCast(ins.a % 64)) & 1 == 0) return b.err("local {d} may be uninitialized", .{ins.a});
+                if (t.isRef() != (ins.op == .getr)) return b.err("local {d} has type {s}: scalars use GET and references use GETR", .{ ins.a, t.sig });
+                try b.initialized(ins.a);
                 try b.push(t);
             },
-            .set => {
-                try b.expect(try b.local(ins.a));
+            .set, .setr => {
+                const t = try b.local(ins.a);
+                if (t.isRef() != (ins.op == .setr)) return b.err("local {d} has type {s}: scalars use SET and references use SETR", .{ ins.a, t.sig });
+                try b.expect(t);
                 b.init[ins.a / 64] |= @as(u64, 1) << @intCast(ins.a % 64);
                 try b.next();
             },
+            .tee, .teer => {
+                // SET then GET of the same local: store the top value and leave it there.
+                const t = try b.local(ins.a);
+                if (t.isRef() != (ins.op == .teer)) return b.err("local {d} has type {s}: scalars use TEE and references use TEER", .{ ins.a, t.sig });
+                try b.expect(t);
+                b.init[ins.a / 64] |= @as(u64, 1) << @intCast(ins.a % 64);
+                try b.push(t);
+            },
+            .iaddi => {
+                try b.expect(&T.int_t);
+                try b.push(&T.int_t);
+            },
+            .inc => {
+                if (try b.local(ins.a) != &T.int_t) return b.err("INC needs an Int local", .{});
+                try b.initialized(ins.a);
+                try b.next();
+            },
+            .jilt, .jigt, .jile, .jige, .jieq, .jine => {
+                try b.expect(&T.int_t);
+                try b.expect(&T.int_t);
+                try b.flow(ins.a);
+                try b.next();
+            },
+            .ret_unit => {
+                if (b.f.result != &T.unit_t) return b.err("RET_UNIT needs a function that returns Unit", .{});
+                if (b.ss.len() + b.rs.len() != 0) return b.err("RET_UNIT needs empty stacks", .{});
+            },
             .drop => {
-                _ = try b.pop();
+                _ = try b.popScalar();
+                try b.next();
+            },
+            .dropr => {
+                _ = try b.popRef();
                 try b.next();
             },
             .dup => {
-                const t = try b.pop();
-                b.st.push(t);
+                const t = try b.popScalar();
+                b.ss.push(t);
+                try b.push(t);
+            },
+            .dupr => {
+                const t = try b.popRef();
+                b.rs.push(t);
                 try b.push(t);
             },
             .swap => {
-                const y = try b.pop();
-                const x = try b.pop();
-                b.st.push(y);
+                const y = try b.popScalar();
+                const x = try b.popScalar();
+                b.ss.push(y);
+                try b.push(x);
+            },
+            .swapr => {
+                const y = try b.popRef();
+                const x = try b.popRef();
+                b.rs.push(y);
                 try b.push(x);
             },
             .iadd, .isub, .imul, .idiv, .irem => {
@@ -398,7 +506,7 @@ const Body = struct {
             },
             .eq_bytes => {
                 // Two values of one type that is represented as bytes: String, Bytes or a refinement.
-                const t = try b.pop();
+                const t = try b.popRef();
                 if (t.kind != .string and t.kind != .bytes and t.kind != .newtype) return b.err("EQ_BYTES is not defined for {s}", .{t.sig});
                 try b.expect(t);
                 try b.push(&T.bool_t);
@@ -407,10 +515,10 @@ const Body = struct {
                 try b.expect(&T.bool_t);
                 try b.push(&T.bool_t);
             },
-            .jmp => try b.flow(ins.a, b.st.slice()),
+            .jmp => try b.flow(ins.a),
             .jtrue, .jfalse => {
                 try b.expect(&T.bool_t);
-                try b.flow(ins.a, b.st.slice());
+                try b.flow(ins.a);
                 try b.next();
             },
             .record => {
@@ -419,12 +527,14 @@ const Body = struct {
                 try b.popArgs(t.items);
                 try b.push(t);
             },
-            .field => {
+            .field, .fieldr => {
                 const t = try b.ty(ins.a);
                 if (!t.isAggregate()) return b.err("{s} is not a record or tuple", .{t.sig});
                 if (ins.b >= t.items.len) return b.err("field ordinal {d} is out of range", .{ins.b});
+                const item = t.items[ins.b];
+                if (item.isRef() != (ins.op == .fieldr)) return b.err("field {d} has type {s}: scalars use FIELD and references use FIELDR", .{ ins.b, item.sig });
                 try b.expect(t);
-                try b.push(t.items[ins.b]);
+                try b.push(item);
             },
             .case => {
                 const t = try b.ty(ins.a);
@@ -442,14 +552,16 @@ const Body = struct {
                 for (t.cases, targets) |c, target| try b.flowWith(target, c.fields);
             },
             .list_len => {
-                if ((try b.pop()).kind != .list) return b.err("LIST_LEN needs a List", .{});
+                if ((try b.popRef()).kind != .list) return b.err("LIST_LEN needs a List", .{});
                 try b.push(&T.int_t);
             },
-            .list_at => {
+            .list_at, .list_atr => {
                 try b.expect(&T.int_t);
-                const t = try b.pop();
+                const t = try b.popRef();
                 if (t.kind != .list) return b.err("LIST_AT needs a List", .{});
-                try b.push(t.a.?);
+                const item = t.a.?;
+                if (item.isRef() != (ins.op == .list_atr)) return b.err("{s}: scalar elements use LIST_AT and references use LIST_ATR", .{t.sig});
+                try b.push(item);
             },
             .refine => {
                 try b.noPure();
@@ -478,6 +590,7 @@ const Body = struct {
                 if (callee.mode == 1 and b.f.mode != 1) return b.err("only a task may call a task", .{});
                 if (b.f.mode == 2 and callee.mode != 2) return b.err("a pure function may call only pure functions", .{});
                 try b.popArgs(callee.params);
+                if (callee.mode == 1) try b.suspends();
                 try b.push(callee.result);
             },
             .spawn => {
@@ -487,8 +600,11 @@ const Body = struct {
                 try b.popArgs(callee.params);
                 try b.push(try b.declared(store.generic(.task, callee.result, null)));
             },
-            .ret => {
-                if (b.st.len() != 1 or b.st.slice()[0] != b.f.result) return b.err("RET needs exactly [{s}] on the stack", .{b.f.result.sig});
+            .ret, .retr => {
+                const result = b.f.result;
+                if (result.isRef() != (ins.op == .retr)) return b.err("the result type is {s}: scalars use RET and references use RETR", .{result.sig});
+                const own = if (result.isRef()) b.rs.slice() else b.ss.slice();
+                if (b.ss.len() + b.rs.len() != 1 or own.len != 1 or own[0] != result) return b.err("RET needs exactly [{s}] on the stack", .{result.sig});
             },
             .fail => {
                 try b.noPure();
@@ -511,7 +627,7 @@ const Body = struct {
             },
             .cancel => {
                 try b.taskOnly();
-                if ((try b.pop()).kind != .task) return b.err("CANCEL needs a Task", .{});
+                if ((try b.popRef()).kind != .task) return b.err("CANCEL needs a Task", .{});
                 try b.push(&T.unit_t);
             },
             .uv, .native => {
@@ -520,13 +636,25 @@ const Body = struct {
                 try b.popArgs(m.params);
                 try b.push(m.result);
             },
+            .await => {
+                try b.taskOnly();
+                const m = try b.import(ins.a);
+                if (m.kind != 1 or m.result.kind != .source) return b.err("AWAIT needs a UV operation that returns a Source, not {s}", .{m.key});
+                const kinds = b.p.catalog.eventCases(m.result).?;
+                const targets = b.f.tables[ins.b];
+                if (targets.len != kinds.len) return b.err("AWAIT needs exactly one target per event kind", .{});
+                try b.popArgs(m.params);
+                try b.suspends();
+                for (kinds, targets) |kind, target| try b.flowWith(target, kind.fields);
+            },
             .wait_event => {
                 try b.taskOnly();
+                try b.suspends();
                 const arms = b.f.waits[ins.a];
                 if (arms.len == 0) return b.err("WAIT_EVENT needs at least one arm", .{});
                 for (arms, 0..) |arm, i| {
                     const owner = try b.local(arm.local);
-                    if ((b.init[arm.local / 64] >> @intCast(arm.local % 64)) & 1 == 0) return b.err("local {d} may be uninitialized", .{arm.local});
+                    try b.initialized(arm.local);
                     const kinds = b.p.catalog.eventCases(owner) orelse return b.err("local {d} has type {s}, which is not an event source", .{ arm.local, owner.sig });
                     if (arm.kind >= kinds.len) return b.err("{s} has no event kind {d}", .{ owner.sig, arm.kind });
                     for (arms[0..i]) |prev| if (prev.local == arm.local and prev.kind == arm.kind) return b.err("duplicate (local, kind) arm", .{});
@@ -545,12 +673,14 @@ fn verifyBody(p: *const Program, f: *Function) Invalid!void {
     @memset(b.states, null);
     @memset(b.init, 0);
     for (0..f.params.len) |i| b.init[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-    try b.flow(0, &.{});
+    try b.flow(0);
     while (b.work.pop()) |pc| {
         b.pc = pc;
         const s = b.states[pc].?;
-        b.st.clear();
-        b.st.pushSlice(s.stack);
+        b.ss.clear();
+        b.ss.pushSlice(s.s);
+        b.rs.clear();
+        b.rs.pushSlice(s.r);
         @memcpy(b.init, s.init);
         try b.step();
     }

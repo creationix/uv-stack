@@ -1,4 +1,4 @@
-// UVSB 0.2 binary module format: in-memory model, reader and writer.
+// UVSB 0.3 binary module format: in-memory model, reader and writer.
 //
 // Module model:
 //   types:     raw type_defs; entry n has ID 6+n
@@ -16,7 +16,7 @@
 
 export class FormatError extends Error {}
 
-export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x02];
+export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x03];
 export const MODES = ['fn', 'task', 'pure'];
 export const TAG = {
   RECORD: 0x10, ENUM: 0x11, NEWTYPE: 0x12, OPAQUE: 0x13, OPTION: 0x14, RESULT: 0x15,
@@ -30,6 +30,8 @@ export const OPS = {
   // constants and the operand stack
   UNIT: [0x00], BOOL: [0x01, 'bool'], BYTE: [0x02, 'b'], INT: [0x03, 'i'], STRING: [0x04, 's'], BYTES: [0x05, 'blob'],
   GET: [0x06, 'u'], SET: [0x07, 'u'], DROP: [0x08], DUP: [0x09], SWAP: [0x0a],
+  // the same five on the reference stack
+  GETR: [0x0b, 'u'], SETR: [0x0c, 'u'], DROPR: [0x0d], DUPR: [0x0e], SWAPR: [0x0f],
   // Int arithmetic and Bool negation
   IADD: [0x10], ISUB: [0x11], IMUL: [0x12], IDIV: [0x13], IREM: [0x14], NOT: [0x15],
   // ordered comparison of Int and of Byte
@@ -40,12 +42,16 @@ export const OPS = {
   JMP: [0x28, 'u'], JTRUE: [0x29, 'u'], JFALSE: [0x2a, 'u'], SWITCH: [0x2b, 'u', 'vu'],
   // aggregates
   RECORD: [0x30, 'u'], FIELD: [0x31, 'u', 'u'], CASE: [0x32, 'u', 'u'], LIST_LEN: [0x33], LIST_AT: [0x34],
+  FIELDR: [0x35, 'u', 'u'], LIST_ATR: [0x36],
   // refinements and codecs
   REFINE: [0x38, 'u'], BASE: [0x39, 'u'], ENCODE: [0x3a, 'u'], DECODE: [0x3b, 'u'],
   ENCODE_JSON: [0x3c, 'u'], DECODE_JSON: [0x3d, 'u'],
   // calls, tasks and waits
   CALL: [0x40, 'u'], SPAWN: [0x41, 'u'], RET: [0x42], FAIL: [0x43], DEFER_FN: [0x44, 'u'], DEFER_IMPORT: [0x45, 'u'],
-  CANCEL: [0x46], UV: [0x47, 'u'], NATIVE: [0x48, 'u'], WAIT_EVENT: [0x49, 'arms'],
+  CANCEL: [0x46], UV: [0x47, 'u'], NATIVE: [0x48, 'u'], WAIT_EVENT: [0x49, 'arms'], RETR: [0x4a], AWAIT: [0x4b, 'u', 'vu'],
+  // fused forms of common sequences
+  TEE: [0x50, 'u'], TEER: [0x51, 'u'], IADDI: [0x52, 'i'], INC: [0x53, 'u', 'i'], RET_UNIT: [0x54],
+  JILT: [0x58, 'u'], JIGT: [0x59, 'u'], JILE: [0x5a, 'u'], JIGE: [0x5b, 'u'], JIEQ: [0x5c, 'u'], JINE: [0x5d, 'u'],
 };
 const BY_CODE = new Map(Object.entries(OPS).map(([name, [code, ...kinds]]) => [code, { name, kinds }]));
 
@@ -188,7 +194,7 @@ class Reader {
 }
 
 export function decodeModule(bytes) {
-  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.2 module');
+  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.3 module');
   const top = new Reader(bytes, 6, bytes.length);
   const sections = [];
   for (let id = 1; id <= 6; id++) {

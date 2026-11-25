@@ -35,10 +35,10 @@ pub const Budget = struct {
 };
 
 /// Wrap a decoder outcome as Result<T, DecodeError>.
-pub fn finish(rt: *Runtime, outcome: Fail!Value, err: DecodeError) vm.Trap!Value {
-    if (outcome) |v| return rt.heap.ok(v) else |e| switch (e) {
+pub fn finish(rt: *Runtime, ty: *const Ty, outcome: Fail!Value, err: DecodeError) vm.Trap!Value {
+    if (outcome) |v| return rt.heap.ok(v, ty.isRef()) else |e| switch (e) {
         error.Trap => return error.Trap,
-        error.Decode => return rt.heap.err(rt.heap.variant(@backingInt(err), &.{})),
+        error.Decode => return rt.heap.err(rt.heap.variant(@backingInt(err), &.{}, 0), true),
     }
 }
 
@@ -176,9 +176,9 @@ const Decoder = struct {
                 const out = util.alloc(Value, n);
                 errdefer util.gpa.free(out);
                 for (out) |*slot| slot.* = try d.dec(ty.a.?, depth + 1);
-                return heap.arrayOwned(out);
+                return heap.arrayOwned(out, types.listMask(ty.a.?));
             },
-            .tuple, .record => return heap.arrayOwned(try d.fields(ty.items, depth)),
+            .tuple, .record => return heap.arrayOwned(try d.fields(ty.items, depth), types.maskOf(ty.items)),
             .option, .result, .enumeration => {
                 var ord: usize = undefined;
                 if (ty.kind == .enumeration) {
@@ -193,7 +193,7 @@ const Decoder = struct {
                 const c = &ty.cases[ord];
                 const vals = try d.fields(c.fields, depth);
                 defer util.gpa.free(vals);
-                return heap.variant(@intCast(ord), vals);
+                return heap.variant(@intCast(ord), vals, types.maskOf(c.fields));
             },
             else => unreachable,
         }
@@ -204,7 +204,7 @@ const Decoder = struct {
 pub fn decode(rt: *Runtime, ty: *const Ty, buf: []const u8) vm.Trap!Value {
     var d: Decoder = .{ .rt = rt, .buf = buf };
     const outcome = decodeRoot(&d, ty);
-    return finish(rt, outcome, d.budget.err);
+    return finish(rt, ty, outcome, d.budget.err);
 }
 fn decodeRoot(d: *Decoder, ty: *const Ty) Fail!Value {
     if (d.buf.len > max_packet) return d.fail(.PacketTooLarge);

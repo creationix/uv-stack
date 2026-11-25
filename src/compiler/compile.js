@@ -4,6 +4,7 @@ import { TAG } from '../module.js';
 import { CATALOG, SOURCE_NAMES, STD_TYPES, eventsFor, paramsOf, purityOf } from '../std.js';
 import { parse } from './parser.js';
 import { CompileError } from './lexer.js';
+import { optimize } from './peephole.js';
 
 const { Unit, Bool, Byte, Int, Str, Bytes, Never } = T;
 const INT_MIN = -(2n ** 63n), INT_MAX = 2n ** 63n - 1n;
@@ -14,7 +15,21 @@ const BUILTIN_FNS = { print: 'core.print', log: 'core.log', args: 'core.args' };
 const HANDLE_FAMILY = { 'uv.TcpStream': 'stream', 'uv.ReadStream': 'stream', 'uv.WriteStream': 'stream', 'uv.UdpSocket': 'udp', 'uv.Timer': 'timer', 'uv.Child': 'process', 'uv.File': 'fs' };
 const VALUE_METHODS = { String: 'core.string', Bytes: 'core.bytes', Byte: 'core.byte', List: 'core.list', Map: 'core.map', Set: 'core.set' };
 const TAG_OF = { Option: TAG.OPTION, Result: TAG.RESULT, List: TAG.LIST, Map: TAG.MAP, Set: TAG.SET, Task: TAG.TASK, Source: TAG.SOURCE };
-const PURE_PUSH = new Set(['UNIT', 'BOOL', 'BYTE', 'INT', 'STRING', 'BYTES', 'GET', 'DUP']);
+const PURE_PUSH = new Set(['UNIT', 'BOOL', 'BYTE', 'INT', 'STRING', 'BYTES', 'GET', 'DUP', 'GETR', 'DUPR']);
+/** Scalars live on the scalar stack; every other value is a reference. */
+const isRef = (ty) => !(ty === Unit || ty === Bool || ty === Byte || ty === Int);
+// Instructions with a reference-stack twin. The emitter picks the twin from
+// the type on top of the stack, or from the type the instruction pushes.
+const TWIN_BY_TOP = new Set(['SET', 'DROP', 'DUP', 'RET']);
+const TWIN_BY_PUSH = new Set(['GET', 'FIELD', 'LIST_AT']);
+/** Instructions that always push the same type. */
+const PUSHES = {
+  UNIT: Unit, BOOL: Bool, BYTE: Byte, INT: Int, STRING: Str, BYTES: Bytes,
+  IADD: Int, ISUB: Int, IMUL: Int, IDIV: Int, IREM: Int, NOT: Bool, LIST_LEN: Int, CANCEL: Unit,
+  ILT: Bool, IGT: Bool, ILE: Bool, IGE: Bool, BLT: Bool, BGT: Bool, BLE: Bool, BGE: Bool,
+  EQ_INT: Bool, EQ_BOOL: Bool, EQ_BYTE: Bool, EQ_BYTES: Bool, ENCODE: Bytes, ENCODE_JSON: Bytes, BASE: Str,
+};
+const PUSHES_NOTHING = new Set(['SET', 'DROP', 'RET', 'FAIL', 'DEFER_FN', 'DEFER_IMPORT']);
 const isUpper = (s) => /^[A-Z]/.test(s);
 /** The equality opcode for a type, or null when it needs the structural core.equal. */
 const eqOp = (ty) => ({ Int: 'EQ_INT', Bool: 'EQ_BOOL', Byte: 'EQ_BYTE', String: 'EQ_BYTES', Bytes: 'EQ_BYTES', newtype: 'EQ_BYTES' }[ty.k] ?? null);
@@ -231,7 +246,8 @@ class FnGen {
     this.b = c.b;
     this.r = routine;
     this.code = [];
-    this.h = 0;          // static operand-stack height
+    this.st = [];        // types on the operand stacks, as one logical stack (the top is last)
+    this.unitDrops = new WeakSet(); // DROP instructions whose operand is a Unit
     this.dead = false;   // true after an unconditional transfer until a referenced label
     this.locals = [];    // types of all slots (parameters first)
     this.scopes = [new Map()];
@@ -246,28 +262,46 @@ class FnGen {
     for (const ins of this.code) {
       const at = (L) => L.pos;
       if (ins[0] === 'JMP' || ins[0] === 'JTRUE' || ins[0] === 'JFALSE') ins[1] = at(ins[1]);
-      else if (ins[0] === 'SWITCH') ins[2] = ins[2].map(at);
+      else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2] = ins[2].map(at);
       else if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) arm[2] = at(arm[2]);
     }
     const tids = this.locals.map((ty) => this.b.tid(ty));
-    return { name: decl.name, mode, params: tids.slice(0, params.length), result: this.b.tid(ret), locals: tids.slice(params.length), code: this.code };
+    return { name: decl.name, mode, params: tids.slice(0, params.length), result: this.b.tid(ret), locals: tids.slice(params.length), code: optimize(this.code) };
   }
 
   // ---- emission
 
-  op(ins, delta) {
+  /**
+   * Emit an instruction that changes the stack height by `delta`. `push` is
+   * the type it pushes, needed when the instruction does not fix it. The
+   * compiler works with one logical stack; each value physically lives on the
+   * scalar or the reference stack, so SET, DROP, GET and friends are emitted
+   * as their reference twins (SETR, ...) when the value is a reference.
+   */
+  op(ins, delta, push = PUSHES[ins[0]]) {
     if (this.dead) return;
-    this.h += delta;
+    const name = ins[0], top = this.st[this.st.length - 1];
+    if (name === 'DUP') push = top;
+    if (!push && !PUSHES_NOTHING.has(name)) throw new Error(`internal: ${name} needs a result type`);
+    if ((TWIN_BY_TOP.has(name) && isRef(top)) || (TWIN_BY_PUSH.has(name) && isRef(push))) ins[0] = name + 'R';
+    this.st.length -= (push ? 1 : 0) - delta;
+    if (push) this.st.push(push);
     // Peephole: a value pushed without side effects and dropped at once is no code at all
     // (statement blocks produce `UNIT; DROP` constantly). Not across a label on the DROP.
-    const prev = this.code[this.code.length - 1];
-    if (ins[0] === 'DROP' && prev && PURE_PUSH.has(prev[0]) && this.labelAt !== this.code.length) this.code.pop();
-    else this.code.push(ins);
+    const prev = this.code[this.code.length - 1], joined = this.labelAt === this.code.length;
+    if ((ins[0] === 'DROP' || ins[0] === 'DROPR') && prev && PURE_PUSH.has(prev[0]) && !joined) this.code.pop();
+    // Dropping a Unit and pushing a Unit is no code either (`f(); g()` as the value of a Unit block).
+    else if (name === 'UNIT' && prev && this.unitDrops.has(prev) && !joined) this.code.pop();
+    else {
+      if (name === 'DROP' && top === Unit) this.unitDrops.add(ins);
+      this.code.push(ins);
+    }
   }
-  label() { return { refs: 0, pos: -1, h: null }; }
-  ref(L, h = this.h) { L.refs++; if (L.h === null) L.h = h; return L; }
+  label(back = false) { return { refs: 0, pos: -1, st: null, back }; }
+  /** Record a jump to `L`, which is entered with the stack `st`. */
+  ref(L, st = this.st) { L.refs++; if (L.st === null) L.st = [...st]; return L; }
   jmp(L) { if (!this.dead) { this.code.push(['JMP', this.ref(L)]); this.dead = true; } }
-  jfalse(L) { if (!this.dead) { this.h--; this.code.push(['JFALSE', this.ref(L)]); } }
+  jfalse(L) { if (!this.dead) { this.st.pop(); this.code.push(['JFALSE', this.ref(L)]); } }
   place(L) {
     // Peephole: a jump to the very next instruction is no code at all.
     const last = this.code[this.code.length - 1];
@@ -275,20 +309,42 @@ class FnGen {
       this.code.pop();
       L.refs--;
       this.dead = false;
-      this.h = L.h;
+      this.st = [...L.st];
     }
-    if (L.refs > 0) { this.dead = false; this.h = L.h; } else if (!this.dead) L.h = this.h;
-    L.pos = this.labelAt = this.code.length;
+    if (L.refs > 0) { this.dead = false; this.st = [...L.st]; } else if (!this.dead) L.st = [...this.st];
+    L.pos = this.code.length;
+    // A label nothing jumps to yet is a jump target only if it is a loop head.
+    if (L.refs > 0 || L.back) this.labelAt = L.pos;
   }
   drop(t) { if (t !== Never) this.op(['DROP'], -1); }
+  /**
+   * A task may suspend only with empty operand stacks. Move every operand
+   * below the top `keep` into temporaries and return them for `unspill`.
+   * Statements suspend with nothing on the stack, so this is usually no code.
+   */
+  spill(keep) {
+    if (this.dead || this.st.length === keep) return [];
+    const all = this.st.map((ty) => ({ ty, tmp: this.temp(ty) }));
+    for (let i = all.length - 1; i >= 0; i--) this.op(['SET', all[i].tmp], -1);
+    for (const v of all.slice(all.length - keep)) this.op(['GET', v.tmp], 1, v.ty);
+    return all.slice(0, all.length - keep);
+  }
+  /** Push spilled operands back, beneath a result of type `result` if there is one. */
+  unspill(saved, result) {
+    if (this.dead || saved.length === 0) return;
+    const tmp = result ? this.temp(result) : -1;
+    if (result) this.op(['SET', tmp], -1);
+    for (const v of saved) this.op(['GET', v.tmp], 1, v.ty);
+    if (result) this.op(['GET', tmp], 1, result);
+  }
   /** Return the value on top of the stack, discarding temporaries beneath it. */
   ret() {
     if (this.dead) return;
-    if (this.h > 1) {
+    if (this.st.length > 1) {
       const tmp = this.temp(this.r.ret);
       this.op(['SET', tmp], -1);
-      while (this.h > 0) this.op(['DROP'], -1);
-      this.op(['GET', tmp], 1);
+      while (this.st.length > 0) this.op(['DROP'], -1);
+      this.op(['GET', tmp], 1, this.r.ret);
     }
     this.op(['RET'], -1);
     this.dead = true;
@@ -338,7 +394,32 @@ class FnGen {
 
   // ---- statements
 
-  item(n, last, exp) {
+  /**
+   * `let r = operation(...)` directly followed by a wait on every event kind
+   * of `r`, when nothing else mentions `r`, is one AWAIT instruction: the
+   * request never becomes a value. Returns that wait, or null.
+   */
+  awaited(n, ty, rest) {
+    const name = n.binding, next = rest[0];
+    if (this.dead || !this.r.task || n.mut || typeof name !== 'string' || n.value.k !== 'call' || ty.k !== 'Source' || !next) return null;
+    const last = this.code[this.code.length - 1];
+    if (last?.[0] !== 'UV' || this.labelAt === this.code.length || this.st.length !== 1) return null;
+    if (this.scopes[this.scopes.length - 1].has(name)) return null;
+    const w = next.k === 'wait' ? next : (next.k === 'let' || next.k === 'assign') && next.value.k === 'wait' ? next.value : null;
+    const kinds = eventsFor(ty);
+    if (!w || w.arms.length !== kinds.length || !w.arms.every((a) => a.source === name)) return null;
+    if (!kinds.every((k) => w.arms.some((a) => a.kind === k.name))) return null;
+    const mentions = (node) => {
+      if (!node || typeof node !== 'object' || ArrayBuffer.isView(node)) return false;
+      if (Array.isArray(node)) return node.some(mentions);
+      if ((node.k === 'name' && node.name === name) || node.source === name) return true;
+      return Object.entries(node).some(([k, v]) => k !== 'pos' && mentions(v));
+    };
+    if (mentions(rest.slice(1)) || w.arms.some((a) => mentions(a.body))) return null;
+    return w;
+  }
+
+  item(n, last, exp, rest = []) {
     switch (n.k) {
       case 'let': {
         const want = n.type ? this.c.type(n.type) : undefined;
@@ -346,13 +427,15 @@ class FnGen {
         if (want) this.must(t, want, n.value);
         let ty = want ?? t;
         if (ty === Never) { if (!this.dead) fail('this binding can never receive a value', n); ty = Unit; }
+        const w = this.awaited(n, ty, rest);
+        if (w) { w.awaitOf = ty; break; } // the wait that follows takes over the UV instruction just emitted
         if (Array.isArray(n.binding)) {
           if (ty.k !== 'Tuple' || ty.items.length !== 2) fail(`cannot destructure ${ty.sig} as a pair`, n);
           const id = this.b.tid(ty);
           this.op(['DUP'], 1);
-          this.op(['FIELD', id, 0], 0);
+          this.op(['FIELD', id, 0], 0, ty.items[0]);
           this.op(['SET', this.declare(n.binding[0], ty.items[0], n.mut, n)], -1);
-          this.op(['FIELD', id, 1], 0);
+          this.op(['FIELD', id, 1], 0, ty.items[1]);
           this.op(['SET', this.declare(n.binding[1], ty.items[1], n.mut, n)], -1);
         } else this.op(['SET', this.declare(n.binding, ty, n.mut, n)], -1);
         break;
@@ -384,7 +467,7 @@ class FnGen {
       let result = null;
       n.items.forEach((it, i) => {
         const last = i === n.items.length - 1 && !n.discard;
-        const t = this.item(it, last, exp);
+        const t = this.item(it, last, exp, n.items.slice(i + 1));
         if (last) result = t;
         else if (t !== null) this.drop(t);
       });
@@ -413,7 +496,7 @@ class FnGen {
       case 'pair': {
         const want = exp?.k === 'Tuple' && exp.items.length === 2 ? exp.items : [];
         const ty = T.Tuple([this.value(n.a, want[0]), this.value(n.b, want[1])]);
-        this.op(['RECORD', this.b.tid(ty)], -1);
+        this.op(['RECORD', this.b.tid(ty)], -1, ty);
         return ty;
       }
       case 'list': {
@@ -444,7 +527,7 @@ class FnGen {
         this.args(n.call, callee.params);
         const ty = T.Task(callee.ret);
         this.b.tid(ty);
-        this.op(['SPAWN', callee.index], 1 - callee.params.length);
+        this.op(['SPAWN', callee.index], 1 - callee.params.length, ty);
         return ty;
       }
       case 'return': {
@@ -456,7 +539,7 @@ class FnGen {
       case 'break': case 'continue': {
         const loop = this.loops[this.loops.length - 1] ?? fail(`${n.k} outside a loop`, n);
         if (!this.dead) {
-          while (this.h > loop.h) this.op(['DROP'], -1);
+          while (this.st.length > loop.depth) this.op(['DROP'], -1);
           this.jmp(n.k === 'break' ? loop.brk : loop.cont);
         }
         return Never;
@@ -505,13 +588,13 @@ class FnGen {
     const binds = {};
     paramsOf(entry, params.length).forEach((p, i) => T.unify(p, params[i], binds));
     if (this.r.mode === 2 && !purityOf(entry, binds)) fail(`${key} is not allowed in validator code`);
-    this.op([entry.kind ? 'UV' : 'NATIVE', this.b.importId(entry, params, result, binds)], 1 - params.length);
+    this.op([entry.kind ? 'UV' : 'NATIVE', this.b.importId(entry, params, result, binds)], 1 - params.length, result);
     return result;
   }
 
   name(n, exp) {
     const v = n.targs ? null : this.lookup(n.name);
-    if (v) { this.op(['GET', v.slot], 1); return v.ty; }
+    if (v) { this.op(['GET', v.slot], 1, v.ty); return v.ty; }
     if (isUpper(n.name) && !n.targs) return this.construct(n.name, null, [], exp, n);
     return fail(`unknown name ${n.name}`, n);
   }
@@ -521,7 +604,7 @@ class FnGen {
     if (op === '&&' || op === '||') {
       const short = this.label(), end = this.label();
       this.must(this.expr(n.left, Bool), Bool, n.left);
-      if (op === '&&') this.jfalse(short); else if (!this.dead) { this.h--; this.code.push(['JTRUE', this.ref(short)]); }
+      if (op === '&&') this.jfalse(short); else if (!this.dead) { this.st.pop(); this.code.push(['JTRUE', this.ref(short)]); }
       this.must(this.expr(n.right, Bool), Bool, n.right);
       this.jmp(end);
       this.place(short);
@@ -567,9 +650,9 @@ class FnGen {
 
   loop(n) {
     if (this.r.mode === 2) fail('unbounded loops are not allowed in validator code', n);
-    const head = this.label(), brk = this.label();
+    const head = this.label(true), brk = this.label();
     this.place(head);
-    this.loops.push({ brk, cont: head, h: this.h });
+    this.loops.push({ brk, cont: head, depth: this.st.length });
     this.drop(this.expr(n.body));
     this.loops.pop();
     this.jmp(head);
@@ -583,27 +666,27 @@ class FnGen {
     const listTy = this.value(n.iter);
     if (listTy.k !== 'List') fail(`for needs a List, found ${listTy.sig}`, n.iter);
     const list = this.temp(listTy), index = this.temp(Int);
-    const head = this.label(), next = this.label(), end = this.label();
+    const head = this.label(true), next = this.label(), end = this.label();
     this.op(['SET', list], -1);
     this.op(['INT', 0n], 1);
     this.op(['SET', index], -1);
     this.place(head);
-    this.op(['GET', index], 1);
-    this.op(['GET', list], 1);
+    this.op(['GET', index], 1, Int);
+    this.op(['GET', list], 1, listTy);
     this.op(['LIST_LEN'], 0);
     this.op(['ILT'], -1);
     this.jfalse(end);
     this.scoped(() => {
-      this.op(['GET', list], 1);
-      this.op(['GET', index], 1);
-      this.op(['LIST_AT'], -1); // in range: the index was just compared with the length
+      this.op(['GET', list], 1, listTy);
+      this.op(['GET', index], 1, Int);
+      this.op(['LIST_AT'], -1, listTy.a); // in range: the index was just compared with the length
       this.op(['SET', this.declare(n.name, listTy.a, false, n)], -1);
-      this.loops.push({ brk: end, cont: next, h: this.h });
+      this.loops.push({ brk: end, cont: next, depth: this.st.length });
       this.drop(this.expr(n.body));
       this.loops.pop();
     });
     this.place(next);
-    this.op(['GET', index], 1);
+    this.op(['GET', index], 1, Int);
     this.op(['INT', 1n], 1);
     this.op(['IADD'], -1);
     this.op(['SET', index], -1);
@@ -620,13 +703,14 @@ class FnGen {
     const good = this.label(), bad = this.label();
     if (!this.dead) {
       // None arrives with nothing on the stack; Some, Ok and Err arrive with their one field.
-      const targets = t.k === 'Option' ? [this.ref(bad, this.h - 1), this.ref(good)] : [this.ref(good), this.ref(bad)];
+      const below = this.st.slice(0, -1);
+      const targets = t.k === 'Option' ? [this.ref(bad, below), this.ref(good, [...below, t.a])] : [this.ref(good, [...below, t.a]), this.ref(bad, [...below, t.b])];
       this.code.push(['SWITCH', this.b.tid(t), targets]);
       this.dead = true;
     }
     this.place(bad);
-    if (t.k === 'Option') this.op(['CASE', this.b.tid(ret), 0], 1);
-    else this.op(['CASE', this.b.tid(ret), 1], 0);
+    if (t.k === 'Option') this.op(['CASE', this.b.tid(ret), 0], 1, ret);
+    else this.op(['CASE', this.b.tid(ret), 1], 0, ret);
     this.ret();
     this.place(good);
     return t.a;
@@ -685,8 +769,8 @@ class FnGen {
         // SWITCH replaces the value with the fields of whichever case it holds.
         const cases = T.casesOf(ty), labels = cases.map(() => this.label());
         if (!this.dead) {
-          const base = this.h - 1;
-          this.code.push(['SWITCH', this.b.tid(ty), labels.map((L, i) => this.ref(L, base + cases[i].fields.length))]);
+          const below = this.st.slice(0, -1);
+          this.code.push(['SWITCH', this.b.tid(ty), labels.map((L, i) => this.ref(L, [...below, ...cases[i].fields]))]);
           this.dead = true;
         }
         cases.forEach((c, i) => {
@@ -717,7 +801,7 @@ class FnGen {
       }
     }
     for (const [p, t, tmp] of later) {
-      this.op(['GET', tmp], 1);
+      this.op(['GET', tmp], 1, t);
       this.pattern(p, t, miss);
     }
   }
@@ -726,8 +810,8 @@ class FnGen {
     this.op(['SET', tmp], -1);
     pats.forEach((p, i) => {
       if (p.k === 'wild') return;
-      this.op(['GET', tmp], 1);
-      this.op(['FIELD', id, i], 0);
+      this.op(['GET', tmp], 1, tupleTy);
+      this.op(['FIELD', id, i], 0, tupleTy.items[i]);
       this.pattern(p, tupleTy.items[i], miss);
     });
   }
@@ -748,7 +832,7 @@ class FnGen {
     for (const arm of n.arms) {
       const miss = this.label();
       this.scoped(() => {
-        this.op(['GET', tmp], 1);
+        this.op(['GET', tmp], 1, subject);
         this.pattern(arm.pattern, subject, miss);
         result = this.join(result, this.expr(arm.body, exp ?? (result === Never ? undefined : result)), arm);
       });
@@ -766,7 +850,7 @@ class FnGen {
     this.taskOnly(n, 'wait');
     const seen = new Set();
     const arms = n.arms.map((arm) => {
-      const v = this.lookup(arm.source) ?? fail(`wait arms name a local source; ${arm.source} is not a local`, arm);
+      const v = n.awaitOf ? { ty: n.awaitOf } : this.lookup(arm.source) ?? fail(`wait arms name a local source; ${arm.source} is not a local`, arm);
       const kinds = eventsFor(v.ty) ?? fail(`${arm.source} has type ${v.ty.sig}, which is not an event source`, arm);
       const ord = kinds.findIndex((e) => e.name === arm.kind);
       if (ord < 0) fail(`${v.ty.sig} has no event kind ${arm.kind}`, arm);
@@ -774,9 +858,18 @@ class FnGen {
       seen.add(`${arm.source}.${arm.kind}`);
       return { arm, slot: v.slot, ord, fields: kinds[ord].fields, label: this.label() };
     });
+    if (n.awaitOf) {
+      // The operation and the wait on its request become one instruction with a target per event kind.
+      const submit = this.code.pop();
+      this.st.pop();
+      const byKind = [...arms].sort((a, b) => a.ord - b.ord);
+      this.code.push(['AWAIT', submit[1], byKind.map((a) => this.ref(a.label, a.fields))]);
+      this.dead = true;
+    }
+    const saved = this.spill(0);
     if (!this.dead) {
-      // Each arm names a local and an event kind; its target starts with that kind's fields on the stack.
-      this.code.push(['WAIT_EVENT', arms.map((a) => [a.slot, a.ord, this.ref(a.label, this.h + a.fields.length)])]);
+      // Each arm names a local and an event kind; its target starts with exactly that kind's fields on the stack.
+      this.code.push(['WAIT_EVENT', arms.map((a) => [a.slot, a.ord, this.ref(a.label, a.fields)])]);
       this.dead = true;
     }
     const end = this.label();
@@ -788,6 +881,7 @@ class FnGen {
           if (fields.length !== 1) fail(`${arm.kind} carries no value to bind`, arm);
           this.op(['SET', this.declare(arm.binding, fields[0], false, arm)], -1);
         } else for (const _ of fields) this.op(['DROP'], -1);
+        this.unspill(saved);
         result = this.join(result, this.expr(arm.body, exp ?? (result === Never ? undefined : result)), arm);
       });
       this.jmp(end);
@@ -804,7 +898,7 @@ class FnGen {
     const rec = this.value(n.obj);
     const at = rec.k === 'record' ? rec.fields.findIndex((f) => f[0] === n.name) : -1;
     if (at < 0) fail(`${rec.sig} has no field ${n.name}`, n);
-    this.op(['FIELD', this.b.tid(rec), at], 0);
+    this.op(['FIELD', this.b.tid(rec), at], 0, rec.fields[at][1]);
     return rec.fields[at][1];
   }
 
@@ -815,7 +909,7 @@ class FnGen {
       else if (name === 'Some' && args.length === 1) {
         const inner = this.value(args[0].value);
         ty = T.Option(inner);
-        this.op(['CASE', this.b.tid(ty), 1], 0);
+        this.op(['CASE', this.b.tid(ty), 1], 0, ty);
         return ty;
       } else if (['Some', 'None', 'Ok', 'Err'].includes(name)) fail(`cannot infer the type of ${name}; add a type annotation`, node);
       else {
@@ -833,7 +927,7 @@ class FnGen {
       if (a.name) fail('enum construction uses positional arguments', node);
       this.must(this.value(a.value, c.fields[i]), c.fields[i], a.value, 'argument');
     });
-    this.op(['CASE', this.b.tid(ty), ord], 1 - c.fields.length); // pops the fields, pushes the value
+    this.op(['CASE', this.b.tid(ty), ord], 1 - c.fields.length, ty); // pops the fields, pushes the value
     return ty;
   }
 
@@ -856,7 +950,12 @@ class FnGen {
         if (defer && routine.ret !== Unit) fail('a deferred function must return Unit', n);
         this.args(n, routine.params);
         if (defer) this.op(['DEFER_FN', routine.index], -routine.params.length);
-        else this.op(['CALL', routine.index], 1 - routine.params.length);
+        else {
+          // A called task may suspend, so only its arguments may be on the stack.
+          const saved = routine.task ? this.spill(routine.params.length) : [];
+          this.op(['CALL', routine.index], 1 - routine.params.length, routine.ret);
+          this.unspill(saved, routine.ret);
+        }
         return routine.ret;
       }
       if (BUILTIN_FNS[callee.name]) return this.importCall(BUILTIN_FNS[callee.name], n.args, exp, n, null, defer);
@@ -890,7 +989,7 @@ class FnGen {
       if (a.name !== fname) fail(`record fields are written in declaration order as name = value; expected ${fname}`, n);
       this.must(this.value(a.value, fty), fty, a.value, `field ${fname}`);
     });
-    this.op(['RECORD', this.b.tid(ty)], 1 - ty.fields.length);
+    this.op(['RECORD', this.b.tid(ty)], 1 - ty.fields.length, ty);
     return ty;
   }
 
@@ -905,7 +1004,7 @@ class FnGen {
       one(Bytes);
       const res = T.Result(ty, DECODE_ERROR);
       this.b.tid(res);
-      this.op([name === 'decode' ? 'DECODE' : 'DECODE_JSON', this.b.tid(ty)], 0);
+      this.op([name === 'decode' ? 'DECODE' : 'DECODE_JSON', this.b.tid(ty)], 0, res);
       return res;
     }
     if (name === 'from' && ty.k === 'newtype') {
@@ -913,7 +1012,7 @@ class FnGen {
       one(Str);
       const res = T.Option(ty);
       this.b.tid(res);
-      this.op(['REFINE', this.b.tid(ty)], 0);
+      this.op(['REFINE', this.b.tid(ty)], 0, res);
       return res;
     }
     if (ty === Bytes && name === 'concat') return this.importCall('core.bytes.concat', n.args, exp, n);
@@ -985,7 +1084,7 @@ class FnGen {
     if (defer) {
       if (result !== Unit) fail('a deferred operation must return Unit', node);
       this.op(['DEFER_IMPORT', index], -total);
-    } else this.op([entry.kind ? 'UV' : 'NATIVE', index], 1 - total);
+    } else this.op([entry.kind ? 'UV' : 'NATIVE', index], 1 - total, result);
     return result;
   }
 }

@@ -1,5 +1,5 @@
 # The complete assembly module from the specification: prints one line.
-.module 0.1
+.module 0.3
 .import [0,"core.print",[4],0,0]
 .func task main [] -> 0 locals []
   CONST "hello"
