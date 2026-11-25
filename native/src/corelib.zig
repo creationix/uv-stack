@@ -19,10 +19,12 @@ fn isAlnum(b: u8) bool {
     return (b >= '0' and b <= '9') or (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z');
 }
 
-fn key(ty: *const types.Ty, v: Value) []u8 {
-    var out: util.Vec(u8) = .{};
-    value.writeKey(ty, v, &out);
-    return out.toOwned();
+/// Canonical key bytes of a hashable value, in a scratch buffer that is valid until the next call.
+var key_scratch: util.Vec(u8) = .{};
+fn key(ty: *const types.Ty, v: Value) []const u8 {
+    key_scratch.clear();
+    value.writeKey(ty, v, &key_scratch);
+    return key_scratch.slice();
 }
 
 /// Call a linked import. `a` aliases the caller's operand stack, so anything
@@ -52,10 +54,10 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .string_concat => {
             const x = a[0].blob();
             const y = a[1].blob();
-            const out = util.alloc(u8, x.len + y.len);
-            @memcpy(out[0..x.len], x);
-            @memcpy(out[x.len..], y);
-            return heap.bytesOwned(out);
+            const joined = heap.newBlob(x.len + y.len);
+            @memcpy(joined.data()[0..x.len], x);
+            @memcpy(joined.data()[x.len..], y);
+            return .{ .obj = &joined.obj };
         },
         .string_from_utf8 => {
             const b = a[0].blob();
@@ -66,9 +68,9 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .bytes_contains => return boolean(std.mem.indexOfScalar(u8, a[0].blob(), a[1].byte) != null),
         .bytes_to_list => {
             const b = a[0].blob();
-            const items = util.alloc(Value, b.len);
-            for (b, items) |x, *slot| slot.* = .{ .byte = x };
-            return heap.arrayOwned(items);
+            const list = heap.newArray(b.len);
+            for (b, list.items()) |x, *slot| slot.* = .{ .byte = x };
+            return .{ .obj = &list.obj };
         },
         .bytes_split_once_byte => {
             const b = a[0].blob();
@@ -78,20 +80,23 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .bytes_concat => {
             var total: usize = 0;
             for (a[0].array()) |part| total += part.blob().len;
-            const out = util.alloc(u8, total);
+            const joined = heap.newBlob(total);
             var o: usize = 0;
             for (a[0].array()) |part| {
-                @memcpy(out[o .. o + part.blob().len], part.blob());
+                @memcpy(joined.data()[o .. o + part.blob().len], part.blob());
                 o += part.blob().len;
             }
-            return heap.bytesOwned(out);
+            return .{ .obj = &joined.obj };
         },
 
         .byte_is_ascii_alnum => return boolean(isAlnum(a[0].byte)),
         .byte_to_int => return .{ .int = a[0].byte },
         .byte_lt => return boolean(a[0].byte < a[1].byte),
-        .byte_to_string => return heap.bytesOwned(util.fmt("{d}", .{a[0].byte})),
-        .int_to_string => return heap.bytesOwned(util.fmt("{d}", .{a[0].int})),
+        .byte_to_string, .int_to_string => {
+            var buf: [24]u8 = undefined;
+            const n: i64 = if (imp.op == .int_to_string) a[0].int else a[0].byte;
+            return heap.bytes(std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable);
+        },
         .bool_to_string => return heap.bytes(if (a[0].boolean) "true" else "false"),
 
         .list_len => return int(a[0].array().len),
@@ -104,20 +109,16 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
 
         .map_new, .set_new => return heap.map(),
         .map_get => {
-            const k = key(imp.binds.get('K'), a[1]);
-            defer util.gpa.free(k);
-            return if (a[0].map().entries.get(k)) |e| heap.some(e.val) else heap.none();
+            return if (a[0].map().entries.get(key(imp.binds.get('K'), a[1]))) |e| heap.some(e.val) else heap.none();
         },
         .map_set => {
-            const k = key(imp.binds.get('K'), a[1]);
-            const slot = a[0].map().entries.getOrPut(util.gpa, k) catch util.oom();
-            if (slot.found_existing) util.gpa.free(k);
+            const slot = a[0].map().entries.getOrPut(util.gpa, key(imp.binds.get('K'), a[1])) catch util.oom();
+            if (!slot.found_existing) slot.key_ptr.* = util.dupe(u8, slot.key_ptr.*); // the map owns its keys
             slot.value_ptr.* = .{ .key = a[1], .val = a[2] };
             return .unit;
         },
         .map_remove, .set_remove => {
             const k = key(if (imp.op == .map_remove) imp.binds.get('K') else imp.binds.get('T'), a[1]);
-            defer util.gpa.free(k);
             const entries = &a[0].map().entries;
             if (entries.getIndex(k)) |i| {
                 const stored = entries.keys()[i];
@@ -127,17 +128,19 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             return .unit;
         },
         .set_insert => {
-            const k = key(imp.binds.get('T'), a[1]);
-            const slot = a[0].map().entries.getOrPut(util.gpa, k) catch util.oom();
-            if (slot.found_existing) util.gpa.free(k) else slot.value_ptr.* = .{ .key = a[1], .val = .unit };
+            const slot = a[0].map().entries.getOrPut(util.gpa, key(imp.binds.get('T'), a[1])) catch util.oom();
+            if (!slot.found_existing) {
+                slot.key_ptr.* = util.dupe(u8, slot.key_ptr.*); // the set owns its keys
+                slot.value_ptr.* = .{ .key = a[1], .val = .unit };
+            }
             return .unit;
         },
         .set_is_empty => return boolean(a[0].map().entries.count() == 0),
         .set_values => {
             const entries = a[0].map().entries.values();
-            const items = util.alloc(Value, entries.len);
-            for (entries, items) |e, *slot| slot.* = e.key;
-            return heap.arrayOwned(items);
+            const list = heap.newArray(entries.len);
+            for (entries, list.items()) |e, *slot| slot.* = e.key;
+            return .{ .obj = &list.obj };
         },
 
         .equal => return boolean(value.equal(imp.binds.get('T'), a[0], a[1])),

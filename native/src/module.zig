@@ -51,19 +51,19 @@ pub const Op = enum(u8) {
 
 pub const Arm = struct { slot: u32, event: u32, target: u32 };
 
-/// One decoded instruction. `a` and `b` are the first two numeric operands.
+/// One decoded instruction: 12 bytes, with large operands moved to
+/// per-function side tables.
+///   INT, STRING, BYTES   a = index into Function.consts
+///   SWITCH               a = type, b = index into Function.tables
+///   WAIT_EVENT           a = source count, b = index into Function.waits
+///   everything else      a and b are the first two numeric operands
 pub const Instr = struct {
     op: Op,
     a: u32 = 0,
     b: u32 = 0,
-    int: i64 = 0,
-    /// STRING or BYTES payload.
-    data: []const u8 = "",
-    /// SWITCH targets.
-    targets: []const u32 = &.{},
-    /// WAIT_EVENT arms.
-    arms: []const Arm = &.{},
 };
+
+pub const Const = union(enum) { int: i64, string: []const u8, bytes: []const u8 };
 
 pub const tag = struct {
     pub const record = 0x10;
@@ -101,6 +101,9 @@ pub const Function = struct {
     result: u32,
     locals: []const u32,
     code: []const Instr = &.{},
+    consts: []const Const = &.{},
+    tables: []const []const u32 = &.{},
+    waits: []const []const Arm = &.{},
 };
 pub const Module = struct {
     types: []const TypeDef,
@@ -303,6 +306,9 @@ pub fn decode(bytes: []const u8) Invalid!Module {
     for (functions) |*f| {
         const code = util.alloc(Instr, try rb.count());
         if (code.len == 0) return invalid("a body needs at least one instruction", .{});
+        var consts: util.Vec(Const) = .{};
+        var tables: util.Vec([]const u32) = .{};
+        var waits: util.Vec([]const Arm) = .{};
         for (code) |*ins| {
             const opcode = try rb.byte();
             const op: Op = @fromBackingInt(@intCast(opcode));
@@ -311,9 +317,14 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                 .unit, .drop, .dup, .swap, .iadd, .isub, .imul, .idiv, .irem, .ilt, .not, .ret, .fail, .cancel => {},
                 .boolean => ins.a = try rb.bit("BOOL operand"),
                 .byte => ins.a = try rb.byte(),
-                .int => ins.int = try rb.sint(),
-                .string => ins.data = try strs.get(rb, true),
-                .bytes => ins.data = try rb.blob(),
+                .int, .string, .bytes => {
+                    ins.a = @intCast(consts.len());
+                    consts.push(switch (op) {
+                        .int => .{ .int = try rb.sint() },
+                        .string => .{ .string = try strs.get(rb, true) },
+                        else => .{ .bytes = try rb.blob() },
+                    });
+                },
                 .get, .set, .eq, .jmp, .jtrue, .jfalse, .record, .refine, .base, .encode, .decode, .encode_json, .decode_json, .call, .spawn, .uv, .native => ins.a = try rb.uint(),
                 .field, .case => {
                     ins.a = try rb.uint();
@@ -321,7 +332,8 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                 },
                 .@"switch" => {
                     ins.a = try rb.uint();
-                    ins.targets = try rb.vecU();
+                    ins.b = @intCast(tables.len());
+                    tables.push(try rb.vecU());
                 },
                 .@"defer" => {
                     ins.a = try rb.byte();
@@ -331,12 +343,16 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                     ins.a = try rb.uint();
                     const arms = util.alloc(Arm, try rb.count());
                     for (arms) |*arm| arm.* = .{ .slot = try rb.uint(), .event = try rb.uint(), .target = try rb.uint() };
-                    ins.arms = arms;
+                    ins.b = @intCast(waits.len());
+                    waits.push(arms);
                 },
                 _ => return invalid("unknown opcode 0x{x}", .{opcode}),
             }
         }
         f.code = code;
+        f.consts = consts.toOwned();
+        f.tables = tables.toOwned();
+        f.waits = waits.toOwned();
     }
     try done(rb, 6);
 

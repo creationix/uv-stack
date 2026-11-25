@@ -1,0 +1,28 @@
+// Allocation-heavy: strings, lists and a map, across two tasks.
+task worker(n: Int) -> Int {
+  let m = Map<Int, List<String>>.new()
+  let mut i = 0
+  let mut total = 0
+  loop {
+    if i == n { break }
+    m.set(i % 1000, ["item \(i)", "x\(i * 2)"])
+    match m.get((i * 7) % 1000) {
+      Some(items) => { for s in items { total = total + s.bytes().len() } }
+      None => {}
+    }
+    i = i + 1
+  }
+  total
+}
+task main() -> Unit {
+  let a = spawn worker(600000)
+  let b = spawn worker(400000)
+  let mut sum = 0
+  for t in [a, b] {
+    wait {
+      t.Done(v) => { sum = sum + v }
+      t.Error(e) => log(e)
+    }
+  }
+  print("sum \(sum)")
+}

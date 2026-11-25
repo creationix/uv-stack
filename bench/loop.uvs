@@ -1,0 +1,11 @@
+// Dispatch-heavy: arithmetic in a tight loop.
+task main() -> Unit {
+  let mut i = 0
+  let mut acc = 0
+  loop {
+    if i == 30000000 { break }
+    acc = (acc + i * 3) % 1000003
+    i = i + 1
+  }
+  print("acc \(acc)")
+}

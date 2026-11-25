@@ -154,12 +154,14 @@ pub fn main(init: std.process.Init) u8 {
     const guest_args = util.alloc([]const u8, argv.len - 1);
     for (argv[1..], guest_args) |arg, *slot| slot.* = arg;
 
-    const rt = util.create(vm.Runtime);
-    rt.init(&program, loop, guest_args);
-    // UVSTACK_GC_STRESS=1 collects before every scheduler turn (for testing the collector).
+    // UVSTACK_GC_STRESS=1 collects before every scheduler turn and gives every object its own
+    // malloc block (for testing the collector, ideally under Valgrind).
     var env_buf: [8]u8 = undefined;
     var env_len: usize = env_buf.len;
-    if (uv.uv_os_getenv("UVSTACK_GC_STRESS", &env_buf, &env_len) == 0 and env_len > 0 and env_buf[0] != '0') rt.gc_stress = true;
+    const stress = uv.uv_os_getenv("UVSTACK_GC_STRESS", &env_buf, &env_len) == 0 and env_len > 0 and env_buf[0] != '0';
+
+    const rt = util.create(vm.Runtime);
+    rt.init(&program, loop, guest_args, stress);
     if (mode == .codec) return codec(rt, &store, guest_args);
 
     // SIGINT and SIGTERM cancel every task so deferred cleanup runs.

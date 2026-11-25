@@ -98,7 +98,12 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 * Values: scalars are inline; strings, bytes, aggregates, variants, maps, sources, tasks and handles are
   heap objects under a mark-and-sweep collector that runs between task dispatches. Requests in flight
   pin their source and their buffer, so a write buffer stays alive even if the guest drops it.
-  `UVSTACK_GC_STRESS=1` collects before every scheduler turn.
+  `UVSTACK_GC_STRESS=1` collects before every scheduler turn and gives each object its own block, which
+  is the mode to run under Valgrind.
+* Each task has one contiguous value stack. A frame's locals begin where its arguments were pushed, so a
+  call allocates nothing unless the stack grows.
+* `sh bench/run.sh` times a few micro-benchmarks. [docs/optimization-notes.md](docs/optimization-notes.md)
+  records what was measured and changed, and proposes simplifications to the bytecode itself.
 * Types are interned, so type equality in the verifier and linker is pointer equality.
 * Reads follow the credit contract directly: `uv_read_start`, one chunk, `uv_read_stop`.
 * `Datagram.truncated` reflects `UV_UDP_PARTIAL`, UDP bind failures trap synchronously, and

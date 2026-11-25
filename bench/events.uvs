@@ -1,0 +1,16 @@
+// Scheduler-heavy: tasks handing results to each other through waits.
+task leaf(n: Int) -> Int { n }
+task main() -> Unit {
+  let mut i = 0
+  let mut sum = 0
+  loop {
+    if i == 300000 { break }
+    let t = spawn leaf(i)
+    wait {
+      t.Done(v) => { sum = sum + v }
+      t.Error(e) => log(e)
+    }
+    i = i + 1
+  }
+  print("sum \(sum)")
+}

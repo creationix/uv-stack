@@ -570,7 +570,7 @@ pub const Handle = struct {
                 break :blk uv.uv_fs_read(loop, &op.req, fd, &buf, 1, -1, onFs);
             },
             .write => blk: {
-                const data = @as(*value.Blob, @fieldParentPtr("obj", op.blob.?)).data;
+                const data = @as(*value.Blob, @fieldParentPtr("obj", op.blob.?)).data();
                 if (op.off >= data.len) return 1;
                 var buf = bufOf(data[op.off..]);
                 break :blk uv.uv_fs_write(loop, &op.req, fd, &buf, 1, -1, onFs);

@@ -19,6 +19,10 @@ pub const Function = struct {
     locals: []const *const Ty, // every slot, parameters first
     result: *const Ty,
     code: []const module.Instr,
+    consts: []const module.Const,
+    tables: []const []const u32,
+    waits: []const []const module.Arm,
+    /// Deepest operand stack, as computed by the verifier.
     max_stack: u32 = 0,
 };
 pub const Import = struct {
@@ -205,7 +209,7 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
         const locals = util.alloc(*const Ty, params.len + extra.len);
         @memcpy(locals[0..params.len], params);
         @memcpy(locals[params.len..], extra);
-        fns[i] = .{ .name = f.name, .mode = f.mode, .params = params, .locals = locals, .result = try typeAt(tys, f.result), .code = f.code };
+        fns[i] = .{ .name = f.name, .mode = f.mode, .params = params, .locals = locals, .result = try typeAt(tys, f.result), .code = f.code, .consts = f.consts, .tables = f.tables, .waits = f.waits };
         if (f.mode == 2) {
             if (types.hasRef(fns[i].result)) return invalid("pure function {s} uses a reference type", .{f.name});
             for (locals) |t| if (types.hasRef(t)) return invalid("pure function {s} uses a reference type", .{f.name});
@@ -431,9 +435,10 @@ const Body = struct {
             .@"switch" => {
                 const t = try b.ty(ins.a);
                 if (!t.isSum()) return b.err("{s} is not a sum type", .{t.sig});
-                if (ins.targets.len != t.cases.len) return b.err("SWITCH needs exactly one target per case", .{});
+                const targets = b.f.tables[ins.b];
+                if (targets.len != t.cases.len) return b.err("SWITCH needs exactly one target per case", .{});
                 try b.expect(t);
-                for (t.cases, ins.targets) |c, target| try b.flowWith(target, c.payload);
+                for (t.cases, targets) |c, target| try b.flowWith(target, c.payload);
             },
             .refine => {
                 try b.noPure();
@@ -506,7 +511,8 @@ const Body = struct {
             .wait_event => {
                 try b.taskOnly();
                 const count = ins.a;
-                if (count == 0 or ins.arms.len == 0) return b.err("WAIT_EVENT needs at least one source and one arm", .{});
+                const arms = b.f.waits[ins.b];
+                if (count == 0 or arms.len == 0) return b.err("WAIT_EVENT needs at least one source and one arm", .{});
                 if (b.st.len() < count) return b.err("stack underflow", .{});
                 const sources = util.dupe(*const Ty, b.st.slice()[b.st.len() - count ..]);
                 defer util.gpa.free(sources);
@@ -514,12 +520,12 @@ const Body = struct {
                 const used = util.alloc(bool, count);
                 defer util.gpa.free(used);
                 @memset(used, false);
-                for (ins.arms, 0..) |arm, i| {
+                for (arms, 0..) |arm, i| {
                     if (arm.slot >= count) return b.err("slot {d} is out of range", .{arm.slot});
                     if (arm.event >= b.p.events.len) return b.err("event index {d} is out of range", .{arm.event});
                     const e = b.p.events[arm.event];
                     if (e.owner != sources[arm.slot]) return b.err("event {s} belongs to {s}, not {s}", .{ e.key, e.owner.sig, sources[arm.slot].sig });
-                    for (ins.arms[0..i]) |prev| if (prev.slot == arm.slot and prev.event == arm.event) return b.err("duplicate (slot, event) arm", .{});
+                    for (arms[0..i]) |prev| if (prev.slot == arm.slot and prev.event == arm.event) return b.err("duplicate (slot, event) arm", .{});
                     used[arm.slot] = true;
                     try b.flowWith(arm.target, e.payload);
                 }
@@ -551,5 +557,5 @@ fn verifyBody(p: *const Program, f: *Function) Invalid!void {
             return b.err("unreachable instruction", .{});
         }
     }
-    f.max_stack = @intCast(b.max_stack + 2);
+    f.max_stack = @intCast(b.max_stack + 1);
 }

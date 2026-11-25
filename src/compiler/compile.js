@@ -14,6 +14,7 @@ const BUILTIN_FNS = { print: 'core.print', log: 'core.log', args: 'core.args' };
 const HANDLE_FAMILY = { 'uv.TcpStream': 'stream', 'uv.ReadStream': 'stream', 'uv.WriteStream': 'stream', 'uv.UdpSocket': 'udp', 'uv.Timer': 'timer', 'uv.Child': 'process', 'uv.File': 'fs' };
 const VALUE_METHODS = { String: 'core.string', Bytes: 'core.bytes', Byte: 'core.byte', List: 'core.list', Map: 'core.map', Set: 'core.set' };
 const TAG_OF = { Option: TAG.OPTION, Result: TAG.RESULT, List: TAG.LIST, Map: TAG.MAP, Set: TAG.SET, Task: TAG.TASK, Source: TAG.SOURCE };
+const PURE_PUSH = new Set(['UNIT', 'BOOL', 'BYTE', 'INT', 'STRING', 'BYTES', 'GET', 'DUP']);
 const isUpper = (s) => /^[A-Z]/.test(s);
 const fail = (msg, node) => { throw new CompileError(msg, node?.pos ?? node); };
 
@@ -262,14 +263,22 @@ class FnGen {
 
   // ---- emission
 
-  op(ins, delta) { if (!this.dead) { this.code.push(ins); this.h += delta; } }
+  op(ins, delta) {
+    if (this.dead) return;
+    this.h += delta;
+    // Peephole: a value pushed without side effects and dropped at once is no code at all
+    // (statement blocks produce `UNIT; DROP` constantly). Not across a label on the DROP.
+    const prev = this.code[this.code.length - 1];
+    if (ins[0] === 'DROP' && prev && PURE_PUSH.has(prev[0]) && this.labelAt !== this.code.length) this.code.pop();
+    else this.code.push(ins);
+  }
   label() { return { refs: 0, pos: -1, h: null }; }
   ref(L, h = this.h) { L.refs++; if (L.h === null) L.h = h; return L; }
   jmp(L) { if (!this.dead) { this.code.push(['JMP', this.ref(L)]); this.dead = true; } }
   jfalse(L) { if (!this.dead) { this.h--; this.code.push(['JFALSE', this.ref(L)]); } }
   place(L) {
     if (L.refs > 0) { this.dead = false; this.h = L.h; } else if (!this.dead) L.h = this.h;
-    L.pos = this.code.length;
+    L.pos = this.labelAt = this.code.length;
   }
   drop(t) { if (t !== Never) this.op(['DROP'], -1); }
   /** Return the value on top of the stack, discarding temporaries beneath it. */

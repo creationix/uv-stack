@@ -1,0 +1,20 @@
+// Iteration and sum types: for loops, Option and enum matching.
+enum Shape { Dot; Square(Int); Rect(Int, Int) }
+fn area(s: Shape) -> Int {
+  match s {
+    Dot => 0
+    Square(n) => n * n
+    Rect(w, h) => w * h
+  }
+}
+task main() -> Unit {
+  let shapes = [Dot, Square(3), Rect(2, 5), Square(7), Dot, Rect(4, 4), Square(1), Rect(9, 2)]
+  let mut total = 0
+  let mut round = 0
+  loop {
+    if round == 800000 { break }
+    for s in shapes { total = total + area(s) }
+    round = round + 1
+  }
+  print("total \(total)")
+}
