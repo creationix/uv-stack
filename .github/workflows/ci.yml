@@ -4,20 +4,7 @@ on:
     branches: [main]
   pull_request:
 jobs:
-  reference:
-    name: JavaScript tooling and reference VM
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node: [20, 22, 24]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node }}
-      - run: npm test
-  native:
-    name: Native VM
+  test:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -36,11 +23,11 @@ jobs:
       - name: Build uvstack-vm
         working-directory: native
         run: python -m ziglang build -Doptimize=ReleaseSafe
-      - name: Unit tests
+      - name: Zig unit tests
         working-directory: native
         run: python -m ziglang build test
-      - run: npm run test:native
+      - run: npm test
       - name: Collector stress
-        run: npm run test:native
+        run: npm test
         env:
           UVSTACK_GC_STRESS: '1'

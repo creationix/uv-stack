@@ -5,13 +5,26 @@
   "type": "module",
   "author": "Tim Caswell <tim@creationix.com>",
   "repository": "github:creationix/uv-stack",
-  "engines": { "node": ">=20" },
-  "bin": { "uvstack": "bin/uvstack.js" },
-  "exports": { ".": "./src/index.js" },
-  "files": ["bin", "src", "docs", "examples"],
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "uvstack": "bin/uvstack.js"
+  },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "native/build.zig",
+    "native/build.zig.zon",
+    "native/src",
+    "docs",
+    "examples"
+  ],
   "scripts": {
-    "test": "node --test test/*.test.js",
     "build:native": "cd native && zig build -Doptimize=ReleaseSafe",
-    "test:native": "UVSTACK_VM=native node --test test/*.test.js"
+    "test": "node --test test/*.test.js"
   }
 }

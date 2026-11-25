@@ -1,8 +1,8 @@
 // Language semantics, scheduling, waits, cleanup and cancellation.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compile, encodeModule, Runtime, Source, std, CompileError } from '../src/index.js';
-import { runSource, sleep, until, NATIVE } from './helpers.js';
+import { compile, CompileError } from '../src/index.js';
+import { runSource } from './helpers.js';
 
 test('expressions, control flow and collections', async () => {
   const out = await runSource(`
@@ -133,43 +133,31 @@ task main() -> Unit {
   assert.deepEqual(out, ['true false']);
 });
 
-test('a wait only consumes the listed (source, kind) pairs', { skip: NATIVE && 'uses a JavaScript extension operation' }, async () => {
-  // Extension operation handing the test direct control over two read sources.
-  const sources = [];
-  const catalog = [...std.CATALOG, { kind: 1, key: 'test.source', params: [], result: std.parseSig('Source<uv.ReadEvent>'), pure: false }];
-  const imports = { 'test.source': (rt) => () => { const s = new Source(rt, ['STREAM.DATA', 'STREAM.EOF', 'STREAM.ERROR']); rt.hold(); sources.push(s); return s; } };
-  const out = [];
-  const mod = compile(`
+test('a wait only consumes the listed (source, kind) pairs', async () => {
+  // `early` finishes first, but its Done kind is not listed, so the wait stays
+  // parked until `late` finishes. The unlisted event stays queued for a later wait.
+  const out = await runSource(`
+task after(ms: Int, label: String) -> String {
+  let t = timer.start(ms, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+  print("\\(label) finished")
+  label
+}
 task main() -> Unit {
-  let a = test.source()
-  let b = test.source()
-  print("armed")
+  let early = spawn after(1, "early")
+  let late = spawn after(40, "late")
   wait {
-    a.Data(chunk) => print("a data")
-    b.Eof => print("b eof")
+    early.Error(e) => print("early failed")
+    late.Done(label) => print("woken by \\(label)")
+    late.Error(e) => log(e)
   }
   wait {
-    a.Eof => print("a eof")
-    b.Data(chunk) => print("b data \\(chunk.len())")
+    early.Done(label) => print("\\(label) was still queued")
+    early.Error(e) => log(e)
   }
-  wait {
-    a.Eof => print("a eof")
-    b.Data(chunk) => print("b data \\(chunk.len())")
-  }
-}`, { catalog });
-  const rt = new Runtime(encodeModule(mod), { catalog, imports, out: (s) => out.push(s) });
-  const done = rt.run();
-  await until(() => out.length === 1);
-  const [a, b] = sources;
-  a.publish('STREAM.EOF', null);
-  b.publish('STREAM.DATA', new Uint8Array(3));
-  await sleep(20);
-  assert.deepEqual(out, ['armed'], 'unlisted events must not resume the task');
-  b.publish('STREAM.EOF', null);
-  await until(() => out.length === 4);
-  rt.release(); rt.release();
-  await done;
-  assert.deepEqual(out, ['armed', 'b eof', 'a eof', 'b data 3']);
+}`);
+  assert.deepEqual(out, ['early finished', 'late finished', 'woken by late', 'early was still queued']);
 });
 
 test('aliased arms trap without consuming the queued event', async () => {

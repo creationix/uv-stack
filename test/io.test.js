@@ -17,7 +17,7 @@ test('TCP echo: an idle client does not block a busy one', async () => {
   // The spec program, bound to an ephemeral port that it reports.
   let src = swap(example('tcp-echo'), '1337', '0');
   src = swap(src, 'listener.Ready => {}', 'listener.Ready(port) => print("\\(port)")');
-  const { rt, out, done } = start(src);
+  const { stop, out, done } = start(src);
   const port = +(await until(() => out[0], 'listening port'));
 
   const idle = net.connect({ port, host: '127.0.0.1' });
@@ -36,14 +36,14 @@ test('TCP echo: an idle client does not block a busy one', async () => {
   idle.write(big);
   await until(() => got === big.length, 'independent echo');
   idle.destroy();
-  rt.stop();
+  stop();
   await done;
 });
 
 test('UDP publish/subscribe conformance', async () => {
   let src = swap(example('udp-pubsub'), '9000', '0');
   src = swap(src, 'defer socket.close()', 'defer socket.close()\n  print("\\(udp.local(socket).port)")');
-  const { rt, out, err, done } = start(src);
+  const { stop, out, err, done } = start(src);
   const port = +(await until(() => out[0], 'bound port'));
 
   const client = async () => {
@@ -75,7 +75,7 @@ test('UDP publish/subscribe conformance', async () => {
   assert.deepEqual([a.inbox.length, b.inbox.length, c.inbox.length], [1, 2, 0], 'after A unsubscribes only B receives');
 
   for (const x of [a, b, c]) x.close();
-  rt.stop();
+  stop();
   await done;
   assert.deepEqual(err, []);
 });

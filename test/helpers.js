@@ -1,33 +1,46 @@
-// Test harness. By default programs run on the JavaScript reference VM; with
-// UVSTACK_VM=native they are compiled to .uvsb and run by native/zig-out/bin/uvstack-vm.
+// Test harness: programs are compiled here and run by the native VM
+// (native/zig-out/bin/uvstack-vm, or the binary named by UVSTACK_VM_BIN).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { after } from 'node:test';
-import { compile, encodeModule, assemble, Runtime } from '../src/index.js';
+import { compile, encodeModule, assemble } from '../src/index.js';
 
-export const NATIVE = process.env.UVSTACK_VM === 'native';
 export const VM_PATH = process.env.UVSTACK_VM_BIN ?? fileURLToPath(new URL('../native/zig-out/bin/uvstack-vm', import.meta.url));
-if (NATIVE && !fs.existsSync(VM_PATH)) throw new Error(`UVSTACK_VM=native but ${VM_PATH} is missing; run "zig build" in native/`);
+if (!fs.existsSync(VM_PATH)) throw new Error(`${VM_PATH} is missing; run "npm run build:native" first`);
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-test-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 let counter = 0;
 
-/** Write module bytes to a temporary .uvsb file. */
-export function moduleFile(bytes) {
-  const file = path.join(tmp, `m${counter++}.uvsb`);
+/** Write bytes to a fresh temporary file and return its path. */
+export function tempFile(bytes, ext = 'uvsb') {
+  const file = path.join(tmp, `f${counter++}.${ext}`);
   fs.writeFileSync(file, bytes);
   return file;
 }
 
-/** Run the native VM synchronously: returns { status, stdout, stderr }. */
-export function nativeSync(args) {
-  const r = spawnSync(VM_PATH, args, { encoding: 'utf8' });
+/** Run the VM synchronously: returns { status, stdout, stderr }. */
+export function vmSync(args) {
+  const r = spawnSync(VM_PATH, args, { encoding: 'utf8', maxBuffer: 64 << 20 });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
+
+export class VerifyError extends Error {}
+export class LoadError extends Error {}
+
+/** Verify module bytes with the VM; throws LoadError or VerifyError with its diagnostic. */
+export function check(bytes) {
+  const r = vmSync(['--check', tempFile(bytes)]);
+  if (r.status === 0) return;
+  if (r.status !== 1) throw new Error(`uvstack-vm crashed: ${r.stderr}`);
+  throw new (r.stderr.includes('invalid module') ? LoadError : VerifyError)(r.stderr.trim());
+}
+
+/** Assemble or compile program text to module bytes. */
+export const build = (source) => encodeModule(source.trimStart().startsWith('.module') ? assemble(source) : compile(source));
 
 // A failed test must not leave a server running and the test process waiting on it.
 const children = new Set();
@@ -35,10 +48,11 @@ after(() => { for (const c of children) c.kill('SIGKILL'); });
 
 const lines = (text) => { const l = text.split('\n'); l.pop(); return l; };
 
-function startNative(bytes, { args = [] } = {}) {
+/** Start a program; returns { stop, out, err, done } with captured output lines. */
+export function start(source, { args = [] } = {}) {
   const out = [], err = [];
   let stdout = '', stderr = '';
-  const child = spawn(VM_PATH, [moduleFile(bytes), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(VM_PATH, [tempFile(build(source)), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; out.splice(0, out.length, ...lines(stdout)); });
   child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; err.splice(0, err.length, ...lines(stderr)); });
   children.add(child);
@@ -53,17 +67,8 @@ function startNative(bytes, { args = [] } = {}) {
       reject(e);
     });
   });
-  return { rt: { stop: () => child.kill('SIGTERM') }, out, err, done };
-}
-
-/** Compile and start a program; returns { rt, out, err, done } with captured output lines. */
-export function start(source, options = {}) {
-  const mod = source.trimStart().startsWith('.module') ? assemble(source) : compile(source);
-  const bytes = encodeModule(mod);
-  if (NATIVE) return startNative(bytes, options);
-  const out = [], err = [];
-  const rt = new Runtime(bytes, { out: (s) => out.push(...s.split('\n')), errOut: (s) => err.push(s), ...options });
-  return { rt, out, err, done: rt.run() };
+  // SIGTERM asks the VM to cancel every task and exit cleanly.
+  return { stop: () => child.kill('SIGTERM'), out, err, done };
 }
 
 /** Run a program to completion; returns captured stdout lines. */

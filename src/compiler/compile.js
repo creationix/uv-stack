@@ -2,12 +2,11 @@
 import * as T from '../types.js';
 import { TAG } from '../module.js';
 import { CATALOG, SOURCE_NAMES, STD_TYPES, eventsFor, paramsOf, purityOf } from '../std.js';
-import { INT_MAX, INT_MIN } from '../values.js';
 import { parse } from './parser.js';
 import { CompileError } from './lexer.js';
 
 const { Unit, Bool, Byte, Int, Str, Bytes, Never } = T;
-const ERROR = STD_TYPES.get('core.Error');
+const INT_MIN = -(2n ** 63n), INT_MAX = 2n ** 63n - 1n;
 const DECODE_ERROR = STD_TYPES.get('core.DecodeError');
 const PRIM_NAMES = { Unit, Bool, Byte, Int, String: Str, Bytes };
 const NAMESPACES = { tcp: 'tcp', udp: 'udp', timer: 'timer', endpoint: 'endpoint', fs: 'fs', process: 'process', stream: 'stream', handle: 'handle', source: 'source', byte: 'core.byte' };

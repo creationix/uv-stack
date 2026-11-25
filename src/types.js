@@ -1,6 +1,6 @@
-// Structural description of UVStack types ("Ty"), shared by the compiler,
-// verifier, linker, codecs and VM. Two types are the same when their `sig`
-// strings are equal; nominal types compare by stable key.
+// Structural description of UVStack types ("Ty") used by the compiler. Two
+// types are the same when their `sig` strings are equal; nominal types compare
+// by stable key.
 
 const prim = (n) => Object.freeze({ k: n, sig: n });
 export const Unit = prim('Unit');
@@ -86,18 +86,6 @@ export function hasRef(ty) {
   switch (ty.k) {
     case 'Map': case 'Set': case 'Task': case 'Source': case 'opaque': return true;
     default: return children(ty).some(hasRef);
-  }
-}
-
-/** Layout string of a nominal declaration, used to compare against reserved descriptors. */
-export function descr(ty) {
-  const w = ty.wire ? 1 : 0;
-  switch (ty.k) {
-    case 'record': return `record ${ty.key} ${w} {${ty.fields.map(([n, t]) => `${n}:${t.sig}`).join(',')}}`;
-    case 'enum': return `enum ${ty.key} ${w} {${ty.cases.map((c) => `${c.name}=${c.tag}(${c.fields.map((t) => t.sig).join(',')})`).join(',')}}`;
-    case 'newtype': return `newtype ${ty.key} ${w} ${ty.base.sig}`;
-    case 'opaque': return `opaque ${ty.key}`;
-    default: return ty.sig;
   }
 }
 

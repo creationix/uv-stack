@@ -1,7 +1,10 @@
-// Reserved standard declarations: nominal types, event kinds and the import
-// catalog (signatures only). Implementations live in corelib.js and host.js.
+// Reserved standard declarations the compiler resolves names against: nominal
+// types, event kinds and the import catalog (signatures only). The VM's copy
+// is native/src/catalog.zig; the two must stay in step.
 import * as T from './types.js';
-import { DECODE_ERRORS } from './wire.js';
+
+export const DECODE_ERRORS = ['PacketTooLarge', 'UnexpectedEnd', 'InvalidVarint', 'InvalidTag', 'LimitExceeded',
+  'InvalidUtf8', 'InvalidValue', 'TrailingBytes', 'InvalidJson', 'JsonShape', 'InvalidBase64'];
 
 export const STD_TYPES = new Map(); // stable key -> Ty
 
@@ -171,16 +174,4 @@ export const paramsOf = (entry, arity) => (typeof entry.params === 'function' ? 
 /** Purity byte an import instantiation must declare. */
 export function purityOf(entry, binds) {
   return entry.kind === 0 && entry.pure && !Object.values(binds).some(T.hasRef) ? 1 : 0;
-}
-
-/** Resolve (kind, key, concrete signature) against a catalog; returns { entry, binds } or null. */
-export function resolveImport(catalog, kind, key, params, result) {
-  for (const entry of catalog) {
-    if (entry.kind !== kind || entry.key !== key) continue;
-    const pats = paramsOf(entry, params.length);
-    if (pats.length !== params.length) continue;
-    const binds = {};
-    if (pats.every((p, i) => T.unify(p, params[i], binds)) && T.unify(entry.result, result, binds)) return { entry, binds };
-  }
-  return null;
 }

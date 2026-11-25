@@ -1,26 +1,18 @@
 // Binary module format, assembler and verifier.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assemble, disassemble, encodeModule, decodeModule, verify, compile, FormatError, VerifyError } from '../src/index.js';
-import { hex, runSource, NATIVE, nativeSync, moduleFile } from './helpers.js';
+import { assemble, disassemble, encodeModule, decodeModule, compile, FormatError } from '../src/index.js';
+import { hex, runSource, check as checkBytes, VerifyError, LoadError } from './helpers.js';
 
 const MINIMAL = hex(`55 56 53 42 00 01  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00  04 01 00
   05 06 01 00 01 00 00 00  06 04 01 02 00 32  07 01 00`);
 const asm = (body, meta = '') => `.module 0.1\n${meta}\n${body}\n.entry main`;
-/** Verify with the VM under test; the native VM reports failures through its exit status. */
-function checkBytes(bytes) {
-  if (!NATIVE) return verify(decodeModule(bytes));
-  const r = nativeSync(['--check', moduleFile(bytes)]);
-  if (r.status === 0) return null;
-  if (r.status !== 1) throw new Error(`uvstack-vm crashed: ${r.stderr}`);
-  throw new (r.stderr.includes('invalid module') ? FormatError : VerifyError)(r.stderr.trim());
-}
 const check = (text) => checkBytes(encodeModule(assemble(text)));
 
 test('minimal module from the specification', () => {
   const mod = decodeModule(MINIMAL);
   assert.deepEqual(mod.functions[0].code, [['UNIT'], ['RET']]);
-  verify(mod);
+  checkBytes(MINIMAL);
   assert.deepEqual(encodeModule(mod), MINIMAL);
 });
 
@@ -42,13 +34,12 @@ test('malformed binaries are rejected', () => {
     mutate((b) => { b[7] = 0x86; return Uint8Array.from([...b.slice(0, 8), 0x00, ...b.slice(8)]); }), // overlong length
     mutate((b) => { b[9] = 5; }),                                  // string length past the section
   ];
-  for (const b of bad) assert.throws(() => decodeModule(b), FormatError);
-  for (const b of bad) assert.throws(() => checkBytes(b), FormatError);
-  checkBytes(MINIMAL);
+  for (const b of bad) assert.throws(() => checkBytes(b), LoadError);
+  for (const b of bad) assert.throws(() => decodeModule(b), FormatError); // the disassembler's reader agrees
   // a reserved type tag
   const withType = Uint8Array.from([...MINIMAL.slice(0, 14), 0x02, 0x02, 0x01, 0x1c, ...MINIMAL.slice(17)]);
   assert.throws(() => decodeModule(withType), /reserved type tag/);
-  assert.throws(() => checkBytes(withType), /reserved type tag/);
+  assert.throws(() => checkBytes(withType), LoadError);
 });
 
 test('named wait tables expand to GETs plus a numbered wait', () => {
@@ -116,7 +107,7 @@ test('verifier rejects invalid modules before execution', () => {
     'impure call in a validator': asm(`.func pure v [["s",4]] -> 1 locals []\n GET s\n NATIVE 0\n BOOL 1\n RET\n.end\n${main(' UNIT\n RET')}`, '.import [0,"core.print",[4],0,0]'),
   };
   for (const [name, text] of Object.entries(cases)) {
-    assert.throws(() => check(text), (e) => e instanceof VerifyError || e instanceof FormatError, name);
+    assert.throws(() => check(text), VerifyError, name);
   }
 });
 
