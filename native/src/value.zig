@@ -3,7 +3,7 @@
 //! Scalars are stored inline. Everything else is a garbage-collected object:
 //!   Blob     String and Bytes
 //!   Array    records, tuples and lists
-//!   Variant  enum, Option and Result values
+//!   Variant  enum, Option and Result values: a case ordinal and that case's fields
 //!   MapObj   Map and Set (insertion ordered, keyed by canonical bytes)
 //!   Source   plain sources, tasks and handles (see vm.zig)
 const std = @import("std");
@@ -40,7 +40,18 @@ pub const Array = struct {
         return first[0..a.len];
     }
 };
-pub const Variant = struct { obj: Obj, tag: u32, val: Value };
+/// Enum, Option or Result value: the header is followed directly by the case's `len` fields.
+pub const Variant = struct {
+    obj: Obj,
+    /// Ordinal of the case.
+    tag: u32,
+    len: u32,
+
+    pub fn fields(v: *Variant) []Value {
+        const first: [*]Value = @ptrCast(@alignCast(@as([*]u8, @ptrCast(v)) + @sizeOf(Variant)));
+        return first[0..v.len];
+    }
+};
 pub const Entry = struct { key: Value, val: Value };
 pub const MapObj = struct { obj: Obj, entries: std.StringArrayHashMapUnmanaged(Entry) = .empty };
 
@@ -67,6 +78,7 @@ pub const Value = union(enum) {
 
 comptime {
     std.debug.assert(@sizeOf(Array) % @alignOf(Value) == 0);
+    std.debug.assert(@sizeOf(Variant) % @alignOf(Value) == 0);
 }
 
 /// Object allocation and accounting for the collector. Blobs, arrays and
@@ -78,7 +90,7 @@ pub const Heap = struct {
     /// Bytes allocated since the last collection.
     recent: usize = 0,
     live: usize = 0,
-    /// Shared, permanently pinned values for payload-free cases with small tags (None, plain enum cases).
+    /// Shared, permanently pinned values for field-free cases with small tags (None, plain enum cases).
     nullary: [8]?*Variant = @splat(null),
     free_lists: [small_max / granule + 1]?*FreeCell = @splat(null),
     /// False under UVSTACK_GC_STRESS: every object is then its own malloc block,
@@ -134,6 +146,9 @@ pub const Heap = struct {
     pub fn arraySize(len: usize) usize {
         return @sizeOf(Array) + len * @sizeOf(Value);
     }
+    pub fn variantSize(len: usize) usize {
+        return @sizeOf(Variant) + len * @sizeOf(Value);
+    }
 
     /// A new blob of `len` bytes for the caller to fill.
     pub fn newBlob(h: *Heap, len: usize) *Blob {
@@ -169,15 +184,18 @@ pub const Heap = struct {
         defer util.gpa.free(items);
         return h.array(items);
     }
-    pub fn variant(h: *Heap, tag: u32, val: Value) Value {
-        if (val == .unit and tag < h.nullary.len) {
+    /// The value of case `tag` with the given fields.
+    pub fn variant(h: *Heap, tag: u32, fields: []const Value) Value {
+        const shareable = fields.len == 0 and tag < h.nullary.len;
+        if (shareable) {
             // Values are immutable and compared structurally, so every use can share one object.
             if (h.nullary[tag]) |shared| return .{ .obj = &shared.obj };
         }
-        const v: *Variant = @ptrCast(@alignCast(h.alloc(@sizeOf(Variant))));
-        v.* = .{ .obj = .{ .kind = .variant }, .tag = tag, .val = val };
+        const v: *Variant = @ptrCast(@alignCast(h.alloc(variantSize(fields.len))));
+        v.* = .{ .obj = .{ .kind = .variant }, .tag = tag, .len = @intCast(fields.len) };
+        @memcpy(v.fields(), fields);
         h.link(&v.obj);
-        if (val == .unit and tag < h.nullary.len) {
+        if (shareable) {
             v.obj.pins = 1;
             h.nullary[tag] = v;
         }
@@ -191,16 +209,16 @@ pub const Heap = struct {
     }
 
     pub fn none(h: *Heap) Value {
-        return h.variant(0, .unit);
+        return h.variant(0, &.{});
     }
     pub fn some(h: *Heap, v: Value) Value {
-        return h.variant(1, v);
+        return h.variant(1, &.{v});
     }
     pub fn ok(h: *Heap, v: Value) Value {
-        return h.variant(0, v);
+        return h.variant(0, &.{v});
     }
     pub fn err(h: *Heap, v: Value) Value {
-        return h.variant(1, v);
+        return h.variant(1, &.{v});
     }
     /// core.Error record: (code, message, native: Option<Int>).
     pub fn errorValue(h: *Heap, code: []const u8, message: []const u8, native: ?i64) Value {
@@ -223,7 +241,9 @@ pub fn equal(ty: *const Ty, a: Value, b: Value) bool {
         .enumeration, .option, .result => {
             const x = a.variant();
             const y = b.variant();
-            return x.tag == y.tag and equal(ty.cases[x.tag].payload, x.val, y.val);
+            if (x.tag != y.tag) return false;
+            for (ty.cases[x.tag].fields, x.fields(), y.fields()) |t, p, q| if (!equal(t, p, q)) return false;
+            return true;
         },
         .list => {
             const xs = a.array();
@@ -253,7 +273,7 @@ pub fn writeKey(ty: *const Ty, v: Value, out: *util.Vec(u8)) void {
         .enumeration, .option, .result => {
             const x = v.variant();
             out.pushSlice(std.mem.asBytes(&x.tag));
-            writeKey(ty.cases[x.tag].payload, x.val, out);
+            for (ty.cases[x.tag].fields, x.fields()) |t, f| writeKey(t, f, out);
         },
         else => unreachable, // the verifier only admits hashable key types
     }

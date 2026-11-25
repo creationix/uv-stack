@@ -34,20 +34,11 @@ pub const Budget = struct {
     }
 };
 
-/// Declared fields of a case from its single payload value.
-pub fn fieldsOf(c: *const types.Case, payload: *const Value) []const Value {
-    return switch (c.fields.len) {
-        0 => &.{},
-        1 => @as(*const [1]Value, payload),
-        else => payload.array(),
-    };
-}
-
 /// Wrap a decoder outcome as Result<T, DecodeError>.
 pub fn finish(rt: *Runtime, outcome: Fail!Value, err: DecodeError) vm.Trap!Value {
     if (outcome) |v| return rt.heap.ok(v) else |e| switch (e) {
         error.Trap => return error.Trap,
-        error.Decode => return rt.heap.err(rt.heap.variant(@backingInt(err), .unit)),
+        error.Decode => return rt.heap.err(rt.heap.variant(@backingInt(err), &.{})),
     }
 }
 
@@ -94,7 +85,7 @@ const Encoder = struct {
                 const x = v.variant();
                 const c = &ty.cases[x.tag];
                 e.uvar(c.tag);
-                for (c.fields, fieldsOf(c, &x.val)) |t, f| try e.enc(t, f, depth + 1);
+                for (c.fields, x.fields()) |t, f| try e.enc(t, f, depth + 1);
             },
             else => unreachable, // the verifier only admits wire types
         }
@@ -201,13 +192,8 @@ const Decoder = struct {
                 }
                 const c = &ty.cases[ord];
                 const vals = try d.fields(c.fields, depth);
-                defer if (vals.len < 2) util.gpa.free(vals);
-                const payload: Value = switch (vals.len) {
-                    0 => .unit,
-                    1 => vals[0],
-                    else => heap.arrayOwned(vals),
-                };
-                return heap.variant(@intCast(ord), payload);
+                defer util.gpa.free(vals);
+                return heap.variant(@intCast(ord), vals);
             },
             else => unreachable,
         }

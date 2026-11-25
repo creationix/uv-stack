@@ -1,5 +1,5 @@
 //! Module verifier and linker. Validates every declaration, links imports
-//! and events against the catalog, and type-checks each body with a forward
+//! against the catalog, and type-checks each body with a forward
 //! worklist. The result is the resolved program the VM executes.
 const std = @import("std");
 const util = @import("util.zig");
@@ -39,7 +39,6 @@ pub const Program = struct {
     catalog: *const cat.Catalog,
     tys: []const *const Ty,
     imports: []const Import,
-    events: []const cat.EventDef,
     functions: []Function,
     entry: u32,
 };
@@ -97,17 +96,9 @@ const TypeResolver = struct {
                         if (prev.tag == cd.wire_tag) return invalid("duplicate wire tag {d} in {s}", .{ cd.wire_tag, d.key });
                     }
                     if (d.flags == 0 and cd.wire_tag != i) return invalid("ordinary enum {s} must use declaration ordinals as tags", .{d.key});
-                    const payload = try r.get(cd.payload);
-                    var fields: []const *const Ty = &.{};
-                    if (cd.field_count == 0) {
-                        if (payload != &types.unit_t) return invalid("{s}.{s}: an empty case needs a Unit payload", .{ d.key, cd.name });
-                    } else if (cd.field_count == 1) {
-                        fields = util.dupe(*const Ty, &.{payload});
-                    } else {
-                        if (payload.kind != .tuple or payload.items.len != cd.field_count) return invalid("{s}.{s}: payload must be a {d}-tuple", .{ d.key, cd.name, cd.field_count });
-                        fields = payload.items;
-                    }
-                    cases[i] = .{ .name = cd.name, .tag = cd.wire_tag, .fields = fields, .payload = payload };
+                    const fields = util.alloc(*const Ty, cd.fields.len);
+                    for (cd.fields, fields) |id, *f| f.* = try r.get(id);
+                    cases[i] = .{ .name = cd.name, .tag = cd.wire_tag, .fields = fields };
                 }
                 return r.nominal(.{ .kind = .enumeration, .sig = d.key, .wire = d.flags == 1, .cases = cases });
             },
@@ -190,17 +181,6 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
         imports[i] = .{ .op = found.def.op, .key = m.key, .kind = m.kind, .pure = m.pure == 1, .params = params, .result = result, .binds = found.binds };
     }
 
-    // ---- events
-    const events = util.alloc(cat.EventDef, mod.events.len);
-    for (mod.events, 0..) |e, i| {
-        const owner = try typeAt(tys, e.owner);
-        const payload = try typeAt(tys, e.payload);
-        const def = catalog.findEvent(owner, e.key) orelse return invalid("event {s} is not produced by {s}", .{ e.key, owner.sig });
-        if (def.payload != payload) return invalid("event {s} on {s} carries {s}, not {s}", .{ e.key, owner.sig, def.payload.sig, payload.sig });
-        for (events[0..i]) |prev| if (prev.owner == owner and prev.kind == def.kind) return invalid("duplicate event {s} for {s}", .{ e.key, owner.sig });
-        events[i] = def;
-    }
-
     // ---- functions
     const fns = util.alloc(Function, mod.functions.len);
     for (mod.functions, 0..) |f, i| {
@@ -219,7 +199,7 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
     const entry = &fns[mod.entry];
     if (entry.mode != 1 or entry.params.len != 0 or entry.result != &types.unit_t) return invalid("entry must be a task with signature () -> Unit", .{});
 
-    var program: Program = .{ .store = store, .catalog = catalog, .tys = tys, .imports = imports, .events = events, .functions = fns, .entry = mod.entry };
+    var program: Program = .{ .store = store, .catalog = catalog, .tys = tys, .imports = imports, .functions = fns, .entry = mod.entry };
     for (fns) |*f| try verifyBody(&program, f);
 
     // Pure functions must form an acyclic call graph.
@@ -292,9 +272,10 @@ const Body = struct {
         return b.flow(b.pc + 1, b.st.slice());
     }
     /// Flow to `target` with `extra` pushed on top of the current stack.
-    fn flowWith(b: *Body, target: u32, extra: *const Ty) Invalid!void {
-        b.st.push(extra);
-        defer _ = b.st.pop();
+    fn flowWith(b: *Body, target: u32, extra: []const *const Ty) Invalid!void {
+        const depth = b.st.len();
+        b.st.pushSlice(extra);
+        defer b.st.list.shrinkRetainingCapacity(depth);
         return b.flow(target, b.st.slice());
     }
 
@@ -390,15 +371,35 @@ const Body = struct {
                 try b.expect(&T.int_t);
                 try b.push(&T.int_t);
             },
-            .ilt => {
+            .ilt, .igt, .ile, .ige => {
                 try b.expect(&T.int_t);
                 try b.expect(&T.int_t);
                 try b.push(&T.bool_t);
             },
-            .eq => {
-                const t = try b.ty(ins.a);
-                if (!t.isPrim() and t.kind != .newtype) return b.err("EQ is not defined for {s}", .{t.sig});
-                try b.expect(t);
+            .blt, .bgt, .ble, .bge => {
+                try b.expect(&T.byte_t);
+                try b.expect(&T.byte_t);
+                try b.push(&T.bool_t);
+            },
+            .eq_int => {
+                try b.expect(&T.int_t);
+                try b.expect(&T.int_t);
+                try b.push(&T.bool_t);
+            },
+            .eq_bool => {
+                try b.expect(&T.bool_t);
+                try b.expect(&T.bool_t);
+                try b.push(&T.bool_t);
+            },
+            .eq_byte => {
+                try b.expect(&T.byte_t);
+                try b.expect(&T.byte_t);
+                try b.push(&T.bool_t);
+            },
+            .eq_bytes => {
+                // Two values of one type that is represented as bytes: String, Bytes or a refinement.
+                const t = try b.pop();
+                if (t.kind != .string and t.kind != .bytes and t.kind != .newtype) return b.err("EQ_BYTES is not defined for {s}", .{t.sig});
                 try b.expect(t);
                 try b.push(&T.bool_t);
             },
@@ -429,7 +430,7 @@ const Body = struct {
                 const t = try b.ty(ins.a);
                 if (!t.isSum()) return b.err("{s} is not a sum type", .{t.sig});
                 if (ins.b >= t.cases.len) return b.err("case ordinal {d} is out of range", .{ins.b});
-                try b.expect(t.cases[ins.b].payload);
+                try b.popArgs(t.cases[ins.b].fields);
                 try b.push(t);
             },
             .@"switch" => {
@@ -438,7 +439,17 @@ const Body = struct {
                 const targets = b.f.tables[ins.b];
                 if (targets.len != t.cases.len) return b.err("SWITCH needs exactly one target per case", .{});
                 try b.expect(t);
-                for (t.cases, targets) |c, target| try b.flowWith(target, c.payload);
+                for (t.cases, targets) |c, target| try b.flowWith(target, c.fields);
+            },
+            .list_len => {
+                if ((try b.pop()).kind != .list) return b.err("LIST_LEN needs a List", .{});
+                try b.push(&T.int_t);
+            },
+            .list_at => {
+                try b.expect(&T.int_t);
+                const t = try b.pop();
+                if (t.kind != .list) return b.err("LIST_AT needs a List", .{});
+                try b.push(t.a.?);
             },
             .refine => {
                 try b.noPure();
@@ -483,18 +494,19 @@ const Body = struct {
                 try b.noPure();
                 try b.expect(&T.string_t);
             },
-            .@"defer" => {
+            .defer_fn => {
                 try b.noPure();
-                if (ins.a == 0) {
-                    const callee = try b.func(ins.b);
-                    if (callee.mode == 1) return b.err("a deferred function cannot be a task", .{});
-                    if (callee.result != &T.unit_t) return b.err("a deferred target must return Unit", .{});
-                    try b.popArgs(callee.params);
-                } else if (ins.a == 1) {
-                    const m = try b.import(ins.b);
-                    if (m.result != &T.unit_t) return b.err("a deferred target must return Unit", .{});
-                    try b.popArgs(m.params);
-                } else return b.err("invalid DEFER kind", .{});
+                const callee = try b.func(ins.a);
+                if (callee.mode == 1) return b.err("a deferred function cannot be a task", .{});
+                if (callee.result != &T.unit_t) return b.err("a deferred target must return Unit", .{});
+                try b.popArgs(callee.params);
+                try b.next();
+            },
+            .defer_import => {
+                try b.noPure();
+                const m = try b.import(ins.a);
+                if (m.result != &T.unit_t) return b.err("a deferred target must return Unit", .{});
+                try b.popArgs(m.params);
                 try b.next();
             },
             .cancel => {
@@ -510,26 +522,17 @@ const Body = struct {
             },
             .wait_event => {
                 try b.taskOnly();
-                const count = ins.a;
-                const arms = b.f.waits[ins.b];
-                if (count == 0 or arms.len == 0) return b.err("WAIT_EVENT needs at least one source and one arm", .{});
-                if (b.st.len() < count) return b.err("stack underflow", .{});
-                const sources = util.dupe(*const Ty, b.st.slice()[b.st.len() - count ..]);
-                defer util.gpa.free(sources);
-                b.st.list.shrinkRetainingCapacity(b.st.len() - count);
-                const used = util.alloc(bool, count);
-                defer util.gpa.free(used);
-                @memset(used, false);
+                const arms = b.f.waits[ins.a];
+                if (arms.len == 0) return b.err("WAIT_EVENT needs at least one arm", .{});
                 for (arms, 0..) |arm, i| {
-                    if (arm.slot >= count) return b.err("slot {d} is out of range", .{arm.slot});
-                    if (arm.event >= b.p.events.len) return b.err("event index {d} is out of range", .{arm.event});
-                    const e = b.p.events[arm.event];
-                    if (e.owner != sources[arm.slot]) return b.err("event {s} belongs to {s}, not {s}", .{ e.key, e.owner.sig, sources[arm.slot].sig });
-                    for (arms[0..i]) |prev| if (prev.slot == arm.slot and prev.event == arm.event) return b.err("duplicate (slot, event) arm", .{});
-                    used[arm.slot] = true;
-                    try b.flowWith(arm.target, e.payload);
+                    const owner = try b.local(arm.local);
+                    if ((b.init[arm.local / 64] >> @intCast(arm.local % 64)) & 1 == 0) return b.err("local {d} may be uninitialized", .{arm.local});
+                    const kinds = b.p.catalog.eventCases(owner) orelse return b.err("local {d} has type {s}, which is not an event source", .{ arm.local, owner.sig });
+                    if (arm.kind >= kinds.len) return b.err("{s} has no event kind {d}", .{ owner.sig, arm.kind });
+                    for (arms[0..i]) |prev| if (prev.local == arm.local and prev.kind == arm.kind) return b.err("duplicate (local, kind) arm", .{});
+                    // The arm's target starts with the kind's fields on the stack.
+                    try b.flowWith(arm.target, kinds[arm.kind].fields);
                 }
-                for (used) |u| if (!u) return b.err("every slot needs at least one arm", .{});
             },
             _ => return b.err("unknown instruction", .{}),
         }

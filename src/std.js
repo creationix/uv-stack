@@ -54,43 +54,38 @@ def(T.enumT('uv.OpenMode', false, [['Read', []], ['CreateTruncate', []], ['Creat
 export const HANDLES = ['ReadStream', 'WriteStream', 'TcpStream', 'File', 'Timer', 'Child', 'TcpListener', 'UdpSocket'];
 for (const h of HANDLES) def(T.opaque('uv.' + h));
 
-// ----------------------------------------------------------------- events
+// ------------------------------------------------------------- event sets
 
-export const EVENTS = []; // { key, owner: Ty, payload: Ty, name }
-const titled = (k) => k[0] + k.slice(1).toLowerCase();
-const events = (owner, family, kinds) => {
-  for (const [kind, payload] of kinds) {
-    EVENTS.push({ key: `${family}.${kind}`, owner, payload: S(payload), name: titled(kind) });
-  }
-};
-/** A request event set: defines the enum uv.<Name> and the events of Source<uv.Name>. */
-const eventSet = (name, family, kinds) => {
-  const e = def(T.enumT('uv.' + name, false, kinds.map(([k, p]) => [titled(k), p === 'Unit' ? [] : [S(p)]])));
-  events(T.Source(e), family, kinds);
-};
+// Every source-capable type has an event set: an enum whose cases are the
+// event kinds it can publish. A wait arm names a case by ordinal.
 const E = 'core.Error';
-events(S('uv.Timer'), 'TIMER', [['TICK', 'Unit']]);
-events(S('uv.TcpListener'), 'LISTENER', [['READY', 'Int'], ['CONNECTION', 'uv.TcpStream'], ['ERROR', E]]);
-events(S('uv.UdpSocket'), 'UDP', [['DATAGRAM', 'uv.Datagram'], ['OVERFLOW', 'Int'], ['ERROR', E]]);
-events(S('uv.Child'), 'PROCESS', [['EXIT', 'uv.ExitStatus'], ['ERROR', E]]);
-eventSet('ConnectEvent', 'CONNECT', [['DONE', 'uv.TcpStream'], ['ERROR', E]]);
-eventSet('ReadEvent', 'STREAM', [['DATA', 'Bytes'], ['EOF', 'Unit'], ['ERROR', E]]);
-eventSet('WriteEvent', 'WRITE', [['DONE', 'Unit'], ['ERROR', E]]);
-eventSet('ShutdownEvent', 'SHUTDOWN', [['DONE', 'Unit'], ['ERROR', E]]);
-eventSet('SendEvent', 'SEND', [['DONE', 'Unit'], ['ERROR', E]]);
-eventSet('OpenEvent', 'FS', [['OPENED', 'uv.File'], ['ERROR', E]]);
-eventSet('FileReadEvent', 'FS', [['DATA', 'Bytes'], ['EOF', 'Unit'], ['ERROR', E]]);
-eventSet('FileWriteEvent', 'FS', [['WRITTEN', 'Int'], ['ERROR', E]]);
-eventSet('FileCloseEvent', 'FS', [['CLOSED', 'Unit'], ['ERROR', E]]);
-eventSet('InputEvent', 'INPUT', [['FINISHED', 'Unit'], ['ERROR', E]]);
-eventSet('ReleaseEvent', 'RELEASE', [['DONE', 'Unit'], ['ERROR', E]]);
+const eventSet = (name, cases) => def(T.enumT('uv.' + name, false, cases.map(([n, ...fields]) => [n, fields.map(S)])));
 
-/** Event kinds a value of type `owner` can produce: [{ key, payload, name }]. */
+/** Event sets of the source-capable handle types, by handle key. */
+export const HANDLE_EVENTS = new Map([
+  ['uv.Timer', eventSet('TimerEvent', [['Tick']])],
+  ['uv.TcpListener', eventSet('ListenerEvent', [['Ready', 'Int'], ['Connection', 'uv.TcpStream'], ['Error', E]])],
+  ['uv.UdpSocket', eventSet('UdpEvent', [['Datagram', 'uv.Datagram'], ['Overflow', 'Int'], ['Error', E]])],
+  ['uv.Child', eventSet('ProcessEvent', [['Exit', 'uv.ExitStatus'], ['Error', E]])],
+]);
+// Request event sets, used as Source<E>.
+eventSet('ConnectEvent', [['Done', 'uv.TcpStream'], ['Error', E]]);
+eventSet('ReadEvent', [['Data', 'Bytes'], ['Eof'], ['Error', E]]);
+eventSet('WriteEvent', [['Done'], ['Error', E]]);
+eventSet('ShutdownEvent', [['Done'], ['Error', E]]);
+eventSet('SendEvent', [['Done'], ['Error', E]]);
+eventSet('OpenEvent', [['Opened', 'uv.File'], ['Error', E]]);
+eventSet('FileReadEvent', [['Data', 'Bytes'], ['Eof'], ['Error', E]]);
+eventSet('FileWriteEvent', [['Written', 'Int'], ['Error', E]]);
+eventSet('FileCloseEvent', [['Closed'], ['Error', E]]);
+eventSet('InputEvent', [['Finished'], ['Error', E]]);
+eventSet('ReleaseEvent', [['Done'], ['Error', E]]);
+
+/** Event kinds a value of type `owner` can produce, as cases [{ name, fields }]; null if it is not a source. */
 export function eventsFor(owner) {
-  if (owner.k === 'Task') {
-    return [{ key: 'TASK.DONE', payload: owner.a, name: 'Done' }, { key: 'TASK.ERROR', payload: S(E), name: 'Error' }];
-  }
-  return EVENTS.filter((e) => e.owner.sig === owner.sig);
+  if (owner.k === 'Task') return [{ name: 'Done', fields: [owner.a] }, { name: 'Error', fields: [S(E)] }];
+  if (owner.k === 'Source') return owner.a.cases;
+  return HANDLE_EVENTS.get(owner.key)?.cases ?? null;
 }
 
 /** Unqualified source-language names of the standard nominal types. */
@@ -120,11 +115,9 @@ core('bytes.split_once_byte', ['Bytes', 'Byte'], 'Option<(Bytes,Bytes)>');
 core('bytes.concat', ['List<Bytes>'], 'Bytes');
 core('byte.is_ascii_alnum', ['Byte'], 'Bool');
 core('byte.to_int', ['Byte'], 'Int');
-core('byte.lt', ['Byte', 'Byte'], 'Bool');
 core('byte.to_string', ['Byte'], 'String');
 core('int.to_string', ['Int'], 'String');
 core('bool.to_string', ['Bool'], 'String');
-core('list.len', ['List<$T>'], 'Int');
 core('list.get', ['List<$T>', 'Int'], 'Option<$T>');
 core('list.new', (n) => Array(n).fill(T.Var('T')), 'List<$T>');
 core('map.new', [], 'Map<$K,$V>', false);

@@ -1,22 +1,22 @@
-// UVSB 0.1 binary module format: in-memory model, reader and writer.
+// UVSB 0.2 binary module format: in-memory model, reader and writer.
 //
 // Module model:
 //   types:     raw type_defs; entry n has ID 6+n
 //              { tag: 0x10, key, flags, fields: [{ name, type }] }
-//              { tag: 0x11, key, flags, cases: [{ name, wireTag, fieldCount, payload }] }
+//              { tag: 0x11, key, flags, cases: [{ name, wireTag, fields: [typeId] }] }
 //              { tag: 0x12, key, flags, base, validator }
 //              { tag: 0x13, key }
 //              { tag: 0x14..0x1B, args: [typeId] }
 //   imports:   [{ kind, key, params: [typeId], result, pure }]
-//   events:    [{ key, owner, payload }]
 //   functions: [{ name, mode, params: [typeId], result, locals: [typeId], code: [instr] }]
 //   entry:     function index
 // An instruction is an array [mnemonic, ...operands]; STRING carries the
-// string itself, INT a bigint, BYTES a Uint8Array.
+// string itself, INT a bigint, BYTES a Uint8Array, SWITCH a list of targets
+// and WAIT_EVENT a list of [local, case, target] arms.
 
 export class FormatError extends Error {}
 
-export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x01];
+export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x02];
 export const MODES = ['fn', 'task', 'pure'];
 export const TAG = {
   RECORD: 0x10, ENUM: 0x11, NEWTYPE: 0x12, OPAQUE: 0x13, OPTION: 0x14, RESULT: 0x15,
@@ -27,15 +27,25 @@ const TAG_ARITY = { 0x14: 1, 0x15: 2, 0x16: 1, 0x17: 2, 0x18: 1, 0x19: 1, 0x1a: 
 // Operand kinds: b byte, bool, i signed LEB, s string-pool ref, blob, u unsigned LEB,
 // vu vector of u, arms vector of (slot, event, target).
 export const OPS = {
+  // constants and the operand stack
   UNIT: [0x00], BOOL: [0x01, 'bool'], BYTE: [0x02, 'b'], INT: [0x03, 'i'], STRING: [0x04, 's'], BYTES: [0x05, 'blob'],
   GET: [0x06, 'u'], SET: [0x07, 'u'], DROP: [0x08], DUP: [0x09], SWAP: [0x0a],
-  IADD: [0x10], ISUB: [0x11], IMUL: [0x12], IDIV: [0x13], IREM: [0x14], ILT: [0x15], EQ: [0x16, 'u'], NOT: [0x17],
-  JMP: [0x20, 'u'], JTRUE: [0x21, 'u'], JFALSE: [0x22, 'u'],
-  RECORD: [0x23, 'u'], FIELD: [0x24, 'u', 'u'], CASE: [0x25, 'u', 'u'], SWITCH: [0x26, 'u', 'vu'],
-  REFINE: [0x27, 'u'], BASE: [0x28, 'u'], ENCODE: [0x29, 'u'], DECODE: [0x2a, 'u'],
-  ENCODE_JSON: [0x2b, 'u'], DECODE_JSON: [0x2c, 'u'],
-  CALL: [0x30, 'u'], SPAWN: [0x31, 'u'], RET: [0x32], FAIL: [0x33], DEFER: [0x34, 'b', 'u'], CANCEL: [0x35],
-  UV: [0x36, 'u'], NATIVE: [0x37, 'u'], WAIT_EVENT: [0x38, 'u', 'arms'],
+  // Int arithmetic and Bool negation
+  IADD: [0x10], ISUB: [0x11], IMUL: [0x12], IDIV: [0x13], IREM: [0x14], NOT: [0x15],
+  // ordered comparison of Int and of Byte
+  ILT: [0x18], IGT: [0x19], ILE: [0x1a], IGE: [0x1b], BLT: [0x1c], BGT: [0x1d], BLE: [0x1e], BGE: [0x1f],
+  // equality; EQ_BYTES also compares String and refinement values
+  EQ_INT: [0x20], EQ_BOOL: [0x21], EQ_BYTE: [0x22], EQ_BYTES: [0x23],
+  // control
+  JMP: [0x28, 'u'], JTRUE: [0x29, 'u'], JFALSE: [0x2a, 'u'], SWITCH: [0x2b, 'u', 'vu'],
+  // aggregates
+  RECORD: [0x30, 'u'], FIELD: [0x31, 'u', 'u'], CASE: [0x32, 'u', 'u'], LIST_LEN: [0x33], LIST_AT: [0x34],
+  // refinements and codecs
+  REFINE: [0x38, 'u'], BASE: [0x39, 'u'], ENCODE: [0x3a, 'u'], DECODE: [0x3b, 'u'],
+  ENCODE_JSON: [0x3c, 'u'], DECODE_JSON: [0x3d, 'u'],
+  // calls, tasks and waits
+  CALL: [0x40, 'u'], SPAWN: [0x41, 'u'], RET: [0x42], FAIL: [0x43], DEFER_FN: [0x44, 'u'], DEFER_IMPORT: [0x45, 'u'],
+  CANCEL: [0x46], UV: [0x47, 'u'], NATIVE: [0x48, 'u'], WAIT_EVENT: [0x49, 'arms'],
 };
 const BY_CODE = new Map(Object.entries(OPS).map(([name, [code, ...kinds]]) => [code, { name, kinds }]));
 
@@ -83,7 +93,7 @@ export function encodeModule(mod) {
         break;
       case TAG.ENUM:
         w.u(str(t.key)); w.byte(t.flags);
-        w.vec(t.cases, (c) => { w.u(str(c.name)); w.u(c.wireTag); w.u(c.fieldCount); w.u(c.payload); });
+        w.vec(t.cases, (c) => { w.u(str(c.name)); w.u(c.wireTag); w.vec(c.fields, (f) => w.u(f)); });
         break;
       case TAG.NEWTYPE: w.u(str(t.key)); w.byte(t.flags); w.u(t.base); w.u(t.validator); break;
       case TAG.OPAQUE: w.u(str(t.key)); break;
@@ -94,7 +104,6 @@ export function encodeModule(mod) {
   const imports = section((w) => w.vec(mod.imports, (m) => {
     w.byte(m.kind); w.u(str(m.key)); w.vec(m.params, (p) => w.u(p)); w.u(m.result); w.byte(m.pure);
   }));
-  const events = section((w) => w.vec(mod.events, (e) => { w.u(str(e.key)); w.u(e.owner); w.u(e.payload); }));
   const functions = section((w) => w.vec(mod.functions, (f) => {
     w.u(str(f.name)); w.byte(f.mode); w.vec(f.params, (p) => w.u(p)); w.u(f.result); w.vec(f.locals, (l) => w.u(l));
   }));
@@ -121,7 +130,7 @@ export function encodeModule(mod) {
 
   const out = new Writer();
   for (const b of MAGIC) out.byte(b);
-  [strings, types, imports, events, functions, bodies, entry].forEach((payload, i) => {
+  [strings, types, imports, functions, bodies, entry].forEach((payload, i) => {
     out.byte(i + 1); out.u(payload.length);
     for (const b of payload) out.a.push(b);
   });
@@ -179,10 +188,10 @@ class Reader {
 }
 
 export function decodeModule(bytes) {
-  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.1 module');
+  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.2 module');
   const top = new Reader(bytes, 6, bytes.length);
   const sections = [];
-  for (let id = 1; id <= 7; id++) {
+  for (let id = 1; id <= 6; id++) {
     if (top.byte() !== id) throw new FormatError(`expected section ${id}`);
     const len = top.u();
     if (len > top.end - top.p) throw new FormatError(`section ${id} exceeds the module`);
@@ -190,7 +199,7 @@ export function decodeModule(bytes) {
     top.p += len;
   }
   if (top.p !== bytes.length) throw new FormatError('trailing bytes after the last section');
-  const [rs, rt, ri, re, rf, rb, rent] = sections;
+  const [rs, rt, ri, rf, rb, rent] = sections;
   const done = (r, id) => { if (r.p !== r.end) throw new FormatError(`unconsumed bytes in section ${id}`); };
 
   const pool = rs.vec(() => {
@@ -211,7 +220,7 @@ export function decodeModule(bytes) {
       case TAG.RECORD: return { tag, key: str(rt), flags: flags(rt), fields: rt.vec(() => ({ name: str(rt), type: rt.u() })) };
       case TAG.ENUM: return {
         tag, key: str(rt), flags: flags(rt),
-        cases: rt.vec(() => ({ name: str(rt), wireTag: rt.u(), fieldCount: rt.u(), payload: rt.u() })),
+        cases: rt.vec(() => ({ name: str(rt), wireTag: rt.u(), fields: rt.vec(() => rt.u()) })),
       };
       case TAG.NEWTYPE: return { tag, key: str(rt), flags: flags(rt), base: rt.u(), validator: rt.u() };
       case TAG.OPAQUE: return { tag, key: str(rt) };
@@ -230,14 +239,12 @@ export function decodeModule(bytes) {
     kind: bit(ri, 'import kind'), key: str(ri), params: ri.vec(() => ri.u()), result: ri.u(), pure: bit(ri, 'purity flag'),
   }));
   done(ri, 3);
-  const events = re.vec(() => ({ key: str(re), owner: re.u(), payload: re.u() }));
-  done(re, 4);
   const functions = rf.vec(() => {
     const name = str(rf), mode = rf.byte();
     if (mode > 2) throw new FormatError('invalid definition mode');
     return { name, mode, params: rf.vec(() => rf.u()), result: rf.u(), locals: rf.vec(() => rf.u()), code: null };
   });
-  done(rf, 5);
+  done(rf, 4);
 
   const bodies = rb.vec(() => {
     const code = rb.vec(() => {
@@ -261,10 +268,10 @@ export function decodeModule(bytes) {
     if (code.length === 0) throw new FormatError('a body needs at least one instruction');
     return code;
   });
-  done(rb, 6);
+  done(rb, 5);
   if (bodies.length !== functions.length) throw new FormatError('body count differs from function count');
   functions.forEach((f, i) => { f.code = bodies[i]; });
   const entry = rent.u();
-  done(rent, 7);
-  return { types, imports, events, functions, entry };
+  done(rent, 6);
+  return { types, imports, functions, entry };
 }

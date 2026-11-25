@@ -12,7 +12,7 @@ let chunk = wait {
 }
 ```
 
-This repository implements the [UVStack 0.1 specification](docs/UVStack-0.1.md) in two halves that meet
+This repository implements the [UVStack 0.2 specification](docs/UVStack-0.2.md) in two halves that meet
 at the UVSB binary module format:
 
 * **Tooling in JavaScript** (`src/`, no dependencies): the source compiler, the assembler and
@@ -24,8 +24,8 @@ at the UVSB binary module format:
 |---|---|---|
 | Source compiler | `src/compiler/` | Lexer, parser, type and effect checking, lowering to typed stack code |
 | Assembler | `src/asm.js` | Text assembly with labels and named wait tables, plus a disassembler |
-| Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.1 writer and reader |
-| Verifier and linker | `native/src/verify.zig`, `catalog.zig` | Declaration checks, import and event linking, forward-worklist body verification |
+| Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.2 writer and reader |
+| Verifier and linker | `native/src/verify.zig`, `catalog.zig` | Declaration checks, import linking, forward-worklist body verification |
 | VM | `native/src/vm.zig` | Interpreter, source-specific waits, tasks, `defer`, cancellation, stall detection, garbage collector |
 | Host | `native/src/host.zig`, `corelib.zig` | Timers, TCP, UDP, files and processes on libuv, and the `core.*` library |
 | Codecs | `native/src/wire.zig`, `json.zig` | Canonical binary and JSON ADT encodings |
@@ -85,7 +85,7 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 
 ## What is covered
 
-* Every instruction in the 0.1 catalog, the module format, and the minimal module fixture.
+* Every instruction in the 0.2 catalog, the module format, and the minimal module fixture.
 * All binary and JSON interoperability vectors from the specification, plus 581 golden codec vectors in
   `test/fixtures/codec-vectors.json` (edge cases and mutated packets) covering every `DecodeError`.
 * The negative verifier cases and the behavioral conformance table from the specification, including

@@ -9,7 +9,6 @@ pub const Case = struct {
     name: []const u8,
     tag: u32,
     fields: []const *const Ty,
-    payload: *const Ty,
 };
 
 pub const Ty = struct {
@@ -23,7 +22,7 @@ pub const Ty = struct {
     items: []const *const Ty = &.{},
     /// Record field names.
     names: []const []const u8 = &.{},
-    /// Cases of an enum; synthesized for Option and Result.
+    /// Cases of an enum; synthesized for Option and Result, and for a Task's event set.
     cases: []const Case = &.{},
     /// Function index of a newtype's validator.
     validator: u32 = 0,
@@ -102,13 +101,15 @@ pub fn sameLayout(x: *const Ty, y: *const Ty) bool {
     for (x.items, y.items) |p, q| if (p != q) return false;
     if (x.kind == .record) for (x.names, y.names) |p, q| if (!std.mem.eql(u8, p, q)) return false;
     for (x.cases, y.cases) |p, q| {
-        if (p.tag != q.tag or p.payload != q.payload or p.fields.len != q.fields.len or !std.mem.eql(u8, p.name, q.name)) return false;
+        if (p.tag != q.tag or !std.mem.eql(u8, p.name, q.name) or !std.mem.eql(*const Ty, p.fields, q.fields)) return false;
     }
     return true;
 }
 
 pub const Store = struct {
     by_sig: std.StringHashMapUnmanaged(*const Ty) = .empty,
+    /// core.Error, once the catalog has defined it.
+    error_t: ?*const Ty = null,
 
     pub fn init() Store {
         var s: Store = .{};
@@ -132,14 +133,6 @@ pub const Store = struct {
     pub fn nominal(self: *Store, ty: Ty) ?*const Ty {
         if (self.by_sig.contains(ty.sig)) return null;
         return self.intern(ty);
-    }
-
-    pub fn payloadOf(self: *Store, fields: []const *const Ty) *const Ty {
-        return switch (fields.len) {
-            0 => &unit_t,
-            1 => fields[0],
-            else => self.tuple(fields),
-        };
     }
 
     pub fn tuple(self: *Store, items: []const *const Ty) *const Ty {
@@ -176,13 +169,19 @@ pub const Store = struct {
         var ty: Ty = .{ .kind = kind, .sig = sig, .a = a, .b = b };
         if (kind == .option) {
             const cases = util.alloc(Case, 2);
-            cases[0] = .{ .name = "None", .tag = 0, .fields = &.{}, .payload = &unit_t };
-            cases[1] = .{ .name = "Some", .tag = 1, .fields = util.dupe(*const Ty, &.{a}), .payload = a };
+            cases[0] = .{ .name = "None", .tag = 0, .fields = &.{} };
+            cases[1] = .{ .name = "Some", .tag = 1, .fields = util.dupe(*const Ty, &.{a}) };
+            ty.cases = cases;
+        } else if (kind == .task) {
+            // A task's event set: it publishes its result or its failure, once.
+            const cases = util.alloc(Case, 2);
+            cases[0] = .{ .name = "Done", .tag = 0, .fields = util.dupe(*const Ty, &.{a}) };
+            cases[1] = .{ .name = "Error", .tag = 1, .fields = util.dupe(*const Ty, &.{self.error_t.?}) };
             ty.cases = cases;
         } else if (kind == .result) {
             const cases = util.alloc(Case, 2);
-            cases[0] = .{ .name = "Ok", .tag = 0, .fields = util.dupe(*const Ty, &.{a}), .payload = a };
-            cases[1] = .{ .name = "Err", .tag = 1, .fields = util.dupe(*const Ty, &.{b.?}), .payload = b.? };
+            cases[0] = .{ .name = "Ok", .tag = 0, .fields = util.dupe(*const Ty, &.{a}) };
+            cases[1] = .{ .name = "Err", .tag = 1, .fields = util.dupe(*const Ty, &.{b.?}) };
             ty.cases = cases;
         }
         return self.intern(ty);

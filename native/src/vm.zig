@@ -16,7 +16,7 @@ const host = @import("host.zig");
 const Ty = types.Ty;
 const Value = value.Value;
 const Obj = value.Obj;
-pub const EventKind = cat.EventKind;
+const K = cat.K;
 
 pub const Trap = error{Trap};
 
@@ -35,7 +35,8 @@ pub const Hook = enum { none, close_payload, udp_bytes, observe_failure };
 
 pub const Event = struct {
     seq: u64,
-    payload: Value,
+    /// The kind's single field, or null for a kind that carries nothing.
+    payload: ?Value,
     hook: Hook = .none,
     ctx: ?*anyopaque = null,
     n: usize = 0,
@@ -43,7 +44,6 @@ pub const Event = struct {
 
 /// FIFO queue of one event kind on one source.
 pub const KindQ = struct {
-    kind: EventKind,
     q: util.Fifo(Event) = .{},
     waiter: ?*Wait = null,
     /// No further event of this kind can be published.
@@ -52,7 +52,8 @@ pub const KindQ = struct {
 
 pub const Role = enum { plain, task, handle };
 
-/// An identity with per-kind event queues. Tasks and handles embed one.
+/// An identity with one event queue per kind of its event set, indexed by the
+/// kind's case ordinal. Tasks and handles embed one.
 pub const Source = struct {
     obj: Obj = .{ .kind = .source },
     role: Role = .plain,
@@ -60,28 +61,25 @@ pub const Source = struct {
     disposed: bool = false,
     kinds: []KindQ = &.{},
 
-    pub fn find(s: *Source, kind: EventKind) ?*KindQ {
-        for (s.kinds) |*k| if (k.kind == kind) return k;
-        return null;
-    }
     pub fn of(v: Value) *Source {
         return @fieldParentPtr("obj", v.obj);
     }
     pub fn val(s: *Source) Value {
         return .{ .obj = &s.obj };
     }
-    pub fn setKinds(s: *Source, kinds: []const EventKind) void {
-        s.kinds = util.alloc(KindQ, kinds.len);
-        for (s.kinds, kinds) |*k, kind| k.* = .{ .kind = kind };
+    pub fn setKinds(s: *Source, count: usize) void {
+        s.kinds = util.alloc(KindQ, count);
+        for (s.kinds) |*k| k.* = .{};
     }
 };
 
-pub const Arm = struct { src: *Source, q: *KindQ, target: u32 };
+pub const Arm = struct { q: *KindQ, target: u32 };
 pub const Wait = struct { task: *Task, arms: []Arm };
 
 // -------------------------------------------------------------------- tasks
 
-pub const Defer = struct { kind: u32, index: u32, args: []Value };
+/// A deferred call: a function or an import, with its captured arguments.
+pub const Defer = struct { import: bool, index: u32, args: []Value };
 
 pub const Frame = struct {
     func: *const verify.Function,
@@ -220,7 +218,7 @@ pub const Runtime = struct {
 
     // -------------------------------------------------------- sources
 
-    pub fn newSource(rt: *Runtime, kinds: []const EventKind, one_shot: bool) *Source {
+    pub fn newSource(rt: *Runtime, kinds: usize, one_shot: bool) *Source {
         const s = util.create(Source);
         s.* = .{ .one_shot = one_shot };
         s.setKinds(kinds);
@@ -228,23 +226,26 @@ pub const Runtime = struct {
         return s;
     }
 
-    pub fn publish(rt: *Runtime, src: *Source, kind: EventKind, payload: Value) void {
+    /// Publish an event of `kind`. `payload` is the kind's field, or null if it has none.
+    pub fn publish(rt: *Runtime, src: *Source, kind: u32, payload: ?Value) void {
         rt.publishHook(src, kind, payload, .none, null, 0);
     }
-    pub fn publishHook(rt: *Runtime, src: *Source, kind: EventKind, payload: Value, hook: Hook, ctx: ?*anyopaque, n: usize) void {
+    pub fn publishHook(rt: *Runtime, src: *Source, kind: u32, payload: ?Value, hook: Hook, ctx: ?*anyopaque, n: usize) void {
         const ev: Event = .{ .seq = rt.seq, .payload = payload, .hook = hook, .ctx = ctx, .n = n };
         if (src.disposed) return rt.discard(ev);
         rt.seq += 1;
-        const k = src.find(kind).?;
+        const k = &src.kinds[kind];
         k.q.push(ev);
         if (src.one_shot) rt.spend(src, &.{}) else if (k.waiter) |w| rt.reevaluate(w);
     }
 
     /// Mark kinds (all when the list is empty) as unable to publish again,
     /// then re-check waiters registered on any kind of the source.
-    pub fn spend(rt: *Runtime, src: *Source, kinds: []const EventKind) void {
-        for (src.kinds) |*k| {
-            if (kinds.len == 0 or std.mem.indexOfScalar(EventKind, kinds, k.kind) != null) k.spent = true;
+    pub fn spend(rt: *Runtime, src: *Source, kinds: []const u32) void {
+        if (kinds.len == 0) {
+            for (src.kinds) |*k| k.spent = true;
+        } else for (kinds) |kind| {
+            src.kinds[kind].spent = true;
         }
         for (src.kinds) |*k| if (k.waiter) |w| rt.reevaluate(w);
     }
@@ -262,7 +263,7 @@ pub const Runtime = struct {
     /// An event that will never be delivered: release what its payload owns.
     fn discard(rt: *Runtime, ev: Event) void {
         _ = rt;
-        if (ev.hook == .close_payload) host.Handle.of(ev.payload).close();
+        if (ev.hook == .close_payload) host.Handle.of(ev.payload.?).close();
     }
 
     // ------------------------------------------------------ scheduling
@@ -270,7 +271,7 @@ pub const Runtime = struct {
     pub fn spawn(rt: *Runtime, fi: u32, args: []const Value) *Task {
         const task = util.create(Task);
         task.* = .{ .src = .{ .role = .task, .one_shot = true } };
-        task.src.setKinds(&.{ .task_done, .task_error });
+        task.src.setKinds(2); // Done, Error
         rt.heap.track(&task.src.obj, @sizeOf(Task));
         task.stack = Stack.init(&rt.prog.functions[fi], args);
         task.next = rt.tasks;
@@ -366,7 +367,7 @@ pub const Runtime = struct {
         var first: ?TrapInfo = null;
         while (frame.defers.pop()) |d| {
             defer util.gpa.free(d.args);
-            const outcome = if (d.kind == 0) rt.callSync(d.index, d.args, std.math.maxInt(u64)) else corelib.call(rt, &rt.prog.imports[d.index], d.args);
+            const outcome = if (d.import) corelib.call(rt, &rt.prog.imports[d.index], d.args) else rt.callSync(d.index, d.args, std.math.maxInt(u64));
             if (outcome) |_| {} else |_| {
                 if (first == null and !failing) first = rt.cur else rt.diagnostics.push(util.fmt("secondary failure in deferred call: {s}: {s}", .{ rt.cur.code, rt.cur.message }));
             }
@@ -385,12 +386,12 @@ pub const Runtime = struct {
             const failure = util.create(Failure);
             failure.* = .{ .trap = info, .seq = rt.seq };
             const err = rt.heap.errorValue(info.code, info.message, null);
-            rt.publishHook(&task.src, .task_error, err, .observe_failure, failure, 0);
+            rt.publishHook(&task.src, K.task_error, err, .observe_failure, failure, 0);
             if (task == rt.root) {
                 if (!rt.stopped and rt.failure == null) rt.failure = info;
                 rt.cancelAll();
             } else if (!cancelled) rt.failed.push(failure);
-        } else rt.publish(&task.src, .task_done, result);
+        } else rt.publish(&task.src, K.task_done, result);
         rt.schedule();
     }
 
@@ -456,7 +457,7 @@ pub const Runtime = struct {
         util.gpa.destroy(wait);
     }
     /// Take the head event of `arm`, running its consumption hook.
-    fn take(arm: *const Arm) Value {
+    fn take(arm: *const Arm) ?Value {
         const ev = arm.q.q.shift().?;
         switch (ev.hook) {
             .udp_bytes => host.udpConsumed(ev.ctx.?, ev.n),
@@ -473,7 +474,7 @@ pub const Runtime = struct {
             // The parked frame resumes at the arm's target with the payload on top.
             const frames = task.stack.frames.slice();
             frames[frames.len - 1].pc = chosen.target;
-            task.stack.push(take(&chosen));
+            if (take(&chosen)) |payload| task.stack.push(payload);
             rt.makeReady(task);
         } else if (allSpent(wait.arms)) {
             rt.trapWaiter(wait, .{ .code = "ExhaustedSource", .message = "every arm of this wait is permanently spent" });
@@ -528,14 +529,18 @@ pub const Runtime = struct {
         var code: [*]const module.Instr = frame.func.code.ptr;
         var consts = rt.constsOf(frame.func);
         var locals: [*]Value = st.vals.ptr + frame.base;
-        var sp: [*]Value = st.vals.ptr + st.sp;
+        var sp: [*]Value = st.vals.ptr + st.sp; // one past the top operand
         var pc: u32 = frame.pc;
 
+        // A handler that overwrites a stack slot computes its result into a
+        // local first: `slot = .{ .boolean = slot.int < x }` would set the
+        // union tag before reading the operand.
         var fuel = limit;
         while (fuel > 0) : (fuel -= 1) {
             const ins = code[pc];
             pc += 1;
             switch (ins.op) {
+                // ---- constants and the operand stack
                 .unit => {
                     sp[0] = .unit;
                     sp += 1;
@@ -566,48 +571,111 @@ pub const Runtime = struct {
                     sp += 1;
                 },
                 .swap => std.mem.swap(Value, &(sp - 1)[0], &(sp - 2)[0]),
-                .iadd, .isub, .imul => {
+
+                // ---- Int arithmetic and Bool negation
+                .iadd => {
                     sp -= 1;
-                    const a = (sp - 1)[0].int;
-                    const b = sp[0].int;
-                    const r = switch (ins.op) {
-                        .iadd => @addWithOverflow(a, b),
-                        .isub => @subWithOverflow(a, b),
-                        else => @mulWithOverflow(a, b),
-                    };
+                    const r = @addWithOverflow((sp - 1)[0].int, sp[0].int);
                     if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
                     (sp - 1)[0] = .{ .int = r[0] };
                 },
-                .idiv, .irem => {
+                .isub => {
+                    sp -= 1;
+                    const r = @subWithOverflow((sp - 1)[0].int, sp[0].int);
+                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
+                    (sp - 1)[0] = .{ .int = r[0] };
+                },
+                .imul => {
+                    sp -= 1;
+                    const r = @mulWithOverflow((sp - 1)[0].int, sp[0].int);
+                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
+                    (sp - 1)[0] = .{ .int = r[0] };
+                },
+                .idiv => {
                     sp -= 1;
                     const a = (sp - 1)[0].int;
                     const b = sp[0].int;
                     if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
-                    var r: i64 = 0; // a % -1
-                    if (b != -1) {
-                        r = if (ins.op == .idiv) @divTrunc(a, b) else @rem(a, b);
-                    } else if (ins.op == .idiv) {
-                        if (a == std.math.minInt(i64)) return rt.trap("Overflow", "integer overflow", .{});
-                        r = -a;
-                    }
-                    (sp - 1)[0] = .{ .int = r };
+                    if (b == -1 and a == std.math.minInt(i64)) return rt.trap("Overflow", "integer overflow", .{});
+                    (sp - 1)[0] = .{ .int = @divTrunc(a, b) };
                 },
-                .ilt => {
+                .irem => {
                     sp -= 1;
-                    const less = (sp - 1)[0].int < sp[0].int; // read before the slot is overwritten
-                    (sp - 1)[0] = .{ .boolean = less };
-                },
-                .eq => {
-                    sp -= 1;
-                    const x = (sp - 1)[0];
-                    const y = sp[0];
-                    const same = if (x == .int) x.int == y.int else value.equal(tys[ins.a], x, y);
-                    (sp - 1)[0] = .{ .boolean = same };
+                    const a = (sp - 1)[0].int;
+                    const b = sp[0].int;
+                    if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
+                    (sp - 1)[0] = .{ .int = if (b == -1) 0 else @rem(a, b) };
                 },
                 .not => {
-                    const flipped = !(sp - 1)[0].boolean;
-                    (sp - 1)[0] = .{ .boolean = flipped };
+                    const r = !(sp - 1)[0].boolean;
+                    (sp - 1)[0] = .{ .boolean = r };
                 },
+
+                // ---- ordered comparison
+                .ilt => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].int < sp[0].int;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+                .igt => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].int > sp[0].int;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+                .ile => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].int <= sp[0].int;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+                .ige => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].int >= sp[0].int;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+                .blt => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].byte < sp[0].byte;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+                .bgt => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].byte > sp[0].byte;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+                .ble => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].byte <= sp[0].byte;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+                .bge => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].byte >= sp[0].byte;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+
+                // ---- equality
+                .eq_int => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].int == sp[0].int;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+                .eq_bool => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].boolean == sp[0].boolean;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+                .eq_byte => {
+                    sp -= 1;
+                    const r = (sp - 1)[0].byte == sp[0].byte;
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+                .eq_bytes => {
+                    sp -= 1;
+                    const r = std.mem.eql(u8, (sp - 1)[0].blob(), sp[0].blob());
+                    (sp - 1)[0] = .{ .boolean = r };
+                },
+
+                // ---- control
                 .jmp => pc = ins.a,
                 .jtrue => {
                     sp -= 1;
@@ -617,6 +685,17 @@ pub const Runtime = struct {
                     sp -= 1;
                     if (!sp[0].boolean) pc = ins.a;
                 },
+                .@"switch" => {
+                    // Replace the value with its case's fields and branch on the case.
+                    const v = (sp - 1)[0].variant();
+                    const fields = v.fields();
+                    sp -= 1;
+                    @memcpy(sp[0..fields.len], fields);
+                    sp += fields.len;
+                    pc = frame.func.tables[ins.b][v.tag];
+                },
+
+                // ---- aggregates
                 .record => {
                     const n = tys[ins.a].items.len;
                     sp -= n;
@@ -629,31 +708,50 @@ pub const Runtime = struct {
                     (sp - 1)[0] = item;
                 },
                 .case => {
-                    const made = rt.heap.variant(ins.b, (sp - 1)[0]);
-                    (sp - 1)[0] = made;
+                    const n = tys[ins.a].cases[ins.b].fields.len;
+                    sp -= n;
+                    const made = rt.heap.variant(ins.b, sp[0..n]);
+                    sp[0] = made;
+                    sp += 1;
                 },
-                .@"switch" => {
-                    const v = (sp - 1)[0].variant();
-                    const payload = v.val;
-                    (sp - 1)[0] = payload;
-                    pc = frame.func.tables[ins.b][v.tag];
+                .list_len => {
+                    const n = (sp - 1)[0].array().len;
+                    (sp - 1)[0] = .{ .int = @intCast(n) };
                 },
+                .list_at => {
+                    sp -= 1;
+                    const index = sp[0].int;
+                    const items = (sp - 1)[0].array();
+                    if (index < 0 or index >= items.len) return rt.trap("IndexOutOfRange", "list index {d} is out of range for length {d}", .{ index, items.len });
+                    const item = items[@intCast(index)];
+                    (sp - 1)[0] = item;
+                },
+
+                // ---- refinements and codecs
                 .refine => {
                     const s = (sp - 1)[0]; // stays on the stack while the validator runs
                     const refined = if (try rt.validate(tys[ins.a], s)) rt.heap.some(s) else rt.heap.none();
                     (sp - 1)[0] = refined;
                 },
-                .base => {},
-                .encode, .encode_json, .decode, .decode_json => {
-                    const input = (sp - 1)[0];
-                    const output = switch (ins.op) {
-                        .encode => try wire.encode(rt, tys[ins.a], input),
-                        .encode_json => try json.encode(rt, tys[ins.a], input),
-                        .decode => try wire.decode(rt, tys[ins.a], input.blob()),
-                        else => try json.decode(rt, tys[ins.a], input.blob()),
-                    };
-                    (sp - 1)[0] = output;
+                .base => {}, // a refinement is represented by its base string
+                .encode => {
+                    const packet = try wire.encode(rt, tys[ins.a], (sp - 1)[0]);
+                    (sp - 1)[0] = packet;
                 },
+                .encode_json => {
+                    const packet = try json.encode(rt, tys[ins.a], (sp - 1)[0]);
+                    (sp - 1)[0] = packet;
+                },
+                .decode => {
+                    const result = try wire.decode(rt, tys[ins.a], (sp - 1)[0].blob());
+                    (sp - 1)[0] = result;
+                },
+                .decode_json => {
+                    const result = try json.decode(rt, tys[ins.a], (sp - 1)[0].blob());
+                    (sp - 1)[0] = result;
+                },
+
+                // ---- calls, tasks and waits
                 .call => {
                     if (st.frames.len() >= call_depth) return rt.trap("StackOverflow", "call depth limit exceeded", .{});
                     frame.pc = pc;
@@ -696,10 +794,15 @@ pub const Runtime = struct {
                     sp += 1;
                 },
                 .fail => return rt.trap("Fail", "{s}", .{(sp - 1)[0].blob()}),
-                .@"defer" => {
-                    const n = if (ins.a == 0) prog.functions[ins.b].params.len else prog.imports[ins.b].params.len;
+                .defer_fn => {
+                    const n = prog.functions[ins.a].params.len;
                     sp -= n;
-                    frame.defers.push(.{ .kind = ins.a, .index = ins.b, .args = util.dupe(Value, sp[0..n]) });
+                    frame.defers.push(.{ .import = false, .index = ins.a, .args = util.dupe(Value, sp[0..n]) });
+                },
+                .defer_import => {
+                    const n = prog.imports[ins.a].params.len;
+                    sp -= n;
+                    frame.defers.push(.{ .import = true, .index = ins.a, .args = util.dupe(Value, sp[0..n]) });
                 },
                 .cancel => {
                     rt.cancel(Task.of((sp - 1)[0]));
@@ -715,25 +818,26 @@ pub const Runtime = struct {
                 },
                 .wait_event => {
                     const task = ctx.task.?;
-                    const specs = frame.func.waits[ins.b];
-                    sp -= ins.a;
-                    const sources = sp[0..ins.a];
+                    const specs = frame.func.waits[ins.a];
                     const arms = util.alloc(Arm, specs.len);
                     errdefer util.gpa.free(arms);
+                    // Validate every arm before touching any queue or registration.
                     for (specs, 0..) |spec, i| {
-                        const src = Source.of(sources[spec.slot]);
-                        const def = prog.events[spec.event];
-                        if (src.disposed) return rt.trap("ClosedSource", "wait on a disposed source ({s})", .{def.key});
-                        const q = src.find(def.kind) orelse return rt.trap("UnsupportedKind", "source does not produce {s}", .{def.key});
-                        for (arms[0..i]) |prev| if (prev.q == q) return rt.trap("DuplicateArm", "two arms name the same source and kind ({s})", .{def.key});
-                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for {s} on this source", .{def.key});
-                        arms[i] = .{ .src = src, .q = q, .target = spec.target };
+                        const src = Source.of(locals[spec.local]);
+                        if (src.disposed) return rt.trap("ClosedSource", "wait on a disposed source (local {d})", .{spec.local});
+                        const q = &src.kinds[spec.kind];
+                        for (arms[0..i]) |prev| if (prev.q == q) return rt.trap("DuplicateArm", "two arms name the same source and kind (local {d})", .{spec.local});
+                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the source in local {d}", .{spec.local});
+                        arms[i] = .{ .q = q, .target = spec.target };
                     }
                     if (pick(arms)) |arm| {
                         // Even an already-ready wait yields before its target runs.
-                        sp[0] = take(arm);
+                        if (take(arm)) |payload| {
+                            sp[0] = payload;
+                            sp += 1;
+                        }
                         frame.pc = arm.target;
-                        st.sp = sp + 1 - st.vals.ptr;
+                        st.sp = sp - st.vals.ptr;
                         util.gpa.free(arms);
                         return .ready;
                     }
@@ -745,7 +849,7 @@ pub const Runtime = struct {
                     }
                     task.wait = wait;
                     task.state = .parked;
-                    st.sp = sp - st.vals.ptr; // the chosen arm's payload is pushed here on wake-up
+                    st.sp = sp - st.vals.ptr; // the chosen arm's field, if any, is pushed here on wake-up
                     return .park;
                 },
                 _ => unreachable, // rejected by the verifier
@@ -774,20 +878,19 @@ pub const Runtime = struct {
         while (gray.pop()) |obj| switch (obj.kind) {
             .blob => {},
             .array => for (@as(*value.Array, @fieldParentPtr("obj", obj)).items()) |v| markValue(&gray, v),
-            .variant => markValue(&gray, @as(*value.Variant, @fieldParentPtr("obj", obj)).val),
+            .variant => for (@as(*value.Variant, @fieldParentPtr("obj", obj)).fields()) |v| markValue(&gray, v),
             .map => for (@as(*value.MapObj, @fieldParentPtr("obj", obj)).entries.values()) |e| {
                 markValue(&gray, e.key);
                 markValue(&gray, e.val);
             },
             .source => {
                 const src: *Source = @fieldParentPtr("obj", obj);
-                for (src.kinds) |*k| for (k.q.items()) |ev| markValue(&gray, ev.payload);
+                for (src.kinds) |*k| for (k.q.items()) |ev| if (ev.payload) |v| markValue(&gray, v);
                 switch (src.role) {
                     .plain => {},
                     .task => {
                         const task: *Task = @fieldParentPtr("src", src);
                         markValue(&gray, task.result);
-                        if (task.wait) |w| for (w.arms) |arm| mark(&gray, &arm.src.obj);
                         for (task.stack.vals[0..task.stack.sp]) |v| markValue(&gray, v);
                         for (task.stack.frames.slice()) |f| {
                             for (f.defers.slice()) |d| for (d.args) |v| markValue(&gray, v);
@@ -827,7 +930,7 @@ pub const Runtime = struct {
         return switch (obj.kind) {
             .blob => value.Heap.blobSize(@as(*value.Blob, @fieldParentPtr("obj", obj)).len),
             .array => value.Heap.arraySize(@as(*value.Array, @fieldParentPtr("obj", obj)).len),
-            .variant => @sizeOf(value.Variant),
+            .variant => value.Heap.variantSize(@as(*value.Variant, @fieldParentPtr("obj", obj)).len),
             .map => @sizeOf(value.MapObj) + @as(*value.MapObj, @fieldParentPtr("obj", obj)).entries.count() * 64,
             .source => @sizeOf(Task),
         };

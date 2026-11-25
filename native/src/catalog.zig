@@ -1,5 +1,5 @@
-//! Reserved standard declarations: nominal types, event kinds and the
-//! signatures of the import catalog. Mirrors src/std.js.
+//! Reserved standard declarations: nominal types, event sets and the
+//! signatures of the import catalog. src/std.js is the compiler's copy.
 const std = @import("std");
 const util = @import("util.zig");
 const types = @import("types.zig");
@@ -8,47 +8,46 @@ const Store = types.Store;
 
 pub const decode_errors = [_][]const u8{ "PacketTooLarge", "UnexpectedEnd", "InvalidVarint", "InvalidTag", "LimitExceeded", "InvalidUtf8", "InvalidValue", "TrailingBytes", "InvalidJson", "JsonShape", "InvalidBase64" };
 
-/// Every (owner, kind) pair gets its own tag, so FS.ERROR on an open request
-/// and on a read request are different queues.
-pub const EventKind = enum(u8) {
-    timer_tick,
-    listener_ready,
-    listener_connection,
-    listener_error,
-    udp_datagram,
-    udp_overflow,
-    udp_error,
-    process_exit,
-    process_error,
-    connect_done,
-    connect_error,
-    stream_data,
-    stream_eof,
-    stream_error,
-    write_done,
-    write_error,
-    shutdown_done,
-    shutdown_error,
-    send_done,
-    send_error,
-    fs_opened,
-    fs_open_error,
-    fs_data,
-    fs_eof,
-    fs_read_error,
-    fs_written,
-    fs_write_error,
-    fs_closed,
-    fs_close_error,
-    input_finished,
-    input_error,
-    release_done,
-    release_error,
-    task_done,
-    task_error,
+/// An event kind is the ordinal of a case in its source's event set. These
+/// name the ordinals the host publishes; `Catalog.init` checks them against
+/// the declared sets.
+pub const K = struct {
+    pub const timer_tick = 0;
+    pub const listener_ready = 0;
+    pub const listener_connection = 1;
+    pub const listener_error = 2;
+    pub const udp_datagram = 0;
+    pub const udp_overflow = 1;
+    pub const udp_error = 2;
+    pub const process_exit = 0;
+    pub const process_error = 1;
+    pub const connect_done = 0;
+    pub const connect_error = 1;
+    pub const stream_data = 0;
+    pub const stream_eof = 1;
+    pub const stream_error = 2;
+    pub const write_done = 0;
+    pub const write_error = 1;
+    pub const shutdown_done = 0;
+    pub const shutdown_error = 1;
+    pub const send_done = 0;
+    pub const send_error = 1;
+    pub const fs_opened = 0;
+    pub const fs_open_error = 1;
+    pub const fs_data = 0;
+    pub const fs_eof = 1;
+    pub const fs_read_error = 2;
+    pub const fs_written = 0;
+    pub const fs_write_error = 1;
+    pub const fs_closed = 0;
+    pub const fs_close_error = 1;
+    pub const input_finished = 0;
+    pub const input_error = 1;
+    pub const release_done = 0;
+    pub const release_error = 1;
+    pub const task_done = 0;
+    pub const task_error = 1;
 };
-
-pub const EventDef = struct { key: []const u8, owner: *const Ty, payload: *const Ty, kind: EventKind };
 
 pub const NativeOp = enum {
     print,
@@ -66,11 +65,9 @@ pub const NativeOp = enum {
     bytes_concat,
     byte_is_ascii_alnum,
     byte_to_int,
-    byte_lt,
     byte_to_string,
     int_to_string,
     bool_to_string,
-    list_len,
     list_get,
     list_new,
     map_new,
@@ -126,12 +123,14 @@ pub const Resolved = struct { def: *const ImportDef, binds: types.Binds };
 
 const handle_names = [_][]const u8{ "uv.ReadStream", "uv.WriteStream", "uv.TcpStream", "uv.File", "uv.Timer", "uv.Child", "uv.TcpListener", "uv.UdpSocket" };
 
-const K = EventKind;
 const core_error = "core.Error";
+
+const HandleEvents = struct { handle: *const Ty, set: *const Ty };
 
 pub const Catalog = struct {
     store: *Store,
-    events: util.Vec(EventDef) = .{},
+    /// Event sets of the source-capable handle types.
+    handle_events: util.Vec(HandleEvents) = .{},
     imports: util.Vec(ImportDef) = .{},
     error_t: *const Ty = undefined,
     decode_error_t: *const Ty = undefined,
@@ -161,7 +160,7 @@ pub const Catalog = struct {
         const out = util.alloc(types.Case, cases.len);
         for (cases, 0..) |cs, i| {
             const fields: []const *const Ty = if (cs[1].len == 0) &.{} else util.dupe(*const Ty, &.{c.store.parse(cs[1])});
-            out[i] = .{ .name = cs[0], .tag = @intCast(i), .fields = fields, .payload = c.store.payloadOf(fields) };
+            out[i] = .{ .name = cs[0], .tag = @intCast(i), .fields = fields };
         }
         return c.store.nominal(.{ .kind = .enumeration, .sig = key, .cases = out }).?;
     }
@@ -171,6 +170,7 @@ pub const Catalog = struct {
         for (decode_errors, 0..) |name, i| errs[i] = .{ name, "" };
         c.decode_error_t = c.enumeration("core.DecodeError", &errs);
         c.error_t = c.record(core_error, &.{ .{ "code", "String" }, .{ "message", "String" }, .{ "native", "Option<Int>" } });
+        c.store.error_t = c.error_t; // Task<T> event sets need it
         _ = c.enumeration("uv.IpFamily", &.{ .{ "V4", "" }, .{ "V6", "" } });
         c.endpoint_t = c.record("uv.Endpoint", &.{ .{ "family", "uv.IpFamily" }, .{ "address", "Bytes" }, .{ "port", "Int" }, .{ "scope_id", "Int" } });
         _ = c.record("uv.Datagram", &.{ .{ "from", "uv.Endpoint" }, .{ "bytes", "Bytes" }, .{ "truncated", "Bool" } });
@@ -179,50 +179,58 @@ pub const Catalog = struct {
         for (handle_names) |name| _ = c.store.nominal(.{ .kind = .handle, .sig = name }).?;
     }
 
-    // ----------------------------------------------------------- events
+    // ------------------------------------------------------- event sets
 
-    const KindSpec = struct { []const u8, []const u8, []const u8, EventKind }; // key, case name, payload sig, tag
-
-    fn handleEvents(c: *Catalog, owner: []const u8, specs: []const KindSpec) void {
-        const o = c.store.parse(owner);
-        for (specs) |s| c.events.push(.{ .key = s[0], .owner = o, .payload = c.store.parse(s[2]), .kind = s[3] });
+    /// Define the enum `uv.<name>`; `kinds` pairs a case name with its field signature ("" for none).
+    fn eventSet(c: *Catalog, comptime name: []const u8, kinds: []const [2][]const u8) *const Ty {
+        return c.enumeration("uv." ++ name, kinds);
     }
-    /// A request event set: defines the enum uv.<name> and the events of Source<uv.name>.
-    fn eventSet(c: *Catalog, comptime name: []const u8, specs: []const KindSpec) void {
-        var cases: [4][2][]const u8 = undefined;
-        for (specs, 0..) |s, i| cases[i] = .{ s[1], if (std.mem.eql(u8, s[2], "Unit")) "" else s[2] };
-        _ = c.enumeration("uv." ++ name, cases[0..specs.len]);
-        c.handleEvents("Source<uv." ++ name ++ ">", specs);
+    fn handleEvents(c: *Catalog, handle: []const u8, set: *const Ty) void {
+        c.handle_events.push(.{ .handle = c.store.parse(handle), .set = set });
     }
 
     fn defineEvents(c: *Catalog) void {
         const E = core_error;
-        c.handleEvents("uv.Timer", &.{.{ "TIMER.TICK", "Tick", "Unit", K.timer_tick }});
-        c.handleEvents("uv.TcpListener", &.{ .{ "LISTENER.READY", "Ready", "Int", K.listener_ready }, .{ "LISTENER.CONNECTION", "Connection", "uv.TcpStream", K.listener_connection }, .{ "LISTENER.ERROR", "Error", E, K.listener_error } });
-        c.handleEvents("uv.UdpSocket", &.{ .{ "UDP.DATAGRAM", "Datagram", "uv.Datagram", K.udp_datagram }, .{ "UDP.OVERFLOW", "Overflow", "Int", K.udp_overflow }, .{ "UDP.ERROR", "Error", E, K.udp_error } });
-        c.handleEvents("uv.Child", &.{ .{ "PROCESS.EXIT", "Exit", "uv.ExitStatus", K.process_exit }, .{ "PROCESS.ERROR", "Error", E, K.process_error } });
-        c.eventSet("ConnectEvent", &.{ .{ "CONNECT.DONE", "Done", "uv.TcpStream", K.connect_done }, .{ "CONNECT.ERROR", "Error", E, K.connect_error } });
-        c.eventSet("ReadEvent", &.{ .{ "STREAM.DATA", "Data", "Bytes", K.stream_data }, .{ "STREAM.EOF", "Eof", "Unit", K.stream_eof }, .{ "STREAM.ERROR", "Error", E, K.stream_error } });
-        c.eventSet("WriteEvent", &.{ .{ "WRITE.DONE", "Done", "Unit", K.write_done }, .{ "WRITE.ERROR", "Error", E, K.write_error } });
-        c.eventSet("ShutdownEvent", &.{ .{ "SHUTDOWN.DONE", "Done", "Unit", K.shutdown_done }, .{ "SHUTDOWN.ERROR", "Error", E, K.shutdown_error } });
-        c.eventSet("SendEvent", &.{ .{ "SEND.DONE", "Done", "Unit", K.send_done }, .{ "SEND.ERROR", "Error", E, K.send_error } });
-        c.eventSet("OpenEvent", &.{ .{ "FS.OPENED", "Opened", "uv.File", K.fs_opened }, .{ "FS.ERROR", "Error", E, K.fs_open_error } });
-        c.eventSet("FileReadEvent", &.{ .{ "FS.DATA", "Data", "Bytes", K.fs_data }, .{ "FS.EOF", "Eof", "Unit", K.fs_eof }, .{ "FS.ERROR", "Error", E, K.fs_read_error } });
-        c.eventSet("FileWriteEvent", &.{ .{ "FS.WRITTEN", "Written", "Int", K.fs_written }, .{ "FS.ERROR", "Error", E, K.fs_write_error } });
-        c.eventSet("FileCloseEvent", &.{ .{ "FS.CLOSED", "Closed", "Unit", K.fs_closed }, .{ "FS.ERROR", "Error", E, K.fs_close_error } });
-        c.eventSet("InputEvent", &.{ .{ "INPUT.FINISHED", "Finished", "Unit", K.input_finished }, .{ "INPUT.ERROR", "Error", E, K.input_error } });
-        c.eventSet("ReleaseEvent", &.{ .{ "RELEASE.DONE", "Done", "Unit", K.release_done }, .{ "RELEASE.ERROR", "Error", E, K.release_error } });
+        const done_or_error: []const [2][]const u8 = &.{ .{ "Done", "" }, .{ "Error", E } };
+        c.handleEvents("uv.Timer", c.eventSet("TimerEvent", &.{.{ "Tick", "" }}));
+        c.handleEvents("uv.TcpListener", c.eventSet("ListenerEvent", &.{ .{ "Ready", "Int" }, .{ "Connection", "uv.TcpStream" }, .{ "Error", E } }));
+        c.handleEvents("uv.UdpSocket", c.eventSet("UdpEvent", &.{ .{ "Datagram", "uv.Datagram" }, .{ "Overflow", "Int" }, .{ "Error", E } }));
+        c.handleEvents("uv.Child", c.eventSet("ProcessEvent", &.{ .{ "Exit", "uv.ExitStatus" }, .{ "Error", E } }));
+        // Request event sets, used as Source<E>.
+        _ = c.eventSet("ConnectEvent", &.{ .{ "Done", "uv.TcpStream" }, .{ "Error", E } });
+        _ = c.eventSet("ReadEvent", &.{ .{ "Data", "Bytes" }, .{ "Eof", "" }, .{ "Error", E } });
+        _ = c.eventSet("WriteEvent", done_or_error);
+        _ = c.eventSet("ShutdownEvent", done_or_error);
+        _ = c.eventSet("SendEvent", done_or_error);
+        _ = c.eventSet("OpenEvent", &.{ .{ "Opened", "uv.File" }, .{ "Error", E } });
+        _ = c.eventSet("FileReadEvent", &.{ .{ "Data", "Bytes" }, .{ "Eof", "" }, .{ "Error", E } });
+        _ = c.eventSet("FileWriteEvent", &.{ .{ "Written", "Int" }, .{ "Error", E } });
+        _ = c.eventSet("FileCloseEvent", &.{ .{ "Closed", "" }, .{ "Error", E } });
+        _ = c.eventSet("InputEvent", &.{ .{ "Finished", "" }, .{ "Error", E } });
+        _ = c.eventSet("ReleaseEvent", done_or_error);
+
+        // The host publishes by ordinal; make sure the names in K still mean these cases.
+        const checks = .{
+            .{ "uv.ListenerEvent", "Connection", K.listener_connection }, .{ "uv.ListenerEvent", "Error", K.listener_error },
+            .{ "uv.UdpEvent", "Overflow", K.udp_overflow },               .{ "uv.UdpEvent", "Error", K.udp_error },
+            .{ "uv.ProcessEvent", "Error", K.process_error },             .{ "uv.ReadEvent", "Eof", K.stream_eof },
+            .{ "uv.ReadEvent", "Error", K.stream_error },                 .{ "uv.FileReadEvent", "Eof", K.fs_eof },
+            .{ "uv.FileReadEvent", "Error", K.fs_read_error },            .{ "uv.OpenEvent", "Error", K.fs_open_error },
+        };
+        inline for (checks) |row| std.debug.assert(std.mem.eql(u8, c.store.find(row[0]).?.cases[row[2]].name, row[1]));
     }
 
-    /// The standard event a value of type `owner` produces under `key`.
-    pub fn findEvent(c: *const Catalog, owner: *const Ty, key: []const u8) ?EventDef {
-        if (owner.kind == .task) {
-            if (std.mem.eql(u8, key, "TASK.DONE")) return .{ .key = "TASK.DONE", .owner = owner, .payload = owner.a.?, .kind = .task_done };
-            if (std.mem.eql(u8, key, "TASK.ERROR")) return .{ .key = "TASK.ERROR", .owner = owner, .payload = c.error_t, .kind = .task_error };
-            return null;
+    /// The event kinds a value of type `owner` can publish, or null if it is not a source.
+    pub fn eventCases(c: *const Catalog, owner: *const Ty) ?[]const types.Case {
+        switch (owner.kind) {
+            .task => return owner.cases, // Done(T), Error(Error)
+            .source => return owner.a.?.cases,
+            .handle => {
+                for (c.handle_events.slice()) |h| if (h.handle == owner) return h.set.cases;
+                return null;
+            },
+            else => return null,
         }
-        for (c.events.slice()) |e| if (e.owner == owner and std.mem.eql(u8, e.key, key)) return e;
-        return null;
     }
 
     // ---------------------------------------------------------- imports
@@ -256,11 +264,9 @@ pub const Catalog = struct {
         c.core(.bytes_concat, "bytes.concat", &.{"List<Bytes>"}, "Bytes", true);
         c.core(.byte_is_ascii_alnum, "byte.is_ascii_alnum", &.{"Byte"}, "Bool", true);
         c.core(.byte_to_int, "byte.to_int", &.{"Byte"}, "Int", true);
-        c.core(.byte_lt, "byte.lt", &.{ "Byte", "Byte" }, "Bool", true);
         c.core(.byte_to_string, "byte.to_string", &.{"Byte"}, "String", true);
         c.core(.int_to_string, "int.to_string", &.{"Int"}, "String", true);
         c.core(.bool_to_string, "bool.to_string", &.{"Bool"}, "String", true);
-        c.core(.list_len, "list.len", &.{"List<$T>"}, "Int", true);
         c.core(.list_get, "list.get", &.{ "List<$T>", "Int" }, "Option<$T>", true);
         c.core(.list_new, "list.new", &.{"$T"}, "List<$T>", true);
         c.imports.list.items[c.imports.len() - 1].variadic = true;

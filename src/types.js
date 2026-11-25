@@ -25,28 +25,27 @@ export const Var = (n) => ({ k: 'var', n, sig: '$' + n });
 export const GENERICS = { Option, Result, List, Map: MapT, Set: SetT, Task, Source };
 export const GENERIC_ARITY = { Option: 1, Result: 2, List: 1, Map: 2, Set: 1, Task: 1, Source: 1 };
 
-export const payloadOf = (fields) => (fields.length === 0 ? Unit : fields.length === 1 ? fields[0] : Tuple(fields));
 
 /** fields: [[name, Ty]] */
 export const record = (key, wire, fields) => ({ k: 'record', key, wire: !!wire, fields, sig: key });
 /** cases: [[name, [Ty], wireTag?]] */
 export const enumT = (key, wire, cases) => ({
   k: 'enum', key, wire: !!wire, sig: key,
-  cases: cases.map(([name, fields, tag], i) => ({ name, fields, tag: tag ?? i, payload: payloadOf(fields) })),
+  cases: cases.map(([name, fields, tag], i) => ({ name, fields, tag: tag ?? i })),
 });
 export const newtype = (key, wire, base, validator) => ({ k: 'newtype', key, wire: !!wire, base, validator, sig: key });
 export const opaque = (key) => ({ k: 'opaque', key, sig: key });
 
 const caseCache = new WeakMap();
-/** Uniform view of sum types: [{name, fields, payload, tag}] or null. */
+/** Uniform view of sum types: [{name, fields, tag}] or null. */
 export function casesOf(ty) {
   if (ty.k === 'enum') return ty.cases;
   if (ty.k !== 'Option' && ty.k !== 'Result') return null;
   let c = caseCache.get(ty);
   if (!c) {
     c = ty.k === 'Option'
-      ? [{ name: 'None', fields: [], payload: Unit, tag: 0 }, { name: 'Some', fields: [ty.a], payload: ty.a, tag: 1 }]
-      : [{ name: 'Ok', fields: [ty.a], payload: ty.a, tag: 0 }, { name: 'Err', fields: [ty.b], payload: ty.b, tag: 1 }];
+      ? [{ name: 'None', fields: [], tag: 0 }, { name: 'Some', fields: [ty.a], tag: 1 }]
+      : [{ name: 'Ok', fields: [ty.a], tag: 0 }, { name: 'Err', fields: [ty.b], tag: 1 }];
     caseCache.set(ty, c);
   }
   return c;

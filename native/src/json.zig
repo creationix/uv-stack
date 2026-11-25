@@ -305,13 +305,8 @@ const SchemaDecoder = struct {
                 const c = &ty.cases[ord];
                 if (items.array.len != c.fields.len) return d.fail(.JsonShape);
                 const vals = try d.fields(c.fields, items.array, depth);
-                defer if (vals.len < 2) util.gpa.free(vals);
-                const payload: Value = switch (vals.len) {
-                    0 => .unit,
-                    1 => vals[0],
-                    else => heap.arrayOwned(vals),
-                };
-                return heap.variant(@intCast(ord), payload);
+                defer util.gpa.free(vals);
+                return heap.variant(@intCast(ord), vals);
             },
             else => unreachable,
         }
@@ -427,7 +422,7 @@ const Encoder = struct {
                 e.out.pushSlice("{\"case\":");
                 e.quote(c.name);
                 e.out.pushSlice(",\"fields\":");
-                try e.list(c.fields, null, wire.fieldsOf(c, &x.val), depth);
+                try e.list(c.fields, null, x.fields(), depth);
                 e.out.push('}');
             },
             else => unreachable,

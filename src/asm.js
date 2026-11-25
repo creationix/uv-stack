@@ -1,6 +1,7 @@
 // Text assembly: assembler and disassembler for UVSB modules.
 import { OPS, MODES, TAG } from './module.js';
 import { parseBytesLiteral } from './compiler/lexer.js';
+import { HANDLE_EVENTS } from './std.js';
 
 export class AsmError extends Error {
   constructor(message, line) { super(line ? `line ${line}: ${message}` : message); }
@@ -10,7 +11,7 @@ const JUMPS = new Set(['JMP', 'JTRUE', 'JFALSE']);
 const TAG_ARITY = { [TAG.OPTION]: 1, [TAG.RESULT]: 2, [TAG.LIST]: 1, [TAG.MAP]: 2, [TAG.SET]: 1, [TAG.TASK]: 1, [TAG.SOURCE]: 1 };
 
 export function assemble(text) {
-  const mod = { types: [], imports: [], events: [], functions: [], entry: -1 };
+  const mod = { types: [], imports: [], functions: [], entry: -1 };
   const funcs = []; // { fn, names: Map local -> slot, lines: [{ text, no }] }
   let current = null, sawModule = false, entryName = null, lineNo = 0;
   const err = (msg, no = lineNo) => { throw new AsmError(msg, no); };
@@ -23,7 +24,7 @@ export function assemble(text) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     if (!sawModule) {
-      if (line !== '.module 0.1') err('a module must begin with ".module 0.1"');
+      if (line !== '.module 0.2') err('a module must begin with ".module 0.2"');
       sawModule = true;
       continue;
     }
@@ -37,7 +38,7 @@ export function assemble(text) {
       if (funcs.length) err('metadata must precede function declarations');
       const a = json(rest), tag = a[0];
       if (tag === TAG.RECORD) mod.types.push({ tag, key: a[1], flags: a[2], fields: a[3].map(([name, type]) => ({ name, type })) });
-      else if (tag === TAG.ENUM) mod.types.push({ tag, key: a[1], flags: a[2], cases: a[3].map(([name, wireTag, fieldCount, payload]) => ({ name, wireTag, fieldCount, payload })) });
+      else if (tag === TAG.ENUM) mod.types.push({ tag, key: a[1], flags: a[2], cases: a[3].map(([name, wireTag, fields]) => ({ name, wireTag, fields })) });
       else if (tag === TAG.NEWTYPE) mod.types.push({ tag, key: a[1], flags: a[2], base: a[3], validator: a[4] });
       else if (tag === TAG.OPAQUE) mod.types.push({ tag, key: a[1] });
       else if (tag === TAG.TUPLE) mod.types.push({ tag, args: a[1] });
@@ -47,10 +48,6 @@ export function assemble(text) {
       if (funcs.length) err('metadata must precede function declarations');
       const [kind, key, params, result, pure] = json(rest);
       mod.imports.push({ kind, key, params, result, pure });
-    } else if (dir === '.event') {
-      if (funcs.length) err('metadata must precede function declarations');
-      const [key, owner, payload] = json(rest);
-      mod.events.push({ key, owner, payload });
     } else if (dir === '.func') {
       const m = /^(fn|task|pure)\s+([A-Za-z_]\w*)\s+(\[.*\])\s*->\s*(\d+)\s+locals\s+(\[.*\])$/.exec(rest) ?? err('malformed .func line');
       const params = json(m[3]), locals = json(m[5]);
@@ -92,30 +89,25 @@ export function assemble(text) {
     const code = [];
     const local = (tok) => (/^\d+$/.test(tok) ? +tok : names.get(tok) ?? err(`unknown local ${tok}`));
     const target = (tok) => (/^\d+$/.test(tok) ? +tok : { label: tok, no: lineNo });
-    const eventFor = (tok, ownerType) => {
+    /** Ordinal of an event kind (a case name or a number) in the event set of a local's type. */
+    const eventCase = (tok, slot) => {
       if (/^\d+$/.test(tok)) return +tok;
-      const hits = mod.events.map((e, i) => [e, i]).filter(([e]) => e.key === tok && (ownerType === undefined || e.owner === ownerType));
-      if (hits.length === 1) return hits[0][1];
-      return err(hits.length ? `event key ${tok} is ambiguous here; use its index` : `no event ${tok} is declared for this source`);
+      const t = mod.types[localTypes[slot] - 6];
+      let names = null;
+      if (t?.tag === TAG.TASK) names = ['Done', 'Error'];
+      else if (t?.tag === TAG.SOURCE) names = mod.types[t.args[0] - 6]?.cases?.map((c) => c.name);
+      else if (t?.tag === TAG.OPAQUE) names = HANDLE_EVENTS.get(t.key)?.cases.map((c) => c.name);
+      if (!names) err(`local ${slot} is not an event source`);
+      const at = names.indexOf(tok);
+      return at >= 0 ? at : err(`this source has no event kind ${tok}; it has ${names.join(', ')}`);
     };
-    const namedArms = (armLines) => {
-      const slots = [];
-      const arms = armLines.map((t) => {
-        const m = /^([A-Za-z_]\w*)\s+(\S+)\s*->\s*(\S+)$/.exec(t) ?? err(`malformed wait arm "${t}"`);
-        const slotLocal = local(m[1]);
-        if (!slots.includes(slotLocal)) slots.push(slotLocal);
-        return [slots.indexOf(slotLocal), eventFor(m[2], localTypes[slotLocal]), target(m[3])];
-      });
-      for (const s of slots) code.push(['GET', s]);
-      code.push(['WAIT_EVENT', slots.length, arms]);
-    };
-    const numberedArms = (armToks) => {
-      const parts = armToks.map((t) => /^(\d+):([^:]+):([^:]+)$/.exec(t) ?? err(`malformed wait arm "${t}"`));
-      const count = Math.max(...parts.map((m) => +m[1])) + 1;
-      // Source types come from the preceding GETs when the table follows them directly.
-      const gets = code.slice(-count);
-      const owner = (slot) => (gets.length === count && gets.every((g) => g[0] === 'GET') ? localTypes[gets[slot][1]] : undefined);
-      code.push(['WAIT_EVENT', count, parts.map((m) => [+m[1], eventFor(m[2], owner(+m[1])), target(m[3])])]);
+    /** Arms written as `local:Kind:target` or `local Kind -> target`. */
+    const waitArms = (texts) => {
+      code.push(['WAIT_EVENT', texts.map((t) => {
+        const m = /^(\w+):([^:\s]+):(\S+)$/.exec(t) ?? /^(\w+)\s+(\S+)\s*->\s*(\S+)$/.exec(t) ?? err(`malformed wait arm "${t}"`);
+        const slot = local(m[1]);
+        return [slot, eventCase(m[2], slot), target(m[3])];
+      })]);
     };
 
     for (let li = 0; li < lines.length; li++) {
@@ -148,11 +140,10 @@ export function assemble(text) {
           for (li++; li < lines.length && lines[li].text !== ']'; li++) body.push(lines[li].text);
           if (li === lines.length) err('unterminated WAIT_EVENT table');
           if (body.length === 0) err('empty WAIT_EVENT table');
-          if (body.every((t) => t.includes('->'))) namedArms(body);
-          else numberedArms(body.flatMap((t) => t.split(/\s+/)));
+          waitArms(body);
         } else if (a.length === 0) err('empty WAIT_EVENT table');
-        else if (a.includes('->')) namedArms([a.join(' ')]);
-        else numberedArms(a);
+        else if (a.includes('->')) waitArms([a.join(' ')]);
+        else waitArms(a);
       } else if (op === 'STRING') { need(1); const s = json(a[0]); if (typeof s !== 'string') err('STRING needs a JSON string'); code.push(['STRING', s]); }
       else if (op === 'BYTES') {
         need(1);
@@ -167,7 +158,8 @@ export function assemble(text) {
       else if (op === 'SWITCH') { if (a.length < 2) err('SWITCH needs a type and targets'); code.push([op, num(a[0]), a.slice(1).map(target)]); }
       else if (op === 'CALL' || op === 'SPAWN') { need(1); code.push([op, fnIndex(a[0])]); }
       else if (op === 'UV' || op === 'NATIVE') { need(1); code.push([op, importIndex(a[0], op === 'UV' ? 1 : 0)]); }
-      else if (op === 'DEFER') { need(2); const kind = num(a[0]); code.push([op, kind, kind === 0 ? fnIndex(a[1]) : importIndex(a[1])]); }
+      else if (op === 'DEFER_FN') { need(1); code.push([op, fnIndex(a[0])]); }
+      else if (op === 'DEFER_IMPORT') { need(1); code.push([op, importIndex(a[0])]); }
       else if (OPS[op]) { need(OPS[op].length - 1); code.push([op, ...a.map(num)]); }
       else err(`unknown instruction ${op}`);
     }
@@ -182,7 +174,7 @@ export function assemble(text) {
     for (const ins of code) {
       if (JUMPS.has(ins[0])) ins[1] = resolve(ins[1]);
       else if (ins[0] === 'SWITCH') ins[2] = ins[2].map(resolve);
-      else if (ins[0] === 'WAIT_EVENT') for (const arm of ins[2]) arm[2] = resolve(arm[2]);
+      else if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) arm[2] = resolve(arm[2]);
     }
     fn.code = code;
   }
@@ -191,12 +183,12 @@ export function assemble(text) {
 
 /** Render a module as assembly that `assemble` accepts. */
 export function disassemble(mod) {
-  const out = ['.module 0.1'];
+  const out = ['.module 0.2'];
   const J = JSON.stringify;
   for (const t of mod.types) {
     let a;
     if (t.tag === TAG.RECORD) a = [t.tag, t.key, t.flags, t.fields.map((f) => [f.name, f.type])];
-    else if (t.tag === TAG.ENUM) a = [t.tag, t.key, t.flags, t.cases.map((c) => [c.name, c.wireTag, c.fieldCount, c.payload])];
+    else if (t.tag === TAG.ENUM) a = [t.tag, t.key, t.flags, t.cases.map((c) => [c.name, c.wireTag, c.fields])];
     else if (t.tag === TAG.NEWTYPE) a = [t.tag, t.key, t.flags, t.base, mod.functions[t.validator]?.name ?? t.validator];
     else if (t.tag === TAG.OPAQUE) a = [t.tag, t.key];
     else if (t.tag === TAG.TUPLE) a = [t.tag, t.args];
@@ -204,7 +196,6 @@ export function disassemble(mod) {
     out.push(`.type ${J(a)}`);
   }
   for (const m of mod.imports) out.push(`.import ${J([m.kind, m.key, m.params, m.result, m.pure])}`);
-  for (const e of mod.events) out.push(`.event ${J([e.key, e.owner, e.payload])}`);
   for (const f of mod.functions) {
     const params = f.params.map((t, i) => [`p${i}`, t]);
     const locals = f.locals.map((t, i) => [`l${i}`, t]);
@@ -214,7 +205,7 @@ export function disassemble(mod) {
     for (const ins of f.code) {
       if (JUMPS.has(ins[0])) targets.add(ins[1]);
       else if (ins[0] === 'SWITCH') ins[2].forEach((t) => targets.add(t));
-      else if (ins[0] === 'WAIT_EVENT') ins[2].forEach((arm) => targets.add(arm[2]));
+      else if (ins[0] === 'WAIT_EVENT') ins[1].forEach((arm) => targets.add(arm[2]));
     }
     f.code.forEach((ins, pc) => {
       if (targets.has(pc)) out.push(`L${pc}:`);
@@ -226,7 +217,8 @@ export function disassemble(mod) {
       else if (JUMPS.has(op)) text = `L${a[0]}`;
       else if (op === 'SWITCH') text = `${a[0]} ${a[1].map((t) => `L${t}`).join(' ')}`;
       else if (op === 'CALL' || op === 'SPAWN') text = mod.functions[a[0]]?.name ?? String(a[0]);
-      else if (op === 'WAIT_EVENT') text = a[1].map(([s, e, t]) => `${s}:${e}:L${t}`).join(' ');
+      else if (op === 'WAIT_EVENT') text = a[0].map(([slot, kind, t]) => `${names[slot] ?? slot}:${kind}:L${t}`).join(' ');
+      else if (op === 'DEFER_FN') text = mod.functions[a[0]]?.name ?? String(a[0]);
       else text = a.join(' ');
       out.push(`  ${op}${text ? ' ' + text : ''}`);
     });

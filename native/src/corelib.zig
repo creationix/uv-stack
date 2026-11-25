@@ -91,7 +91,6 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
 
         .byte_is_ascii_alnum => return boolean(isAlnum(a[0].byte)),
         .byte_to_int => return .{ .int = a[0].byte },
-        .byte_lt => return boolean(a[0].byte < a[1].byte),
         .byte_to_string, .int_to_string => {
             var buf: [24]u8 = undefined;
             const n: i64 = if (imp.op == .int_to_string) a[0].int else a[0].byte;
@@ -99,7 +98,6 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         },
         .bool_to_string => return heap.bytes(if (a[0].boolean) "true" else "false"),
 
-        .list_len => return int(a[0].array().len),
         .list_get => {
             const items = a[0].array();
             const i = a[1].int;

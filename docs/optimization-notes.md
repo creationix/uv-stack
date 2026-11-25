@@ -1,7 +1,8 @@
 # Optimization and simplification notes
 
 Findings from a review of the Zig VM and of the bytecode it executes. Part 1 is done and measured.
-Part 2 lists changes to UVSB 0.1 itself; they alter the specification, so none of them is applied.
+Part 2 lists changes to the bytecode itself. The first group became UVSB 0.2 and is applied. The rest
+is still open.
 
 ## 1. Done in the VM
 
@@ -31,7 +32,6 @@ What changed:
   each instead of an allocation per use.
 * **No allocation on map and set lookups.** Keys are serialized into a scratch buffer and copied only on
   insert.
-* **Integer fast path for `EQ`.**
 * **Compiler peephole.** A side-effect-free push followed at once by `DROP` is deleted. Statement blocks
   produced `UNIT; DROP` pairs constantly.
 
@@ -51,67 +51,51 @@ Not done, and why:
   event queues. A source with an inline single-event slot would be cheaper. `events` and the echo test
   did not show it mattering yet.
 
-## 2. Proposed changes to the bytecode
+## 2. Changes to the bytecode
 
-Counts below are static instruction counts over the two worked programs, `cat.uvs` and two benchmarks:
-682 instructions, of which `DROP` is 69 and `JMP` is 79.
+### Applied in UVSB 0.2
 
-### A. Enum cases carry their fields directly (recommended)
+The rule followed: remove indirection, and prefer one more opcode over an opcode with a mode. Every
+opcode has one handler with no branch on an operand type.
 
-Today a case has one payload value. A case with several fields wraps them in a synthetic tuple, and a
-case with none carries `Unit`. `CASE` could instead pop the case's fields and `SWITCH` push them.
+* **Enum cases carry their fields directly.** `CASE` pops the fields and `SWITCH` pushes them. Gone are
+  the synthetic payload tuples, the `Unit` in empty cases, the `SET tmp; GET tmp; FIELD` sequence on
+  every multi-field match and the `DROP` after every `SWITCH` to an empty case.
+* **Wait arms name locals.** `WAIT_EVENT` takes `(local, kind, target)` arms and leaves the stack alone.
+  The `GET`s, the slot count and the rule that every slot needs an arm are gone.
+* **Event kinds are case ordinals.** The event set follows from the type of the source: `E` for
+  `Source<E>`, `Done`/`Error` for `Task<T>`, and one reserved enum per handle type. The event section,
+  the string keys such as `STREAM.DATA` and the forged-event checks are gone.
+* **Split comparisons.** `ILT IGT ILE IGE` and `BLT BGT BLE BGE` replace `ILT`, `NOT` sequences and the
+  `core.byte.lt` import.
+* **Split equality.** `EQ_INT EQ_BOOL EQ_BYTE EQ_BYTES` replace `EQ T`. `core.equal` remains for
+  structural equality.
+* **Split defer.** `DEFER_FN` and `DEFER_IMPORT` replace `DEFER kind index`.
+* **List opcodes.** `LIST_LEN` and `LIST_AT` (which traps out of range) replace the `core.list.len`
+  import and the `Option` per element in `for`.
 
-* Removes: the `field_count` plus payload-type pair in a case declaration, the implicit tuple types, one
-  tuple allocation per multi-field construction, the `SET tmp; GET tmp; FIELD` sequence on every
-  multi-field match, and the `DROP` that follows every `SWITCH` to a payload-free case. 36 of the 69
-  `DROP`s are exactly that.
-* The codecs already walk declared fields rather than the payload, so they get simpler too.
+Over the two worked programs, `cat.uvs` and two benchmarks, the static instruction count went from 682
+to 621, declared types from 57 to 49 and imports from 60 to 48. Run times, same machine and build as
+the table above:
 
-### B. Wait arms name locals, not stack slots (recommended)
+| Benchmark | 0.1 optimized | 0.2 |
+|---|---|---|
+| `calls` | 344 ms | 348 ms |
+| `loop` | 1148 ms | 1044 ms |
+| `lists` | 1030 ms | 829 ms |
+| `alloc` | 1067 ms | 763 ms |
+| `events` | 109 ms | 96 ms |
 
-`WAIT_EVENT` pops n sources and each arm names a slot. If an arm named a local instead, the n `GET`s,
-the slot count, and the rule that every slot needs an arm all disappear. The assembler's named form
-already is this. It also removes a subtle requirement on the runtime: a source that lives only on the
-operand stack is unreachable once popped, so the VM has to keep the parked wait's sources alive itself.
+### Considered and not applied
 
-### C. Event kinds are cases of a declared event set (recommended)
+* **One index space for functions and imports.** It would merge `UV`, `NATIVE` and `CALL`, and the
+  handler would then branch on what the index means. Separate opcodes keep each handler direct.
+* **Codecs, refinement and cancel as catalog operations.** Same reasoning. As opcodes they carry their
+  type operand and need no import entry.
 
-The event section stores `(key, owner type, payload type)`, and the linker then checks all three against
-its own catalog. `Source<E>` already has an enum `E` whose cases are the kinds. If handle types got the
-same treatment (`Timer` has event set `{ Tick }`, `Task<T>` has `{ Done(T), Error(Error) }`), a wait arm
-would be `(local, case ordinal, target)`. The event section, the string keys such as `STREAM.DATA`, and
-the forged-event checks all go away.
+### Still open
 
-### D. One index space for functions and imports (recommended)
-
-`UV` and `NATIVE` differ only by a kind byte that the import entry already carries, and `DEFER` needs a
-kind operand to say which table its index means. With imports numbered before functions, as in
-WebAssembly, `CALL`, `SPAWN` and `DEFER` take one callable index. That removes two opcodes and one
-operand, and the verifier's kind checks. The purity byte is also derivable by the linker, which already
-recomputes it and rejects a mismatch.
-
-### E. Codecs, refinement and cancel as catalog operations (worth considering)
-
-`ENCODE`, `DECODE`, `ENCODE_JSON`, `DECODE_JSON`, `REFINE`, `BASE` and `CANCEL` each take a type operand
-that an import signature already expresses (`core.decode: (Bytes) -> Result<$T, DecodeError>`). As
-imports they need no opcodes, no verifier rules, and no "implicit types must be declared" rule, because
-the import's signature names the result type. With D this takes the instruction set from 41 opcodes
-to 32. The cost is that the validator-reentry rule becomes a purity rule on those imports, which it
-nearly is already.
-
-### F. An in-range list read (worth considering)
-
-`for` lowers to `list.get`, which allocates an `Option` per element, then a `SWITCH` and a dead `None`
-landing. A `core.list.at(List<T>, Int) -> T` that traps out of range removes all three. The catch is
-that validators may not call a partial operation, so validator loops would keep the checked form unless
-the verifier learns the bounded-loop idiom.
-
-### G. One equality mechanism (small)
-
-`EQ T` covers primitives and newtypes while `core.equal` covers everything else. Either let `EQ` take
-any equality type or drop it in favour of the import. The compiler currently picks between them.
-
-### H. A ready wait may continue within its quantum (small, semantic)
+**A ready wait may continue within its quantum** (small, semantic).
 
 A wait that finds an event already queued still yields to the back of the ready queue. Fairness is
 already bounded by the quantum, so continuing inline would save a scheduler round trip per consumed
@@ -121,7 +105,8 @@ event on busy sources. It does change observable interleaving.
 
 * **Match compilation.** Arms are tested in order, each with its own `SWITCH` and a `DROP; JMP` landing
   per other case, which is where most of the 79 `JMP`s come from. Switching once on the subject and
-  testing only the arms for that case would cut the code for `match` roughly in half.
+  testing only the arms for that case would cut the code for `match` roughly in half. (Counts are from
+  before 0.2.)
 * **One catalog.** `src/std.js` and `native/src/catalog.zig` describe the same types, events and imports
   by hand. `uvstack-vm --catalog` could emit JSON for the compiler to load, with a test that the
   checked-in copy is current.

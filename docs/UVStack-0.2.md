@@ -1,6 +1,6 @@
 # UVStack language and bytecode specification
 
-**Version 0.1 · design draft · 24 November 2026**
+**Version 0.2 · design draft · 25 November 2026**
 
 UVStack is a statically typed language for writing event-driven programs on a libuv loop. A task suspends on a table of specific **(source identity, event kind)** pairs. Its next instruction depends on which pair receives an event. The portable target is a stack machine with typed locals. The protocol for sending an algebraic data type (ADT) over a socket is defined independently of the executable module format.
 
@@ -37,7 +37,7 @@ Both decoders reconstruct the same typed value and validate the topic. To run th
 
 ### Files and tokens
 
-One executable module consists of one UTF-8 source unit with module-wide declarations. Declaration order permits forward references. It must define exactly one `task main() -> Unit`. Host libraries are statically named namespaces. Version 0.1 has no dynamic import or function-pointer invocation. External tooling may combine source units before compilation if it preserves declaration identity and source diagnostics.
+One executable module consists of one UTF-8 source unit with module-wide declarations. Declaration order permits forward references. It must define exactly one `task main() -> Unit`. Host libraries are statically named namespaces. Version 0.2 has no dynamic import or function-pointer invocation. External tooling may combine source units before compilation if it preserves declaration identity and source diagnostics.
 
 Identifiers start with an ASCII letter or underscore and continue with ASCII letters, decimal digits or underscores. Names are case-sensitive. A single underscore is reserved as a discarded pattern. The keywords are `fn task enum record newtype where let mut if else loop for in match wait spawn defer return break continue true false`. `//` starts a comment extending to the end of the line. Comments, spaces and tabs separate tokens. Punctuation takes its longest match, including `->`, `=>`, `==`, `!=`, `<=`, `>=`, `&&` and `||`. Assembly has its own lexical rules below.
 
@@ -103,7 +103,7 @@ There is no null value, implicit truthiness, implicit numeric widening, or impli
 
 Structural equality compares scalars, immutable bytes, records, enums, pairs, newtypes and lists component by component when their components admit equality. Strings compare exact Unicode scalar sequences. Handles, tasks and mutable collections compare by identity. The hashable key types are Unit, Bool, Byte, Int, String, Bytes, Endpoint, and immutable nominal/product/sum types built entirely of hashable components. List and reference collections are excluded as keys. Hash algorithm and memory layout are private. Equal keys in one map must designate the same entry. Mutation of a collection never changes the hash of a key in that collection.
 
-All declarations in a module must have distinct names in their respective type and value namespaces. A newtype base in version 0.1 must be String. The optional numeric tags in the grammar are mandatory on @wire enums and omitted on ordinary enums. Source records and enums have unique field or case names within their declaration. Each routine starts a lexical scope with its parameters. A block introduces a child scope; an arm or loop binder is visible only in its body. Same-scope redefinition is a static error. A `let` binding fixes the static type after inference. Only `let mut` bindings accept reassignment. Field access and method calls on a value are distinct operations. Record construction uses all fields once in written declaration order, e.g. `PairInfo(name = "x", size = 4)`. Enum construction uses positional arguments. Types of literals, case names and constructor arguments are inferred using the annotated binding, parameter, match subject or result type. Ambiguous expressions require an annotation. Built-in type constructors may be nested. User declarations are monomorphic in 0.1. Immutable user aggregate declarations have an acyclic containment graph; routine recursion is allowed.
+All declarations in a module must have distinct names in their respective type and value namespaces. A newtype base in version 0.2 must be String. The optional numeric tags in the grammar are mandatory on @wire enums and omitted on ordinary enums. Source records and enums have unique field or case names within their declaration. Each routine starts a lexical scope with its parameters. A block introduces a child scope; an arm or loop binder is visible only in its body. Same-scope redefinition is a static error. A `let` binding fixes the static type after inference. Only `let mut` bindings accept reassignment. Field access and method calls on a value are distinct operations. Record construction uses all fields once in written declaration order, e.g. `PairInfo(name = "x", size = 4)`. Enum construction uses positional arguments. Types of literals, case names and constructor arguments are inferred using the annotated binding, parameter, match subject or result type. Ambiguous expressions require an annotation. Built-in type constructors may be nested. User declarations are monomorphic in 0.2. Immutable user aggregate declarations have an acyclic containment graph; routine recursion is allowed.
 
 ### Calls, branching and suspension
 
@@ -129,13 +129,13 @@ Source names below also specify the portable native import keys: prepend `core.`
 | `b.len()`, `b.is_empty()`, `b.contains(x: Byte)`, `b.to_list()` | `bytes.len`, `bytes.is_empty`, `bytes.contains`, `bytes.to_list` on Bytes yield Int, Bool, Bool and `List<Byte>`. |
 | `b.split_once_byte(x)`, `Bytes.concat(parts)`, `String.from_utf8(b)` | `bytes.split_once_byte` returns `Option<(Bytes,Bytes)>` at the first matching byte, excluding it. `bytes.concat(List<Bytes>) -> Bytes` preserves order. `string.from_utf8(Bytes) -> Option<String>` validates the entire input. |
 | `byte.is_ascii_alnum(b)`, `b.to_int()` on Byte | `byte.is_ascii_alnum` tests ASCII A–Z, a–z and 0–9. `byte.to_int` yields Int. |
-| `xs.len()`, `xs.get(i)` on `List<T>` | `list.len` yields Int. `list.get` yields `Option<T>`, with None for a negative or past-end index. |
+| `xs.len()`, `xs.get(i)` on `List<T>` | `LIST_LEN` yields Int. `list.get` yields `Option<T>`, with None for a negative or past-end index. |
 | `Map<K,V>.new()`, `m.get(k)`, `m.set(k,v)`, `m.remove(k)` | `map.new`, `map.get`, `map.set`, `map.remove`. Get yields `Option<V>`. Set inserts or replaces, remove tolerates absence, both return Unit. |
 | `Set<T>.new()`, `s.insert(x)`, `s.remove(x)`, `s.is_empty()`, `s.values()` | `set.new`, `set.insert`, `set.remove`, `set.is_empty`, `set.values`. Mutators are idempotent and return Unit. Values returns an immutable `List<T>` snapshot in first-insertion order. Removing and reinserting appends. |
 | `t.cancel()` on `Task<T>` | Lower to the VM cancellation instruction. The result at source level is Unit. |
 | `T.decode(bytes)`, `value.encode()`, `T.decode_json(bytes)`, `value.encode_json()` | Compiler intrinsics for a wire-enabled type. Both decoders produce `Result<T,DecodeError>`. Both encoders produce Bytes. The caller selects the codec explicitly. |
 
-For expression lowering the core library additionally provides `core.int.to_string(Int)`, `core.byte.to_string(Byte)`, `core.bool.to_string(Bool)` returning String; `core.string.concat(String,String) -> String`; `core.list.new(T …) -> List<T>` for each finite literal arity including zero; `core.equal(T,T) -> Bool` for defined equality; and `core.byte.lt(Byte,Byte) -> Bool`. Finite lists are indexed with Option, which the compiler can safely destructure on the in-range path of a `for`. Host imports are never allowed to reenter guest code while an instruction is executing.
+For expression lowering the core library additionally provides `core.int.to_string(Int)`, `core.byte.to_string(Byte)`, `core.bool.to_string(Bool)` returning String; `core.string.concat(String,String) -> String`; `core.list.new(T …) -> List<T>` for each finite literal arity including zero; and `core.equal(T,T) -> Bool` for defined equality. A `for` over a finite list uses `LIST_LEN` and `LIST_AT`. Host imports are never allowed to reenter guest code while an instruction is executing.
 
 ## Events and waits
 
@@ -148,7 +148,7 @@ A single `WAIT_EVENT` follows these rules on the owning loop thread.
 1. Evaluate its sources once and validate the entire table. An empty table, an unsupported kind, an explicitly disposed source, a repeated identity/kind pair, or a second waiter claiming an already armed pair traps. Validation failure leaves all queues and existing registrations intact. Distinct kinds of one source may have different waiting tasks.
 2. Examine the oldest queued event for each named pair. Consume the eligible event with the smallest sequence number. Leave all other events queued, including unlisted kinds on the winning source. If every arm is permanently spent and none has a queued event, trap the task with code `ExhaustedSource`.
 3. If no event is eligible, register the table for every arm that can still produce its kind and park the task. Examination and registration are one atomic action with respect to publication and disposal. A native worker must post to the owning loop.
-4. When an event wins, detach every registration for that wait before making the task runnable. Install the chosen target and one typed payload on the preserved operand stack. The scheduler dispatches the continuation. An arm with a unit payload still supplies one value.
+4. When an event wins, detach every registration for that wait before making the task runnable. Install the chosen target and the kind's fields on the preserved operand stack. The scheduler dispatches the continuation. A kind without fields supplies no value.
 
 For a one-shot source, publishing a terminal outcome makes other outcomes impossible. The published outcome remains eligible until consumed or explicitly discarded. After consumption it is spent across every alias. A spent arm contributes no registration. A wait containing other live arms remains usable, so code draining a child process can keep its exit arm in the same table while waiting for either pipe. Implementations must re-evaluate affected waiters when a source becomes terminal, including waiters for a different kind. A pending outcome excluded by the table remains available to a later matching wait.
 
@@ -192,7 +192,7 @@ A **handle** controls a resource. A **source** has an identity and a declared se
 | `source.dispose(Source<E>) -> Unit` | Retire observation, unregister its waits according to the closed-source rule, and release queued payloads. Repeated disposal succeeds. An in-flight native request and its buffers live through the native completion callback. |
 | `handle.released(H) -> Source<ReleaseEvent>` | Obtain a one-shot observer of physical release. It yields `RELEASE.DONE(Unit)` or `RELEASE.ERROR(Error)`. Registration also works after close. It never initiates close. |
 
-`DEFER` can call the synchronous close or dispose operation. A close retires events belonging to the handle, including its read view. Independently submitted requests retain their own sources and settle with their actual result or a close/cancellation error. Bytes referenced by a native write stay pinned or copied until the native driver is done. Closing a listener preserves previously delivered client handles. Closing a child handle releases native observation. Child termination requires an explicit signal. Closing a handle can take several loop turns and does not implicitly join a task.
+`DEFER_IMPORT` can call the synchronous close or dispose operation. A close retires events belonging to the handle, including its read view. Independently submitted requests retain their own sources and settle with their actual result or a close/cancellation error. Bytes referenced by a native write stay pinned or copied until the native driver is done. Closing a listener preserves previously delivered client handles. Closing a child handle releases native observation. Child termination requires an explicit signal. Closing a handle can take several loop turns and does not implicitly join a task.
 
 ### Portable names and linkage
 
@@ -202,7 +202,7 @@ For interoperable module declarations, standard nominal types use the stable key
 
 ### Core host imports
 
-The event notation `K(T)` gives the qualified kind and its single payload type. Source constructors use the case names in conventional mixed case, such as `Data`, `Eof`, `Done`, `Exit`, and `Error`. Synchronous setters return Unit.
+The event notation `K(T)` gives the qualified kind and its field type, with `Unit` marking a kind without fields. In bytecode a kind is the ordinal of its case in the event set of its source. Source constructors use the case names in conventional mixed case, such as `Data`, `Eof`, `Done`, `Exit`, and `Error`. Synchronous setters return Unit.
 
 | Timers and addresses | Result and events |
 |---|---|
@@ -266,7 +266,7 @@ This section defines the default binary codec. A packet contains exactly one val
 
 ### Schema construction
 
-The built-in wire scalars are `Unit`, `Bool`, `Byte`, signed 64-bit `Int`, `String`, and `Bytes`. `Option<T>`, `Result<T,E>`, `List<T>` and positional tuples have wire schemas whenever all their arguments do. User records, enums, and newtypes opt in individually using `@wire`. Every component type must itself have a wire schema. Each enum variant must declare a unique explicit tag in the inclusive range 0 through 4,294,967,295. Variant declaration order has no effect on the tag. Record field order, variant payload field order, and their types are part of the protocol. Changing them requires agreement between endpoints. Maps, sets, handles, tasks, functions, and event sources have no wire schema. Version 0.1 rejects cycles in the schema dependency graph, including through `Option` and `List`.
+The built-in wire scalars are `Unit`, `Bool`, `Byte`, signed 64-bit `Int`, `String`, and `Bytes`. `Option<T>`, `Result<T,E>`, `List<T>` and positional tuples have wire schemas whenever all their arguments do. User records, enums, and newtypes opt in individually using `@wire`. Every component type must itself have a wire schema. Each enum variant must declare a unique explicit tag in the inclusive range 0 through 4,294,967,295. Variant declaration order has no effect on the tag. Record field order, variant payload field order, and their types are part of the protocol. Changing them requires agreement between endpoints. Maps, sets, handles, tasks, functions, and event sources have no wire schema. Version 0.2 rejects cycles in the schema dependency graph, including through `Option` and `List`.
 
 `@wire newtype Topic(String) where valid_topic` encodes its underlying string directly. The named predicate must be a total, pure, non-suspending function of type `fn(String) -> Bool`. `Topic.from(s)` returns `Some(Topic)` on success and `None` on failure. After decoding the underlying value, the decoder applies the same check before exposing a `Topic`. Failure yields `InvalidValue`. The packet examples below use a nonempty topic consisting of ASCII letters, ASCII digits, dot, underscore, or hyphen.
 
@@ -374,17 +374,17 @@ The assembler accepts one UTF-8 module. Each declaration, instruction or label o
 
 The following canonical text form can express every required section of a UVSB module. The headings and instruction syntax below suffice to assemble the examples independently of a particular source compiler.
 
-* Begin with `.module 0.1`. Zero or more metadata lines follow, then function declarations and bodies, then exactly one `.entry name`. Metadata line order within each kind assigns indices in that section. Type declarations start at ID 6. References can point forward.
-* `.type JSON-array`, `.import JSON-array`, and `.event JSON-array` each define one entry of the corresponding binary section. Use the fields of that entry in binary order. A `V(X)` field is a JSON array, a tuple of fields is a JSON array, and an integer is a nonnegative decimal JSON integer. Write type tags as decimal integers in metadata. Write a type reference as its numeric ID. Write string-pool keys and names as JSON strings. Write a validator-function reference as its function name. The assembler interns strings, including instruction String constants, when building section 01. String-pool ordering does not affect program behavior.
-* `.func mode name JSON-params -> R locals JSON-locals` opens a function. The mode is `fn`, `task` or `pure`. Params and locals are ordered arrays of `["name", typeID]` pairs. R is the numeric result type ID. Names are unique within that function. Parameters use the first local slots. End the body with `.end`. Function order assigns section 05/06 indices.
+* Begin with `.module 0.2`. Zero or more metadata lines follow, then function declarations and bodies, then exactly one `.entry name`. Metadata line order within each kind assigns indices in that section. Type declarations start at ID 6. References can point forward.
+* `.type JSON-array` and `.import JSON-array` each define one entry of the corresponding binary section. Use the fields of that entry in binary order. A `V(X)` field is a JSON array, a tuple of fields is a JSON array, and an integer is a nonnegative decimal JSON integer. Write type tags as decimal integers in metadata. Write a type reference as its numeric ID. Write string-pool keys and names as JSON strings. Write a validator-function reference as its function name. The assembler interns strings, including instruction String constants, when building section 01. String-pool ordering does not affect program behavior.
+* `.func mode name JSON-params -> R locals JSON-locals` opens a function. The mode is `fn`, `task` or `pure`. Params and locals are ordered arrays of `["name", typeID]` pairs. R is the numeric result type ID. Names are unique within that function. Parameters use the first local slots. End the body with `.end`. Function order assigns section 04/05 indices.
 * There is exactly one definition per function name. `.entry` refers to the zero-argument Unit task. Public assembly uses symbolic labels ending with a colon on a line by themselves. The assembler resolves a label to the next emitted instruction. A referenced label at the end of a body is invalid.
 * Instruction mnemonics are those in the binary catalog. Operand order is the binary order. Plain integer operands are decimal. Local, function and jump references also accept their corresponding symbols. `STRING` takes a JSON string literal, `BYTES` takes a quoted even-length hexadecimal string, and `BOOL` takes 0 or 1. `CONST` with a scalar source literal is an alias for the Unit, Bool, Int, String or Bytes load of the corresponding type; spell an explicit Byte as `BYTE n`. `SWITCH typeID target0 target1 …` supplies one label per case. A vector operand's count is inferred from its entries.
-* `UV i` and `NATIVE i` use an import index. A unique import of the correct kind may be written by its key. When a key is overloaded, use its index. `DEFER kind index` identifies either a function or an import as in the binary catalog. `FIELD` and `CASE` use numeric field and variant ordinals.
+* `UV i` and `NATIVE i` use an import index. A unique import of the correct kind may be written by its key. When a key is overloaded, use its index. `DEFER_FN name` identifies a module fn. `DEFER_IMPORT` identifies an import by key or index. `FIELD` and `CASE` use numeric field and variant ordinals.
 
 For example, this complete module prints one line. In its import declaration the values are import kind, stable key, parameter type IDs, result type ID and purity flag. String has ID 4 and Unit has ID 0.
 
 ```text
-.module 0.1
+.module 0.2
 .import [0,"core.print",[4],0,0]
 .func task main [] -> 0 locals []
   CONST "hello"
@@ -396,23 +396,23 @@ For example, this complete module prints one line. In its import declaration the
 
 ### Wait tables and expression lowering
 
-The canonical stack form is `WAIT_EVENT slot:event:target …`. Slot numbers are consecutive beginning at zero, with at least one arm per slot. This spelling consumes exactly one source per slot. Event is either its section 04 index or the qualified event key, resolved with the declared type of the corresponding source operand. Surround a multi-line table with `WAIT_EVENT [` and a separate closing `]`. A named arm is `local KIND -> target`. There is one named arm per line. A single arm can also appear directly after `WAIT_EVENT`. Each table uses one form throughout.
+The canonical form is `WAIT_EVENT local:kind:target …`. Local is a slot number or a symbolic local. Kind is either the case ordinal in the source's event set or its case name, resolved with the declared type of that local. Surround a multi-line table with `WAIT_EVENT [` and a separate closing `]`. A named arm is `local Kind -> target`. There is one named arm per line. A single arm can also appear directly after `WAIT_EVENT`.
 
-The assembler expands named arms by emitting one `GET` per distinct local, in first-use order, followed by the numbered wait. It resolves labels **after** expansion. A jump back to the table reloads all current sources. Empty tables, malformed arms, duplicate labels and incompatible event owners are errors. Static checks on operand stack types may be completed by the bytecode verifier.
+Both spellings assemble to the same instruction. A wait reads its sources from locals and leaves the operand stack alone. A jump back to the table reads all current sources again. Empty tables, malformed arms, duplicate labels and unknown kinds are errors. Static checks on local types may be completed by the bytecode verifier.
 
-A compiler assigns stack temporaries or local slots before introducing control flow. A value-producing wait has one landing block per payload shape; a binding starts with `SET`, a discarded payload with `DROP`. Each value-producing arm branches to a join with the same result type and stack prefix. A return, break or continue in an expression discards any temporaries down to the destination's stack height. A source `defer` compiles to evaluated arguments then `DEFER`. A source call in statement position discards its result, including a spawned task handle. Literal array construction, collection methods and pure predicates use the linked core operations. Algebraic pattern matching tests cases with `SWITCH` and extracts fields from the selected payload using `FIELD`.
+A compiler assigns stack temporaries or local slots before introducing control flow. A value-producing wait has one landing block per arm; each bound field starts with `SET`, each discarded field with `DROP`. Each value-producing arm branches to a join with the same result type and stack prefix. A return, break or continue in an expression discards any temporaries down to the destination's stack height. A source `defer` compiles to evaluated arguments then `DEFER_FN` or `DEFER_IMPORT`. A source call in statement position discards its result, including a spawned task handle. Literal array construction, collection methods and pure predicates use the linked core operations. Algebraic pattern matching tests cases with `SWITCH`, which leaves the selected case's fields on the stack.
 
 ### Compatibility with prototype programs
 
-The existing `.uvm` scripts use an inferred single program with shared labels, dynamically typed locals and a shorter instruction vocabulary. Prototype `SPAWN label` transfers one stack value to the child and pushes no task handle. Prototype `RET` ends that coroutine. They are **legacy assembly**, and their files can be executed with the prototype runner. Migration gives each spawned body its own typed signature, stores parameters in locals, emits `SPAWN function` followed by `DROP` where appropriate, supplies a typed result at every `RET`, and declares the imports and event owners. Instructions such as prototype `PRINT`, `ARG` and arithmetic with JavaScript values require explicit typed lowering. Named and numbered wait tables keep the selection behavior described above.
+The existing `.uvm` scripts use an inferred single program with shared labels, dynamically typed locals and a shorter instruction vocabulary. Prototype `SPAWN label` transfers one stack value to the child and pushes no task handle. Prototype `RET` ends that coroutine. They are **legacy assembly**, and their files can be executed with the prototype runner. Migration gives each spawned body its own typed signature, stores parameters in locals, emits `SPAWN function` followed by `DROP` where appropriate, supplies a typed result at every `RET`, and declares the imports. Instructions such as prototype `PRINT`, `ARG` and arithmetic with JavaScript values require explicit typed lowering. Named and numbered wait tables keep the selection behavior described above.
 
 ## Binary bytecode
 
-### UVSB 0.1 module format
+### UVSB 0.2 module format
 
-A module contains one typed stack program. Its first six bytes are `55 56 53 42 00 01` (ASCII `UVSB`, major 0, minor 1). A 0.1 reader requires this exact version. The executable module format, the compact wire packet format, and JSON have independent framing rules. The assembly in the prototype is a separate input format. An implementation can translate verified instructions into register operations internally.
+A module contains one typed stack program. Its first six bytes are `55 56 53 42 00 02` (ASCII `UVSB`, major 0, minor 2). A 0.2 reader requires this exact version. The executable module format, the compact wire packet format, and JSON have independent framing rules. The assembly in the prototype is a separate input format. An implementation can translate verified instructions into register operations internally.
 
-`b` is an unsigned octet, `u` is unsigned LEB128 of a u32, and `i` is signed LEB128 of an i64. For unsigned LEB128, accumulate the low seven bits of each octet in successive seven-bit groups until the continuation bit clears. For signed LEB128, sign-extend from bit 6 of the final group. Use the shortest representation. For example, module instruction `INT -1` has bytes `03 7f`; the compact wire value −1 has bytes `01`. Reject overflow, stray high bits, truncation and overlong encodings. `V(X)` is a `u` count followed by that many X values. `blob` is `V(b)`. Each table index, count, length, local slot, field ordinal, case ordinal, event slot and branch target below is a `u`. Indices and ordinals start at zero. All byte lengths exclude their own encoding. Check all additions, allocations and spans before use.
+`b` is an unsigned octet, `u` is unsigned LEB128 of a u32, and `i` is signed LEB128 of an i64. For unsigned LEB128, accumulate the low seven bits of each octet in successive seven-bit groups until the continuation bit clears. For signed LEB128, sign-extend from bit 6 of the final group. Use the shortest representation. For example, module instruction `INT -1` has bytes `03 7f`; the compact wire value −1 has bytes `01`. Reject overflow, stray high bits, truncation and overlong encodings. `V(X)` is a `u` count followed by that many X values. `blob` is `V(b)`. Each table index, count, length, local slot, field ordinal, case ordinal, event kind and branch target below is a `u`. Indices and ordinals start at zero. All byte lengths exclude their own encoding. Check all additions, allocations and spans before use.
 
 The header is followed by these sections, once each, in this order. A section is its one-byte ID, a `u` byte length, and exactly that many payload bytes. References can point forward. Reject unknown or duplicate sections, trailing bytes, bad references and unconsumed section bytes. Reject reserved type tags, unknown opcodes, invalid flags, out-of-range or wrongly typed operands, and invalid definition modes. Diagnostic text is implementation-defined. A host may refuse an otherwise valid module exceeding a documented memory or execution limit.
 
@@ -421,10 +421,9 @@ The header is followed by these sections, once each, in this order. A section is
 | 01 | `V(blob)` | String pool. Each blob must be well-formed UTF-8. Values preserve their Unicode scalar sequences. |
 | 02 | `V(type_def)` | Concrete types in addition to the six implicit primitive IDs. |
 | 03 | `V(import)` | Concrete native and UV operation imports. |
-| 04 | `V(event)` | Concrete event kinds and their owner and payload types. |
-| 05 | `V(function)` | Function/task declarations, signatures and additional local types. |
-| 06 | `V(body)` | One instruction block per declaration, in declaration order. |
-| 07 | `function_index` | Entry task. Its signature must be `() -> Unit`. |
+| 04 | `V(function)` | Function/task declarations, signatures and additional local types. |
+| 05 | `V(body)` | One instruction block per declaration, in declaration order. |
+| 06 | `function_index` | Entry task. Its signature must be `() -> Unit`. |
 
 In the following encodings, `name` and `key` reference the string pool, and `T` references the concrete type table. Names and linkage keys must be nonempty. Record field and enum case names use the source identifier grammar, with case names starting with an uppercase ASCII letter. The reserved module keys have their prescribed layouts, including names, arity and declaration order. Keys compare by exact UTF-8 bytes, case sensitively. Nominal definitions use qualified stable keys to distinguish independently declared types. The compiler resolves source names, import aliases, labels and overloads before emission. There are no dynamically looked-up field names, instructions or function names in a body.
 
@@ -435,7 +434,7 @@ IDs 0 through 5 permanently denote `Unit, Bool, Byte, Int, String, Bytes`, respe
 | Tag | Payload | Meaning |
 |---|---|---|
 | 10 | `key flags:b V(field)` | Nominal record. `field = name T`. Field order is declaration order. |
-| 11 | `key flags:b V(case)` | Nominal enum. `case = name wire_tag:u field_count:u payload:T`. Case order is declaration order. |
+| 11 | `key flags:b V(case)` | Nominal enum. `case = name wire_tag:u V(field:T)`. Case order is declaration order. |
 | 12 | `key flags:b base:T validator:function_index` | Nominal refinement over String, with a checked constructor. |
 | 13 | `key` | Opaque nominal host type, for example a timer or a TCP stream. |
 | 14 | `T` | `Option<T>`. |
@@ -449,17 +448,17 @@ IDs 0 through 5 permanently denote `Unit, Bool, Byte, Int, String, Bytes`, respe
 
 Bit 0 of `flags` requests `@wire`. All other bits must be zero. Apply the wire eligibility rules to the entire transitive schema. Require a distinct explicit wire tag for each case of a wire enum, subject to the wire profile's bounds. For an ordinary enum without wire tags, the compiler writes declaration ordinals as its tags. Reject a module declaring an ordinary enum with other tag values. Bytecode `CASE` and `SWITCH` always use declaration ordinals. Reordering enum declarations can change switch tables while a schema retains the same explicit wire tags.
 
-The verifier enforces key eligibility for Map/Set, wire eligibility for all four codec instructions, and a source enum as E for `Source<E>`. Validate type declarations even when they are unused. The owner and declared type of every standard event and all standard types named in an instruction must match their reserved descriptors. Primitive ID 4 is the only valid base ID for a refinement. Require unique nominal keys within the module across definition kinds, unique names within each record and enum, and at least one case per enum. Reject recursive type definitions in 0.1. Intern concrete structural types by constructor and operand types, including tuple order. Emit each distinct structural type once. A nominal type compares by its key; linking also checks the associated kind and declaration against any manifest using that key. A module cannot redefine an imported host handle as an ordinary record. Record layout, case names/order, wire tags, payloads, refinement base and trusted refinement identity must agree where declarations cross a host boundary. A host requiring a refinement may accept a trusted module validator or supply its own checked conversion at the boundary.
+The verifier enforces key eligibility for Map/Set, wire eligibility for all four codec instructions, and a source enum as E for `Source<E>`. Validate type declarations even when they are unused. All standard types named in an instruction, including the host event sets, must match their reserved descriptors. Primitive ID 4 is the only valid base ID for a refinement. Require unique nominal keys within the module across definition kinds, unique names within each record and enum, and at least one case per enum. Reject recursive type definitions in 0.2. Intern concrete structural types by constructor and operand types, including tuple order. Emit each distinct structural type once. A nominal type compares by its key; linking also checks the associated kind and declaration against any manifest using that key. A module cannot redefine an imported host handle as an ordinary record. Record layout, case names/order, wire tags, fields, refinement base and trusted refinement identity must agree where declarations cross a host boundary. A host requiring a refinement may accept a trusted module validator or supply its own checked conversion at the boundary.
 
-Every enum case has one VM payload value. The source field count is stored separately. Zero fields requires Unit. One field uses its actual type, even if it is Unit or a pair. For two or more positional fields the payload must be a structural tuple with exactly the specified arity and component types in source order. Codecs see the declared fields directly; the tuple introduced solely to transport a multi-field payload has no extra node or wire wrapper. A pair such as `(Bytes, Bytes)` is a two-field tuple and uses ordinals 0 and 1. The frontend destructures a multi-field payload by its tuple ordinals. `Option<T>` has cases `None(Unit), Some(T)`. `Result<T,E>` has cases `Ok(T), Err(E)`, in that order. Include instantiated types referenced implicitly by an instruction, including `Task<T>` for SPAWN, `Option<R>` for REFINE and `Result<T,DecodeError>` for either decoder.
+Every enum case lists its field types in source order. `CASE` pops exactly those values and `SWITCH` pushes them, so no tuple or Unit is introduced to carry them. A case with zero fields carries nothing. A field can itself be Unit or a pair; a pair such as `(Bytes, Bytes)` is one field holding a two-field tuple and uses ordinals 0 and 1. Codecs see the declared fields directly. `Option<T>` has cases `None, Some(T)`. `Result<T,E>` has cases `Ok(T), Err(E)`, in that order. Include instantiated types referenced implicitly by an instruction, including `Task<T>` for SPAWN, `Option<R>` for REFINE and `Result<T,DecodeError>` for either decoder.
 
 ### Linking
 
-An `import` is `kind:b key V(T) result:T pure:b`. Kind 0 is a synchronous native operation, including standard imports with stable keys such as `core.list.len`. Kind 1 is a UV operation, with keys such as `tcp.listen` and `stream.read`. The purity byte is 0 or 1. It must match the host declaration. A UV import has purity 0. The core observation operations `core.print`, `core.log` and `core.args`, all Map and Set operations, and `core.equal` on types containing references have purity 0. Other required core imports on immutable data have purity 1. Allocating an immutable result is permitted in a pure import. Overload purity is fixed at link time. A validator may never acquire shared mutable state. An operation returns one value, which can be Unit, a typed request source or a typed result. UV invocation returns after submitting work or performing its immediate operation. A later completion is delivered through the specific source and event in the operation catalog. Submitting an operation twice creates two requests if its catalog entry specifies request identity.
+An `import` is `kind:b key V(T) result:T pure:b`. Kind 0 is a synchronous native operation, including standard imports with stable keys such as `core.list.get`. Kind 1 is a UV operation, with keys such as `tcp.listen` and `stream.read`. The purity byte is 0 or 1. It must match the host declaration. A UV import has purity 0. The core observation operations `core.print`, `core.log` and `core.args`, all Map and Set operations, and `core.equal` on types containing references have purity 0. Other required core imports on immutable data have purity 1. Allocating an immutable result is permitted in a pure import. Overload purity is fixed at link time. A validator may never acquire shared mutable state. An operation returns one value, which can be Unit, a typed request source or a typed result. UV invocation returns after submitting work or performing its immediate operation. A later completion is delivered through the specific source and event in the operation catalog. Submitting an operation twice creates two requests if its catalog entry specifies request identity.
 
-An `event` is `key owner:T payload:T`. For example the UDP datagram event imports the key `UDP.DATAGRAM`, the UDP socket owner type and the Datagram record type. A linker resolves by kind, exact stable key and the entire concrete signature or owner/payload pair. It may instantiate a documented host overload or generic, such as `stream.read` for each supported concrete stream type. The exported contract determines which instantiations exist. Resolve each entry before running guest code. Reject a missing operation, forged event, wrong payload type, mismatched purity, duplicate identical import, or duplicate event entry for the same (owner, key). A key can occur on several distinct owner types. One owner/key cannot carry two payload types. Compare resolved declarations when checking duplicate wait arms. The host checks values it produces against its linked contract. Opaque handle tags and layout remain private to the host.
+A linker resolves by kind, exact stable key and the entire concrete signature. It may instantiate a documented host overload or generic, such as `stream.read` for each supported concrete stream type. The exported contract determines which instantiations exist. Resolve each entry before running guest code. Reject a missing operation, mismatched purity or duplicate identical import. The host checks values it produces against its linked contract. Opaque handle tags and layout remain private to the host.
 
-The VM supplies event entries for each used `Task<T>`: key `TASK.DONE` has owner `Task<T>` and payload T; key `TASK.ERROR` has the same owner and the standard Error payload. These entries use the ordinary event table. `Source<E>` and source-capable opaque handles similarly advertise specific event keys through their catalogs. An event kind is selected by both source identity and event declaration.
+Events need no table of their own. The event set of a source follows from its type, and a kind is a case ordinal in that set. `Source<E>` uses the cases of E. `Task<T>` has the kinds `Done(T)` and `Error(Error)`, in that order. The source-capable opaque handles use the reserved enums `uv.TimerEvent` for Timer, `uv.ListenerEvent` for TcpListener, `uv.UdpEvent` for UdpSocket and `uv.ProcessEvent` for Child, with cases in the order listed for their interfaces. An event is selected by both source identity and kind.
 
 A `function` is `name mode:b V(param:T) result:T V(extra_local:T)`. Mode 0 is an ordinary fn, mode 1 a task, mode 2 a pure validator/helper fn. A `body` is `V(instruction)` with a positive instruction count. The function index refers to the corresponding body. The first instruction is ordinal 0. Parameters occupy the first local slots, in declaration order. Additional locals start uninitialized. Every call has new locals and an initially empty operand stack. Names are diagnostic and are never used for overload resolution inside the VM.
 
@@ -477,51 +476,54 @@ An instruction starts with its one-byte opcode, followed by exactly the operands
 | 06, 07 | `GET local`, `SET local` | Copy an initialized local to the stack, or pop its declared type and assign it. |
 | 08, 09, 0A | `DROP`, `DUP`, `SWAP` | Discard top, copy top, or exchange top two. Copying a handle preserves its identity. |
 | 10–14 | `IADD, ISUB, IMUL, IDIV, IREM` | Pop Int a, Int b, push Int. Compute in mathematical integers and trap on an out-of-range result or zero divisor. Division truncates toward zero. Remainder is `a − trunc(a/b) × b`, so `MIN % -1` is zero. |
-| 15 | `ILT` | Int a, Int b → Bool for `a < b`. |
-| 16 | `EQ T` | T, T → Bool. Allowed for the six primitives and String refinements. Compare values, with scalar-sequence equality for String and byte equality for Bytes. |
-| 17 | `NOT` | Bool → Bool. |
-| 20–22 | `JMP target`, `JTRUE target`, `JFALSE target` | Jump unconditionally, or consume a Bool and jump on the named condition, otherwise fall through. |
-| 23 | `RECORD T` | Pop all field values in declaration order (last on top) and push one immutable record or tuple of type T. |
-| 24 | `FIELD T ordinal` | Pop a T record/tuple and push its field of the declared type. |
-| 25 | `CASE T ordinal` | Consume the case payload and push its tagged enum/Option/Result value. For an empty case the compiler first emits UNIT. |
-| 26 | `SWITCH T V(target)` | Pop T (enum/Option/Result), select target at its case ordinal and push its typed payload there. Exactly one target per case; no fallthrough. |
-| 27, 28 | `REFINE R`, `BASE R` | For refinement R, validate the base String and push `Some(R)` or `None`; erase R to its base String, respectively. |
-| 29, 2A | `ENCODE T`, `DECODE T` | For a permitted wire root T, T → Bytes or Bytes → `Result<T,DecodeError>`, using the versioned wire rules. DECODE requires one complete value and verifies refinements before constructing it. |
-| 2B, 2C | `ENCODE_JSON T`, `DECODE_JSON T` | T → Bytes or Bytes → `Result<T,DecodeError>` using the JSON codec and the same eligible schema. |
-| 30 | `CALL f` | Pop f's arguments, run f on this coroutine, and push its declared return value. A task may CALL another task; suspension preserves both frames. |
-| 31 | `SPAWN f` | Pop task f's arguments, start a new runnable coroutine with initialized parameters, and push its `Task<result>` handle. |
-| 32 | `RET` | The entire operand stack must contain exactly one value of this frame's result type, including Unit. Run cleanups, then return the value. |
-| 33 | `FAIL` | Pop a String diagnostic and raise a task trap. |
-| 34 | `DEFER kind:b index` | Kind 0 references a module fn, 1 an import of either operation kind. Consume the target's already evaluated arguments; push nothing. Record the target and argument values in this frame's cleanup stack. Target must be synchronous and return Unit. |
-| 35 | `CANCEL` | Consume a `Task<T>`, request cancellation and push Unit. Task terminal behavior follows the scheduler contract. |
-| 36, 37 | `UV import`, `NATIVE import` | Pop concrete arguments and push the one declared result. Require import kind 1 or 0, respectively. |
-| 38 | `WAIT_EVENT n V(arm)` | An arm is `slot event_index target`. Consume n concrete event sources. Take exactly one selected edge, carrying exactly its payload. |
+| 15 | `NOT` | Bool → Bool. |
+| 18–1B | `ILT, IGT, ILE, IGE` | Int a, Int b → Bool for `a < b`, `a > b`, `a <= b` and `a >= b`. |
+| 1C–1F | `BLT, BGT, BLE, BGE` | The same four comparisons on Byte. |
+| 20–22 | `EQ_INT, EQ_BOOL, EQ_BYTE` | T, T → Bool for the named primitive. |
+| 23 | `EQ_BYTES` | T, T → Bool where both operands are String, both are Bytes or both are the same String refinement. Compare the bytes. Unit and structural equality use `core.equal`. |
+| 28–2A | `JMP target`, `JTRUE target`, `JFALSE target` | Jump unconditionally, or consume a Bool and jump on the named condition, otherwise fall through. |
+| 2B | `SWITCH T V(target)` | Pop T (enum/Option/Result), select target at its case ordinal and push that case's fields there in declaration order. Exactly one target per case; no fallthrough. |
+| 30 | `RECORD T` | Pop all field values in declaration order (last on top) and push one immutable record or tuple of type T. |
+| 31 | `FIELD T ordinal` | Pop a T record/tuple and push its field of the declared type. |
+| 32 | `CASE T ordinal` | Pop the case's fields in declaration order (last on top) and push its tagged enum/Option/Result value. An empty case pops nothing. |
+| 33 | `LIST_LEN` | `List<T>` → Int. |
+| 34 | `LIST_AT` | `List<T>`, Int → T. Trap with `IndexOutOfRange` on a negative or past-end index. |
+| 38, 39 | `REFINE R`, `BASE R` | For refinement R, validate the base String and push `Some(R)` or `None`; erase R to its base String, respectively. |
+| 3A, 3B | `ENCODE T`, `DECODE T` | For a permitted wire root T, T → Bytes or Bytes → `Result<T,DecodeError>`, using the versioned wire rules. DECODE requires one complete value and verifies refinements before constructing it. |
+| 3C, 3D | `ENCODE_JSON T`, `DECODE_JSON T` | T → Bytes or Bytes → `Result<T,DecodeError>` using the JSON codec and the same eligible schema. |
+| 40 | `CALL f` | Pop f's arguments, run f on this coroutine, and push its declared return value. A task may CALL another task; suspension preserves both frames. |
+| 41 | `SPAWN f` | Pop task f's arguments, start a new runnable coroutine with initialized parameters, and push its `Task<result>` handle. |
+| 42 | `RET` | The entire operand stack must contain exactly one value of this frame's result type, including Unit. Run cleanups, then return the value. |
+| 43 | `FAIL` | Pop a String diagnostic and raise a task trap. |
+| 44, 45 | `DEFER_FN f`, `DEFER_IMPORT import` | Reference a module fn, or an import of either operation kind. Consume the target's already evaluated arguments; push nothing. Record the target and argument values in this frame's cleanup stack. Target must be synchronous and return Unit. |
+| 46 | `CANCEL` | Consume a `Task<T>`, request cancellation and push Unit. Task terminal behavior follows the scheduler contract. |
+| 47, 48 | `UV import`, `NATIVE import` | Pop concrete arguments and push the one declared result. Require import kind 1 or 0, respectively. |
+| 49 | `WAIT_EVENT V(arm)` | An arm is `local kind target`. Each local holds an event source and kind is a case ordinal in its event set. Take exactly one selected edge, carrying exactly the fields of its kind. |
 
 Standard native functions cover operations such as list construction and indexing, map/set operations, string/byte operations and Byte/Int conversion. Their signatures, mutability and failure modes are fixed by the standard library catalog. Each use assembles to NATIVE with an explicitly instantiated section 03 entry. For an empty list literal, source type inference or a local annotation must supply its element type before emission.
 
-For WAIT_EVENT, slot 0 is the lowest of the n stack operands, slot n−1 the top. Require n > 0, a nonempty arm table, slots in range, at least one arm per slot, and distinct encoded (slot,event) pairs. Each operand must exactly match the owner type of all events used with that slot. If the incoming stack is `S · source0 … sourceN-1`, the edge for arm a carries `S · payload(a)`. Each target is an instruction ordinal in the same body. Distinct slots can alias at run time. Check actual (source identity, event) pairs for duplicates and registration conflicts before committing a wait; registration failure removes only arms installed by this attempt. A parked continuation retains its frame, stack prefix S, all armed sources and the wait registration until resolution or cancellation. Delivery installs one payload, sets the PC to the selected target and schedules the coroutine. Selection, close, cancellation and observation of terminal tasks follow the scheduler rules.
+For WAIT_EVENT, require a nonempty arm table, every named local initialized and of a source type, every kind in range for its local's event set, and distinct encoded (local,kind) pairs. The instruction reads its sources from the locals and consumes nothing. If the incoming stack is `S`, the edge for arm a carries `S · fields(a)`. Each target is an instruction ordinal in the same body. Distinct locals can alias at run time. Check actual (source identity, kind) pairs for duplicates and registration conflicts before committing a wait; registration failure removes only arms installed by this attempt. A parked continuation retains its frame, stack S, all armed sources and the wait registration until resolution or cancellation. Delivery installs the fields, sets the PC to the selected target and schedules the coroutine. Selection, close, cancellation and observation of terminal tasks follow the scheduler rules.
 
 ### Verification and execution constraints
 
-First decode all sections and instruction operands, validate all declarations, and resolve all referenced concrete types, functions, events and imports. Validate even a branch target that a constant condition could make unreachable. Local, function and import arities are exact. No instruction can synthesize a host handle, refine a value by a cast, or unwrap a sum payload without selecting its tag. Conditional fallthrough is an edge. Reachable fallthrough beyond the last instruction is invalid.
+First decode all sections and instruction operands, validate all declarations, and resolve all referenced concrete types, functions and imports. Validate even a branch target that a constant condition could make unreachable. Local, function and import arities are exact. No instruction can synthesize a host handle, refine a value by a cast, or unwrap a sum payload without selecting its tag. Conditional fallthrough is an edge. Reachable fallthrough beyond the last instruction is invalid.
 
-Verify each body with a forward worklist from `(entry, empty stack, parameters initialized)`. Track the exact ordered stack types and a bitset of definitely initialized locals. Each instruction checks its local preconditions and propagates its output state. All predecessors of a target must agree on stack height and every stack type. Intersect their initialized bitsets and revisit successors whenever an intersection shrinks. SWITCH and WAIT_EVENT propagate per-edge payload types. Two arms with incompatible payloads need distinct landing blocks, which can consume the payloads and jump to a common continuation. Require every body instruction to be reachable under these rules. The resulting maximum stack depth per frame is known before execution.
+Verify each body with a forward worklist from `(entry, empty stack, parameters initialized)`. Track the exact ordered stack types and a bitset of definitely initialized locals. Each instruction checks its local preconditions and propagates its output state. All predecessors of a target must agree on stack height and every stack type. Intersect their initialized bitsets and revisit successors whenever an intersection shrinks. SWITCH and WAIT_EVENT propagate per-edge field types. Two arms with different fields need distinct landing blocks, which can consume the fields and jump to a common continuation. Require every body instruction to be reachable under these rules. The resulting maximum stack depth per frame is known before execution.
 
-Only task bodies may issue WAIT_EVENT, SPAWN, CANCEL or CALL a task. A non-task fn can call other non-task fns and perform synchronous imports, including UV submission returning a source. DEFER accepts a non-task target, runs cleanups in reverse registration order on return, trap and cancellation, and retains captured handles/values by their usual identity/value semantics. Attempt all registered cleanups even if one traps. Preserve the first failure, or the original failure during unwinding, as the primary diagnostic. A cleanup can synchronously initiate handle close. The host retains underlying storage through native completion.
+Only task bodies may issue WAIT_EVENT, SPAWN, CANCEL or CALL a task. A non-task fn can call other non-task fns and perform synchronous imports, including UV submission returning a source. DEFER_FN and DEFER_IMPORT accept a non-task target. The frame runs cleanups in reverse registration order on return, trap and cancellation, and retains captured handles/values by their usual identity/value semantics. Attempt all registered cleanups even if one traps. Preserve the first failure, or the original failure during unwinding, as the primary diagnostic. A cleanup can synchronously initiate handle close. The host retains underlying storage through native completion.
 
-A refinement validator must have mode 2 with signature `(String) -> Bool`. Its transitive guest calls must form an acyclic graph of mode-2 functions with immutable value arguments/results/locals; native calls require linker-certified pure, total imports on immutable values. Source validators use finite iteration over immutable inputs. A mode-2 body can call only other mode-2 functions and certified pure imports. Disallow UV, impure imports, SPAWN, CANCEL, WAIT_EVENT, DEFER, FAIL and codec/refinement reentry in mode 2. A pure computation can use local variables, loops and checked arithmetic. A VM loading externally supplied bytecode must enforce a finite validation work limit or prove that all validator loops and their callees terminate within a configured bound. Meter backedges, nested calls and the work of pure native operations, including validator invocations by either decoder. Exhaustion unwinds cleanly. A budget is a VM resource bound. It cannot change whether a successfully evaluated wire value is valid. Validator false means a value failed refinement. Exhausting the validation budget or trapping is a VM failure, distinct from returning false. Implementations must account for allocations and execution limits without accepting truncated or unverified values.
+A refinement validator must have mode 2 with signature `(String) -> Bool`. Its transitive guest calls must form an acyclic graph of mode-2 functions with immutable value arguments/results/locals; native calls require linker-certified pure, total imports on immutable values. Source validators use finite iteration over immutable inputs. A mode-2 body can call only other mode-2 functions and certified pure imports. Disallow UV, impure imports, SPAWN, CANCEL, WAIT_EVENT, DEFER_FN, DEFER_IMPORT, FAIL and codec/refinement reentry in mode 2. A pure computation can use local variables, loops and checked arithmetic. A VM loading externally supplied bytecode must enforce a finite validation work limit or prove that all validator loops and their callees terminate within a configured bound. Meter backedges, nested calls and the work of pure native operations, including validator invocations by either decoder. Exhaustion unwinds cleanly. A budget is a VM resource bound. It cannot change whether a successfully evaluated wire value is valid. Validator false means a value failed refinement. Exhausting the validation budget or trapping is a VM failure, distinct from returning false. Implementations must account for allocations and execution limits without accepting truncated or unverified values.
 
 A complete minimal module follows. Each row below is hexadecimal and comments begin with a hash. Its entry task pushes Unit and returns it.
 
 ```text
-55 56 53 42 00 01                 # UVSB, version 0.1
+55 56 53 42 00 02                 # UVSB, version 0.2
 01 06 01 04 6D 61 69 6E           # one pool string "main"
 02 01 00                          # no additional types
 03 01 00                          # no imports
-04 01 00                          # no events
-05 06 01 00 01 00 00 00           # main, task, (), Unit, no extra locals
-06 04 01 02 00 32                 # one body, two instructions, UNIT RET
-07 01 00                          # entry function 0
+04 06 01 00 01 00 00 00           # main, task, (), Unit, no extra locals
+05 04 01 02 00 42                 # one body, two instructions, UNIT RET
+06 01 00                          # entry function 0
 ```
 
 ## Worked programs
@@ -666,30 +668,26 @@ let expired = wait {
 }
 ```
 
-The assembler version names the locals. Both targets receive one `Unit` and discard it before pushing their result.
+The assembler version names the locals. `Tick` has no fields, so both targets enter with nothing to discard and push their result.
 
 ```text
 WAIT_EVENT [
-  interval TIMER.TICK -> tick
-  deadline TIMER.TICK -> expired_tick
+  interval Tick -> tick
+  deadline Tick -> expired_tick
 ]
 tick:
-  DROP
   CONST false
   JMP save
 expired_tick:
-  DROP
   CONST true
 save:
   SET expired
 ```
 
-The assembler lowers the table to the following instruction sequence. Let `S` denote the operand stack before the expression. The two loads extend it to `S, interval, deadline`. Waiting consumes both sources. Either target enters with `S, Unit`, the join point receives `S, Bool`, and assigning the result restores `S`.
+The table is one instruction, which can also be written on one line. Let `S` denote the operand stack before the expression. Waiting reads both locals and leaves `S` as it was. Either target enters with `S`, the join point receives `S, Bool`, and assigning the result restores `S`.
 
 ```text
-GET interval
-GET deadline
-WAIT_EVENT 0:TIMER.TICK:tick 1:TIMER.TICK:expired_tick
+WAIT_EVENT interval:Tick:tick deadline:Tick:expired_tick
 ```
 
 ### Behavioral conformance cases

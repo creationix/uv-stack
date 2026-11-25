@@ -1,10 +1,11 @@
-//! UVSB 0.1 binary module reader.
+//! UVSB 0.2 binary module reader.
 const std = @import("std");
 const util = @import("util.zig");
 const invalid = util.invalid;
 const Invalid = util.Invalid;
 
 pub const Op = enum(u8) {
+    // constants and the operand stack
     unit = 0x00,
     boolean = 0x01,
     byte = 0x02,
@@ -16,46 +17,68 @@ pub const Op = enum(u8) {
     drop = 0x08,
     dup = 0x09,
     swap = 0x0a,
+    // Int arithmetic and Bool negation
     iadd = 0x10,
     isub = 0x11,
     imul = 0x12,
     idiv = 0x13,
     irem = 0x14,
-    ilt = 0x15,
-    eq = 0x16,
-    not = 0x17,
-    jmp = 0x20,
-    jtrue = 0x21,
-    jfalse = 0x22,
-    record = 0x23,
-    field = 0x24,
-    case = 0x25,
-    @"switch" = 0x26,
-    refine = 0x27,
-    base = 0x28,
-    encode = 0x29,
-    decode = 0x2a,
-    encode_json = 0x2b,
-    decode_json = 0x2c,
-    call = 0x30,
-    spawn = 0x31,
-    ret = 0x32,
-    fail = 0x33,
-    @"defer" = 0x34,
-    cancel = 0x35,
-    uv = 0x36,
-    native = 0x37,
-    wait_event = 0x38,
+    not = 0x15,
+    // ordered comparison of Int and of Byte
+    ilt = 0x18,
+    igt = 0x19,
+    ile = 0x1a,
+    ige = 0x1b,
+    blt = 0x1c,
+    bgt = 0x1d,
+    ble = 0x1e,
+    bge = 0x1f,
+    // equality; eq_bytes also compares String and refinement values
+    eq_int = 0x20,
+    eq_bool = 0x21,
+    eq_byte = 0x22,
+    eq_bytes = 0x23,
+    // control
+    jmp = 0x28,
+    jtrue = 0x29,
+    jfalse = 0x2a,
+    @"switch" = 0x2b,
+    // aggregates
+    record = 0x30,
+    field = 0x31,
+    case = 0x32,
+    list_len = 0x33,
+    list_at = 0x34,
+    // refinements and codecs
+    refine = 0x38,
+    base = 0x39,
+    encode = 0x3a,
+    decode = 0x3b,
+    encode_json = 0x3c,
+    decode_json = 0x3d,
+    // calls, tasks and waits
+    call = 0x40,
+    spawn = 0x41,
+    ret = 0x42,
+    fail = 0x43,
+    defer_fn = 0x44,
+    defer_import = 0x45,
+    cancel = 0x46,
+    uv = 0x47,
+    native = 0x48,
+    wait_event = 0x49,
     _,
 };
 
-pub const Arm = struct { slot: u32, event: u32, target: u32 };
+/// One arm of a wait table: a local holding a source, an event kind (the case
+/// ordinal in that source's event set) and the instruction to resume at.
+pub const Arm = struct { local: u32, kind: u32, target: u32 };
 
 /// One decoded instruction: 12 bytes, with large operands moved to
 /// per-function side tables.
 ///   INT, STRING, BYTES   a = index into Function.consts
 ///   SWITCH               a = type, b = index into Function.tables
-///   WAIT_EVENT           a = source count, b = index into Function.waits
+///   WAIT_EVENT           a = index into Function.waits
 ///   everything else      a and b are the first two numeric operands
 pub const Instr = struct {
     op: Op,
@@ -81,7 +104,7 @@ pub const tag = struct {
 };
 
 pub const FieldDef = struct { name: []const u8, type: u32 };
-pub const CaseDef = struct { name: []const u8, wire_tag: u32, field_count: u32, payload: u32 };
+pub const CaseDef = struct { name: []const u8, wire_tag: u32, fields: []const u32 };
 pub const TypeDef = struct {
     tag: u8,
     key: []const u8 = "",
@@ -93,7 +116,6 @@ pub const TypeDef = struct {
     args: []const u32 = &.{},
 };
 pub const Import = struct { kind: u8, key: []const u8, params: []const u32, result: u32, pure: u8 };
-pub const Event = struct { key: []const u8, owner: u32, payload: u32 };
 pub const Function = struct {
     name: []const u8,
     mode: u8,
@@ -108,12 +130,11 @@ pub const Function = struct {
 pub const Module = struct {
     types: []const TypeDef,
     imports: []const Import,
-    events: []const Event,
     functions: []Function,
     entry: u32,
 };
 
-const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x01 };
+const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x02 };
 
 const Reader = struct {
     buf: []const u8,
@@ -199,9 +220,9 @@ fn signedLength(value: i64) usize {
 }
 
 pub fn decode(bytes: []const u8) Invalid!Module {
-    if (bytes.len < 6 or !std.mem.eql(u8, bytes[0..6], &magic)) return invalid("not a UVSB 0.1 module", .{});
+    if (bytes.len < 6 or !std.mem.eql(u8, bytes[0..6], &magic)) return invalid("not a UVSB 0.2 module", .{});
     var top: Reader = .{ .buf = bytes, .pos = 6, .end = bytes.len };
-    var sections: [7]Reader = undefined;
+    var sections: [6]Reader = undefined;
     for (&sections, 1..) |*s, id| {
         if (try top.byte() != id) return invalid("expected section {d}", .{id});
         const len = try top.uint();
@@ -248,7 +269,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                 t.key = try strs.get(rt, false);
                 t.flags = try rt.bit("type flags");
                 const cases = util.alloc(CaseDef, try rt.count());
-                for (cases) |*c| c.* = .{ .name = try strs.get(rt, false), .wire_tag = try rt.uint(), .field_count = try rt.uint(), .payload = try rt.uint() };
+                for (cases) |*c| c.* = .{ .name = try strs.get(rt, false), .wire_tag = try rt.uint(), .fields = try rt.vecU() };
                 t.cases = cases;
             },
             tag.newtype => {
@@ -281,14 +302,8 @@ pub fn decode(bytes: []const u8) Invalid!Module {
     }
     try done(ri, 3);
 
-    // 4: events
-    var re = &sections[3];
-    const events = util.alloc(Event, try re.count());
-    for (events) |*e| e.* = .{ .key = try strs.get(re, false), .owner = try re.uint(), .payload = try re.uint() };
-    try done(re, 4);
-
-    // 5: functions
-    var rf = &sections[4];
+    // 4: functions
+    var rf = &sections[3];
     const functions = util.alloc(Function, try rf.count());
     for (functions) |*f| {
         const name = try strs.get(rf, false);
@@ -298,10 +313,10 @@ pub fn decode(bytes: []const u8) Invalid!Module {
         const result = try rf.uint();
         f.* = .{ .name = name, .mode = mode, .params = params, .result = result, .locals = try rf.vecU() };
     }
-    try done(rf, 5);
+    try done(rf, 4);
 
-    // 6: bodies
-    var rb = &sections[5];
+    // 5: bodies
+    var rb = &sections[4];
     if (try rb.count() != functions.len) return invalid("body count differs from function count", .{});
     for (functions) |*f| {
         const code = util.alloc(Instr, try rb.count());
@@ -314,7 +329,9 @@ pub fn decode(bytes: []const u8) Invalid!Module {
             const op: Op = @fromBackingInt(@intCast(opcode));
             ins.* = .{ .op = op };
             switch (op) {
-                .unit, .drop, .dup, .swap, .iadd, .isub, .imul, .idiv, .irem, .ilt, .not, .ret, .fail, .cancel => {},
+                .unit, .drop, .dup, .swap, .iadd, .isub, .imul, .idiv, .irem, .not => {},
+                .ilt, .igt, .ile, .ige, .blt, .bgt, .ble, .bge => {},
+                .eq_int, .eq_bool, .eq_byte, .eq_bytes, .list_len, .list_at, .ret, .fail, .cancel => {},
                 .boolean => ins.a = try rb.bit("BOOL operand"),
                 .byte => ins.a = try rb.byte(),
                 .int, .string, .bytes => {
@@ -325,7 +342,9 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                         else => .{ .bytes = try rb.blob() },
                     });
                 },
-                .get, .set, .eq, .jmp, .jtrue, .jfalse, .record, .refine, .base, .encode, .decode, .encode_json, .decode_json, .call, .spawn, .uv, .native => ins.a = try rb.uint(),
+                .get, .set, .jmp, .jtrue, .jfalse, .record, .refine, .base => ins.a = try rb.uint(),
+                .encode, .decode, .encode_json, .decode_json => ins.a = try rb.uint(),
+                .call, .spawn, .defer_fn, .defer_import, .uv, .native => ins.a = try rb.uint(),
                 .field, .case => {
                     ins.a = try rb.uint();
                     ins.b = try rb.uint();
@@ -335,15 +354,10 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                     ins.b = @intCast(tables.len());
                     tables.push(try rb.vecU());
                 },
-                .@"defer" => {
-                    ins.a = try rb.byte();
-                    ins.b = try rb.uint();
-                },
                 .wait_event => {
-                    ins.a = try rb.uint();
                     const arms = util.alloc(Arm, try rb.count());
-                    for (arms) |*arm| arm.* = .{ .slot = try rb.uint(), .event = try rb.uint(), .target = try rb.uint() };
-                    ins.b = @intCast(waits.len());
+                    for (arms) |*arm| arm.* = .{ .local = try rb.uint(), .kind = try rb.uint(), .target = try rb.uint() };
+                    ins.a = @intCast(waits.len());
                     waits.push(arms);
                 },
                 _ => return invalid("unknown opcode 0x{x}", .{opcode}),
@@ -354,13 +368,13 @@ pub fn decode(bytes: []const u8) Invalid!Module {
         f.tables = tables.toOwned();
         f.waits = waits.toOwned();
     }
-    try done(rb, 6);
+    try done(rb, 5);
 
-    // 7: entry
-    var rent = &sections[6];
+    // 6: entry
+    var rent = &sections[5];
     const entry = try rent.uint();
-    try done(rent, 7);
-    return .{ .types = types, .imports = imports, .events = events, .functions = functions, .entry = entry };
+    try done(rent, 6);
+    return .{ .types = types, .imports = imports, .functions = functions, .entry = entry };
 }
 
 fn done(r: *const Reader, id: usize) Invalid!void {
