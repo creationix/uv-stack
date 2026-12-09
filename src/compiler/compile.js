@@ -29,7 +29,7 @@ const PUSHES = {
   ILT: Bool, IGT: Bool, ILE: Bool, IGE: Bool, BLT: Bool, BGT: Bool, BLE: Bool, BGE: Bool,
   EQ_INT: Bool, EQ_BOOL: Bool, EQ_BYTE: Bool, EQ_BYTES: Bool, ENCODE: Bytes, ENCODE_JSON: Bytes, BASE: Str,
 };
-const PUSHES_NOTHING = new Set(['SET', 'DROP', 'RET', 'FAIL', 'DEFER_FN', 'DEFER_IMPORT']);
+const PUSHES_NOTHING = new Set(['SET', 'DROP', 'RET', 'FAIL', 'RESUME']);
 const isUpper = (s) => /^[A-Z]/.test(s);
 /** The equality opcode for a type, or null when it needs the structural core.equal. */
 const eqOp = (ty) => ({ Int: 'EQ_INT', Bool: 'EQ_BOOL', Byte: 'EQ_BYTE', String: 'EQ_BYTES', Bytes: 'EQ_BYTES', newtype: 'EQ_BYTES' }[ty.k] ?? null);
@@ -256,6 +256,11 @@ class FnGen {
     this.locals = [];    // types of all slots (parameters first)
     this.scopes = [new Map()];
     this.loops = [];
+    // One cleanup scope per name scope: the defers registered in it, innermost
+    // last. Each defer has the landing-pad label that runs it and those before it.
+    this.cscopes = [{ defers: [] }];
+    this.override = undefined; // the handler for instructions emitted now, when not the scopes'
+    this.masking = false;      // instructions emitted now run deferred calls inline
   }
 
   generate() {
@@ -271,7 +276,21 @@ class FnGen {
       else if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) arm[2] = at(arm[2]);
     }
     const tids = this.locals.map((ty) => this.b.tid(ty));
-    return { name: decl.name, mode, params: tids.slice(0, params.length), result: this.b.tid(ret), locals: tids.slice(params.length), code: optimize(this.code) };
+    const { code, cleanups, masked } = optimize(this.code, ...this.tables());
+    return { name: decl.name, mode, params: tids.slice(0, params.length), result: this.b.tid(ret), locals: tids.slice(params.length), code, cleanups, masked };
+  }
+
+  /** Cleanup ranges and masked ranges, from the handler each instruction was emitted under. */
+  tables() {
+    const cleanups = [], masked = [];
+    this.code.forEach((ins, pc) => {
+      const h = ins.h ? ins.h.pos : -1;
+      const last = cleanups[cleanups.length - 1];
+      if (h >= 0) { if (last && last[1] === pc && last[2] === h) last[1]++; else cleanups.push([pc, pc + 1, h]); }
+      const m = masked[masked.length - 1];
+      if (ins.m) { if (m && m[1] === pc) m[1]++; else masked.push([pc, pc + 1]); }
+    });
+    return [cleanups, masked];
   }
 
   // ---- emission
@@ -293,20 +312,28 @@ class FnGen {
     if (push) this.st.push(push);
     // Peephole: a value pushed without side effects and dropped at once is no code at all
     // (statement blocks produce `UNIT; DROP` constantly). Not across a label on the DROP.
-    const prev = this.code[this.code.length - 1], joined = this.labelAt === this.code.length;
+    const prev = this.code[this.code.length - 1];
+    // Instructions that unwind differently are never merged: a handler change is like a label.
+    const joined = this.labelAt === this.code.length || (prev && (prev.h !== this.handler() || !!prev.m !== this.masking));
     if ((ins[0] === 'DROP' || ins[0] === 'DROPR') && prev && PURE_PUSH.has(prev[0]) && !joined) this.code.pop();
     // Dropping a Unit and pushing a Unit is no code either (`f(); g()` as the value of a Unit block).
     else if (name === 'UNIT' && prev && this.unitDrops.has(prev) && !joined) this.code.pop();
     else {
       if (name === 'DROP' && top === Unit) this.unitDrops.add(ins);
-      this.code.push(ins);
+      this.emit(ins);
     }
+  }
+  /** Append an instruction, tagged with where a trap in it unwinds to. */
+  emit(ins) {
+    ins.h = this.handler();
+    ins.m = this.masking;
+    this.code.push(ins);
   }
   label(back = false) { return { refs: 0, pos: -1, st: null, back }; }
   /** Record a jump to `L`, which is entered with the stack `st`. */
   ref(L, st = this.st) { L.refs++; if (L.st === null) L.st = [...st]; return L; }
-  jmp(L) { if (!this.dead) { this.code.push(['JMP', this.ref(L)]); this.dead = true; } }
-  jfalse(L) { if (!this.dead) { this.st.pop(); this.code.push(['JFALSE', this.ref(L)]); } }
+  jmp(L) { if (!this.dead) { this.emit(['JMP', this.ref(L)]); this.dead = true; } }
+  jfalse(L) { if (!this.dead) { this.st.pop(); this.emit(['JFALSE', this.ref(L)]); } }
   place(L) {
     // Peephole: a jump to the very next instruction is no code at all.
     const last = this.code[this.code.length - 1];
@@ -351,7 +378,7 @@ class FnGen {
       while (this.st.length > 0) this.op(['DROP'], -1);
       this.op(['GET', tmp], 1, this.r.ret);
     }
-    this.op(['RET'], -1);
+    this.exit(0, () => this.op(['RET'], -1));
     this.dead = true;
   }
   trap(message) {
@@ -380,7 +407,87 @@ class FnGen {
   }
   scoped(fn) {
     this.scopes.push(new Map());
-    try { return fn(); } finally { this.scopes.pop(); }
+    this.cscopes.push({ defers: [] });
+    try { return fn(); } finally { this.scopes.pop(); this.cscopes.pop(); }
+  }
+
+  // ---- deferred calls
+  //
+  // A defer belongs to its block. Its arguments are evaluated where it stands
+  // and kept in hidden locals; the call runs when control leaves the block.
+  // On a normal exit (the end of the block, break, continue or return) the
+  // compiler emits the pending calls inline, innermost first. A trap or
+  // cancellation instead finds the landing pad for the instruction it stopped
+  // at in the function's cleanup ranges: each block with defers has one pad,
+  // which runs them in reverse order and ends in RESUME, to continue
+  // unwinding outward. A failing deferred call continues at the pad entry for
+  // the calls still to run, so every call runs once.
+
+  /** The landing pad for a trap here: the innermost pending defer's. */
+  handler() {
+    if (this.override !== undefined) return this.override;
+    return this.handlerBelow(this.cscopes.length);
+  }
+  /** The landing pad for a trap outside the scopes from `depth` up. */
+  handlerBelow(depth) {
+    for (let i = depth - 1; i >= 0; i--) {
+      const ds = this.cscopes[i].defers;
+      if (ds.length) return ds[ds.length - 1].pad;
+    }
+    return null;
+  }
+  /** Emit under a given handler (null: none) and masking. */
+  under(handler, masking, fn) {
+    const was = [this.override, this.masking];
+    this.override = handler;
+    this.masking = masking;
+    try { return fn(); } finally { [this.override, this.masking] = was; }
+  }
+  /** The call a defer registered, with its captured arguments. */
+  deferredCall(d) {
+    d.slots.forEach((slot, i) => this.op(['GET', slot], 1, d.target.params[i]));
+    this.op([d.target.op, d.target.index], 1 - d.target.params.length, Unit);
+    this.op(['DROP'], -1);
+  }
+  /**
+   * Leave every scope from `depth` up: run their pending defers inline,
+   * innermost first, then `then` (the jump or return) outside them all.
+   * Cancellation waits until the calls are done.
+   */
+  exit(depth, then) {
+    if (this.dead) return;
+    for (let i = this.cscopes.length - 1; i >= depth; i--) {
+      const ds = this.cscopes[i].defers;
+      for (let k = ds.length - 1; k >= 0; k--) {
+        const next = k > 0 ? ds[k - 1].pad : this.handlerBelow(i);
+        // Not yet called: its own pad. Called (or failing in the call): the rest.
+        this.under(ds[k].pad, true, () => ds[k].slots.forEach((slot, j) => this.op(['GET', slot], 1, ds[k].target.params[j])));
+        this.under(next, true, () => {
+          this.op([ds[k].target.op, ds[k].target.index], 1 - ds[k].target.params.length, Unit);
+          this.op(['DROP'], -1);
+        });
+      }
+    }
+    this.under(this.handlerBelow(depth), false, then);
+  }
+  /** The end of a block: run its defers, and emit its landing pad. */
+  closeScope() {
+    const depth = this.cscopes.length - 1;
+    const ds = this.cscopes[depth].defers;
+    if (!ds.length) return;
+    const after = this.label();
+    this.exit(depth, () => this.jmp(after));
+    const outside = this.handlerBelow(depth);
+    this.dead = false;
+    this.st = [];
+    for (let k = ds.length - 1; k >= 0; k--) {
+      ds[k].pad.pos = this.code.length;
+      this.labelAt = this.code.length;
+      this.under(k > 0 ? ds[k - 1].pad : outside, false, () => this.deferredCall(ds[k]));
+    }
+    this.under(outside, false, () => this.op(['RESUME'], 0));
+    this.dead = true;
+    this.under(outside, false, () => this.place(after));
   }
 
   // ---- type helpers
@@ -455,10 +562,11 @@ class FnGen {
       case 'defer': {
         this.impure(n, 'defer');
         if (n.call.k !== 'call') fail('defer needs a call', n);
-        // Deferred calls run when the routine returns, so one registered per
-        // iteration would pile up for the life of the loop.
-        if (this.loops.length) fail('defer inside a loop runs only when the routine returns; move the loop body into its own fn or task', n);
-        this.call(n.call, undefined, true);
+        const target = this.call(n.call, undefined, true);
+        if (this.dead) break;
+        const slots = target.params.map((ty) => this.temp(ty));
+        for (let i = slots.length - 1; i >= 0; i--) this.op(['SET', slots[i]], -1);
+        this.cscopes[this.cscopes.length - 1].defers.push({ target, slots, pad: this.label() });
         break;
       }
       default: {
@@ -480,6 +588,7 @@ class FnGen {
         else if (t !== null) this.drop(t);
       });
       if (result === null) { this.op(['UNIT'], 1); result = this.dead ? Never : Unit; }
+      this.closeScope();
       return this.dead ? Never : result;
     });
   }
@@ -549,7 +658,7 @@ class FnGen {
         const loop = this.loops[this.loops.length - 1] ?? fail(`${n.k} outside a loop`, n);
         if (!this.dead) {
           while (this.st.length > loop.depth) this.op(['DROP'], -1);
-          this.jmp(n.k === 'break' ? loop.brk : loop.cont);
+          this.exit(loop.scopes, () => this.jmp(n.k === 'break' ? loop.brk : loop.cont));
         }
         return Never;
       }
@@ -613,7 +722,7 @@ class FnGen {
     if (op === '&&' || op === '||') {
       const short = this.label(), end = this.label();
       this.must(this.expr(n.left, Bool), Bool, n.left);
-      if (op === '&&') this.jfalse(short); else if (!this.dead) { this.st.pop(); this.code.push(['JTRUE', this.ref(short)]); }
+      if (op === '&&') this.jfalse(short); else if (!this.dead) { this.st.pop(); this.emit(['JTRUE', this.ref(short)]); }
       this.must(this.expr(n.right, Bool), Bool, n.right);
       this.jmp(end);
       this.place(short);
@@ -661,7 +770,7 @@ class FnGen {
     if (this.r.mode === 2) fail('unbounded loops are not allowed in validator code', n);
     const head = this.label(true), brk = this.label();
     this.place(head);
-    this.loops.push({ brk, cont: head, depth: this.st.length });
+    this.loops.push({ brk, cont: head, depth: this.st.length, scopes: this.cscopes.length });
     this.drop(this.expr(n.body));
     this.loops.pop();
     this.jmp(head);
@@ -690,7 +799,7 @@ class FnGen {
       this.op(['GET', index], 1, Int);
       this.op(['LIST_AT'], -1, listTy.a); // in range: the index was just compared with the length
       this.op(['SET', this.declare(n.name, listTy.a, false, n)], -1);
-      this.loops.push({ brk: end, cont: next, depth: this.st.length });
+      this.loops.push({ brk: end, cont: next, depth: this.st.length, scopes: this.cscopes.length });
       this.drop(this.expr(n.body));
       this.loops.pop();
     });
@@ -714,7 +823,7 @@ class FnGen {
       // None arrives with nothing on the stack; Some, Ok and Err arrive with their one field.
       const below = this.st.slice(0, -1);
       const targets = t.k === 'Option' ? [this.ref(bad, below), this.ref(good, [...below, t.a])] : [this.ref(good, [...below, t.a]), this.ref(bad, [...below, t.b])];
-      this.code.push(['SWITCH', this.b.tid(t), targets]);
+      this.emit(['SWITCH', this.b.tid(t), targets]);
       this.dead = true;
     }
     this.place(bad);
@@ -779,7 +888,7 @@ class FnGen {
         const cases = T.casesOf(ty), labels = cases.map(() => this.label());
         if (!this.dead) {
           const below = this.st.slice(0, -1);
-          this.code.push(['SWITCH', this.b.tid(ty), labels.map((L, i) => this.ref(L, [...below, ...cases[i].fields]))]);
+          this.emit(['SWITCH', this.b.tid(ty), labels.map((L, i) => this.ref(L, [...below, ...cases[i].fields]))]);
           this.dead = true;
         }
         cases.forEach((c, i) => {
@@ -872,13 +981,13 @@ class FnGen {
       const submit = this.code.pop();
       this.st.pop();
       const byKind = [...arms].sort((a, b) => a.ord - b.ord);
-      this.code.push(['AWAIT', submit[1], byKind.map((a) => this.ref(a.label, a.fields))]);
+      this.emit(['AWAIT', submit[1], byKind.map((a) => this.ref(a.label, a.fields))]);
       this.dead = true;
     }
     const saved = this.spill(0);
     if (!this.dead) {
       // Each arm names a local and an event kind; its target starts with exactly that kind's fields on the stack.
-      this.code.push(['WAIT_EVENT', arms.map((a) => [a.slot, a.ord, this.ref(a.label, a.fields)])]);
+      this.emit(['WAIT_EVENT', arms.map((a) => [a.slot, a.ord, this.ref(a.label, a.fields)])]);
       this.dead = true;
     }
     const end = this.label();
@@ -958,7 +1067,7 @@ class FnGen {
         if (this.r.mode === 2 && routine.mode !== 2) fail(`validator code cannot call ${callee.name}`, n);
         if (defer && routine.ret !== Unit) fail('a deferred function must return Unit', n);
         this.args(n, routine.params);
-        if (defer) this.op(['DEFER_FN', routine.index], -routine.params.length);
+        if (defer) return { op: 'CALL', index: routine.index, params: routine.params };
         else {
           // A called task may suspend, so only its arguments may be on the stack.
           const saved = routine.task ? this.spill(routine.params.length) : [];
@@ -1107,8 +1216,10 @@ class FnGen {
     const index = this.b.importId(entry, params, result, binds);
     if (defer) {
       if (result !== Unit) fail('a deferred operation must return Unit', node);
-      this.op(['DEFER_IMPORT', index], -total);
-    } else this.op([entry.kind ? 'UV' : 'NATIVE', index], 1 - total, result);
+      // The arguments stay on the stack: the defer captures them.
+      return { op: entry.kind ? 'UV' : 'NATIVE', index, params };
+    }
+    this.op([entry.kind ? 'UV' : 'NATIVE', index], 1 - total, result);
     return result;
   }
 }

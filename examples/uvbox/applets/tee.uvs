@@ -26,6 +26,7 @@ task main() -> Unit {
   let paths = if append { all.slice(1, all.len()) } else { all }
   let outs = Map<String, WriteStream>.new()
   let mut ok = open_all(paths, if append { CreateAppend } else { CreateTruncate }, outs)
+  defer close_all(paths, outs) // whichever are still open, however tee ends
   let stdout = io.stdout()
   let input = io.stdin()
 
@@ -67,11 +68,14 @@ task main() -> Unit {
       }
     }
   }
+  if !ok { exit(1) }
+}
+
+fn close_all(paths: List<String>, outs: Map<String, WriteStream>) -> Unit {
   for path in paths {
     match outs.get(path) {
       Some(out) => out.close()
       None => {}
     }
   }
-  if !ok { exit(1) }
 }

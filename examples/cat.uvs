@@ -1,12 +1,19 @@
 // Copy each file named on the command line to standard output.
-task copy(path: String, out: File) -> Unit {
-  let opening = fs.open(path, Read)
-  let file = wait {
-    opening.Opened(file) => file
-    opening.Error(err) => { log(err); return }
+task main() -> Unit {
+  let out = fs.stdout()
+  defer out.close()
+  for path in args() {
+    let opening = fs.open(path, Read)
+    let file = wait {
+      opening.Opened(file) => file
+      opening.Error(err) => { log(err); continue }
+    }
+    defer file.close() // at the end of this iteration, before the next file opens
+    copy(file, out)
   }
-  defer file.close()
+}
 
+task copy(file: File, out: File) -> Unit {
   loop {
     let reading = file.read(65536)
     let chunk = wait {
@@ -22,8 +29,3 @@ task copy(path: String, out: File) -> Unit {
   }
 }
 
-task main() -> Unit {
-  let out = fs.stdout()
-  defer out.close()
-  for path in args() { copy(path, out) }
-}

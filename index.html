@@ -248,7 +248,7 @@ section { padding: 4.5rem 0; }
         <li><h3>Each event belongs to a source</h3><p>An arm names a source and an event kind: <code><span class="ch ch1">read</span>.Data</code>, not just "data". Each <span class="src ch2">write</span> has its own completion. An operation that finishes before anyone waits keeps its event queued until a wait takes it.</p></li>
         <li><h3>Each arm is typed</h3><p>An arm binds the payload of its own event, and the whole <code>wait</code> is an expression. Arms that leave with <code>break</code> or <code>return</code> don't produce a value, so <code>bytes</code> is <code>Bytes</code>. This is checked before the program runs.</p></li>
         <li><h3>Backpressure is explicit</h3><p>A read lets in exactly one chunk. The next chunk needs another <code>read()</code>, so a slow peer slows this loop down without any extra code.</p></li>
-        <li><h3>Cleanup is guaranteed</h3><p><code>defer</code> runs on return, on failure and on cancellation. A buffer stays alive until libuv has finished with it, even if the task has already dropped it.</p></li>
+        <li><h3>Cleanup is guaranteed</h3><p><code>defer</code> runs when its block ends: at the end of a loop pass, on <code>break</code> or <code>return</code>, on failure and on cancellation. A buffer stays alive until libuv has finished with it, even if the task has already dropped it.</p></li>
         <li><h3>A <code>fn</code> never suspends</h3><p>Only a <code>task</code> can wait, spawn or cancel, so a declaration tells you whether calling it can suspend. <code>spawn</code> returns a <code>Task&lt;R&gt;</code>, which is itself a source with <code>Done</code> and <code>Error</code> events.</p></li>
       </ol>
     </div>

@@ -3,6 +3,11 @@
 // that keep the verifier's view of the stacks intact: jump threading, removal
 // of values that are pushed only to be dropped, and fusion of common
 // instruction pairs into the single-instruction forms of the catalog.
+//
+// Cleanup ranges ([start, end) pairs, with a handler for each in `cleanups`)
+// are kept in step: a boundary between ranges is treated like a label, so no
+// rewrite merges instructions that unwind differently, and a handler, which
+// only unwinding reaches, counts as reached.
 
 const INVERT = { JTRUE: 'JFALSE', JFALSE: 'JTRUE', JILT: 'JIGE', JIGE: 'JILT', JIGT: 'JILE', JILE: 'JIGT', JIEQ: 'JINE', JINE: 'JIEQ' };
 const JUMPS = new Set(['JMP', ...Object.keys(INVERT)]);
@@ -11,7 +16,7 @@ const FUSED = {
   ILT: ['JILT', 'JIGE'], IGT: ['JIGT', 'JILE'], ILE: ['JILE', 'JIGT'], IGE: ['JIGE', 'JILT'], EQ_INT: ['JIEQ', 'JINE'],
 };
 /** Instructions after which control never falls through. */
-const ENDS = new Set(['JMP', 'RET', 'RETR', 'RET_UNIT', 'FAIL', 'SWITCH', 'AWAIT', 'WAIT_EVENT']);
+const ENDS = new Set(['JMP', 'RET', 'RETR', 'RET_UNIT', 'FAIL', 'SWITCH', 'AWAIT', 'WAIT_EVENT', 'RESUME']);
 /** Pushes without side effects, and the drop that undoes each. */
 const PURE = { UNIT: 'DROP', BOOL: 'DROP', BYTE: 'DROP', INT: 'DROP', GET: 'DROP', STRING: 'DROPR', BYTES: 'DROPR', GETR: 'DROPR' };
 const I64_MIN = -(2n ** 63n);
@@ -29,18 +34,21 @@ const retarget = (ins, fn) => {
 };
 
 /** Drop the instructions set to null; a branch to one moves to the next survivor. */
-function compact(code) {
+function compact(code, tables) {
   const moved = new Array(code.length + 1);
   let n = 0;
   code.forEach((ins, i) => { moved[i] = n; if (ins) n++; });
   moved[code.length] = n;
   const out = code.filter(Boolean);
   for (const ins of out) retarget(ins, (t) => moved[t]);
+  // A range that lost all its instructions goes too.
+  tables.cleanups = tables.cleanups.map(([a, b, h]) => [moved[a], moved[b], moved[h]]).filter(([a, b]) => a < b);
+  tables.masked = tables.masked.map(([a, b]) => [moved[a], moved[b]]).filter(([a, b]) => a < b);
   return out;
 }
 
 /** One round of rewrites; returns the new code, or null when nothing applied. */
-function round(input) {
+function round(input, tables) {
   let code = input, changed = false;
 
   // A branch to an unconditional JMP goes straight to where that JMP goes.
@@ -54,7 +62,7 @@ function round(input) {
 
   // Instructions nothing reaches are removed (threading leaves some behind).
   const reached = new Array(code.length).fill(false);
-  const todo = [0];
+  const todo = [0, ...tables.cleanups.map((c) => c[2])];
   while (todo.length) {
     const i = todo.pop();
     if (i >= code.length || reached[i]) continue;
@@ -63,11 +71,13 @@ function round(input) {
     if (!ENDS.has(code[i][0])) todo.push(i + 1);
   }
   if (reached.includes(false)) {
-    code = compact(code.map((ins, i) => (reached[i] ? ins : null)));
+    code = compact(code.map((ins, i) => (reached[i] ? ins : null)), tables);
     changed = true;
   }
 
   const targeted = new Set(code.flatMap(targetsOf));
+  for (const [a, b, h] of tables.cleanups) targeted.add(a).add(b).add(h);
+  for (const [a, b] of tables.masked) targeted.add(a).add(b);
   const free = (i) => i < code.length && code[i] && !targeted.has(i); // only reached by falling through
   for (let i = 0; i < code.length; i++) {
     const a = code[i], b = code[i + 1], c = code[i + 2];
@@ -103,14 +113,15 @@ function round(input) {
       code[i] = ['RET_UNIT']; code[i + 1] = null; hit();
     }
   }
-  return changed ? compact(code) : null;
+  return changed ? compact(code, tables) : null;
 }
 
-export function optimize(code) {
+export function optimize(code, cleanups = [], masked = []) {
+  const tables = { cleanups, masked };
   for (let i = 0; i < 20; i++) {
-    const next = round(code);
+    const next = round(code, tables);
     if (!next) break;
     code = next;
   }
-  return code;
+  return { code, ...tables };
 }

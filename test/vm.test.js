@@ -246,6 +246,160 @@ task main() -> Unit {
   assert.deepEqual(out, ['normal 2', 'normal 1', '7', 'early', 'failing', 'DivideByZero', 'parked', 'Cancelled']);
 });
 
+test('defer belongs to its block: loops, branches, break, continue and return', async () => {
+  const out = await runSource(`
+fn note(s: String) -> Unit { print(s) }
+task early() -> Int {
+  defer note("outer")
+  {
+    defer note("inner")
+    return 5
+  }
+}
+task main() -> Unit {
+  for i in [1, 2] {
+    defer note("end \\(i)")
+    note("body \\(i)")
+  }
+  if true {
+    defer note("if closed")
+    note("in if")
+  }
+  note("after if")
+  let mut i = 1
+  {
+    defer note("captured \\(i)")
+    i = 2
+  }
+  let v = {
+    defer note("value kept")
+    41 + 1
+  }
+  note("v \\(v)")
+  let mut n = 0
+  loop {
+    defer note("loop body closed")
+    n = n + 1
+    {
+      defer note("inner closed")
+      if n == 2 { break }
+      if n == 1 { continue }
+    }
+  }
+  note("returned \\(early())")
+}`);
+  assert.deepEqual(out, [
+    'body 1', 'end 1', 'body 2', 'end 2',
+    'in if', 'if closed', 'after if',
+    'captured 1',
+    'value kept', 'v 42',
+    'inner closed', 'loop body closed', 'inner closed', 'loop body closed',
+    'inner', 'outer', 'returned 5',
+  ]);
+});
+
+test('a trap or a failing deferred call unwinds through every enclosing block once', async () => {
+  const out = await runSource(`
+fn note(s: String) -> Unit { print(s) }
+fn boom(s: String) -> Unit {
+  print(s)
+  let zero = 0
+  print("\\(1 / zero)")
+}
+task trapped() -> Unit {
+  defer note("function closed")
+  for i in [1] {
+    defer note("loop closed")
+    {
+      defer note("block closed")
+      boom("trap")
+    }
+  }
+}
+task cleanup_fails() -> Unit {
+  defer note("registered first")
+  defer boom("cleanup traps")
+  note("body")
+}
+task both() -> Unit {
+  defer boom("second trap")
+  boom("first trap")
+}
+task main() -> Unit {
+  for t in [spawn trapped(), spawn cleanup_fails(), spawn both()] {
+    wait {
+      t.Done => note("done")
+      t.Error(e) => note(e.code)
+    }
+  }
+}`);
+  assert.deepEqual(out, [
+    'trap', 'block closed', 'loop closed', 'function closed',
+    'body', 'cleanup traps', 'registered first',
+    'first trap', 'second trap',
+    'DivideByZero', 'DivideByZero', 'DivideByZero',
+  ]);
+});
+
+test('cancellation inside a loop runs the defers of the iteration it stopped', async () => {
+  const out = await runSource(`
+fn note(s: String) -> Unit { print(s) }
+task looping() -> Unit {
+  for i in [1, 2, 3] {
+    defer note("iteration \\(i) closed")
+    let t = timer.start(if i == 1 { 1 } else { 100000 }, 0)
+    defer t.close()
+    wait { t.Tick => note("tick \\(i)") }
+  }
+}
+task main() -> Unit {
+  let l = spawn looping()
+  let pause = timer.start(50, 0)
+  wait { pause.Tick => {} }
+  l.cancel()
+  wait {
+    l.Done => note("done")
+    l.Error(e) => note(e.code)
+  }
+}`);
+  assert.deepEqual(out, ['tick 1', 'iteration 1 closed', 'iteration 2 closed', 'Cancelled']);
+});
+
+test('a cancellation that arrives during inline cleanup waits for it to finish', async () => {
+  // The worker is preempted inside a long deferred call; the cancellation
+  // lands after the call returns, at the worker's next wait.
+  const out = await runSource(`
+fn spin(n: Int) -> Unit {
+  let mut k = 0
+  loop {
+    k = k + 1
+    if k == n { break }
+  }
+}
+fn slow_note(s: String) -> Unit {
+  spin(300000)
+  print(s)
+}
+task worker(t: Timer) -> Unit {
+  {
+    defer slow_note("cleanup finished")
+    print("body")
+  }
+  wait { t.Tick => print("not reached") }
+}
+task main() -> Unit {
+  let w = spawn worker(timer.start(100000, 0))
+  spin(20000)
+  print("cancelling")
+  w.cancel()
+  wait {
+    w.Done => print("done")
+    w.Error(e) => print(e.code)
+  }
+}`);
+  assert.deepEqual(out, ['body', 'cancelling', 'cleanup finished', 'Cancelled']);
+});
+
 test('task results, direct task calls and suspension inside a call', async () => {
   const out = await runSource(`
 task slow(n: Int) -> Int {

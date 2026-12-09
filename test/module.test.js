@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import { assemble, disassemble, encodeModule, decodeModule, compile, FormatError } from '../src/index.js';
 import { hex, runSource, check as checkBytes, VerifyError, LoadError } from './helpers.js';
 
-const MINIMAL = hex(`55 56 53 42 00 03  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00
-  04 06 01 00 01 00 00 00  05 04 01 02 00 42  06 01 00`);
-const asm = (body, meta = '') => `.module 0.3\n${meta}\n${body}\n.entry main`;
+const MINIMAL = hex(`55 56 53 42 00 04  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00
+  04 06 01 00 01 00 00 00  05 06 01 02 00 42 00 00  06 01 00`);
+const asm = (body, meta = '') => `.module 0.4\n${meta}\n${body}\n.entry main`;
 const check = (text) => checkBytes(encodeModule(assemble(text)));
 
 test('minimal module from the specification', () => {
@@ -24,15 +24,25 @@ test('hello assembly runs; INT -1 encodes as 03 7f', async () => {
   assert.equal(decodeModule(bytes).functions[0].code[0][1], -1n);
 });
 
+/** MINIMAL with another body section payload. */
+const withBody = (payload) => {
+  const body = hex(payload);
+  return Uint8Array.from([...MINIMAL.slice(0, 28), 0x05, body.length, ...body, ...MINIMAL.slice(MINIMAL.length - 3)]);
+};
+
 test('malformed binaries are rejected', () => {
   const mutate = (fn) => { const b = MINIMAL.slice(); return fn(b) ?? b; };
   const bad = [
     mutate((b) => { b[5] = 2; }),                                  // a 0.2 module
     mutate((b) => Uint8Array.from([...b, 0])),                     // trailing byte
-    mutate((b) => { b[b.length - 4] = 0x3f; }),                    // unknown opcode
+    mutate((b) => { b[b.length - 6] = 0x3f; }),                    // unknown opcode
     mutate((b) => b.slice(0, b.length - 3)),                       // missing entry section
     mutate((b) => { b[7] = 0x86; return Uint8Array.from([...b.slice(0, 8), 0x00, ...b.slice(8)]); }), // overlong length
     mutate((b) => { b[9] = 5; }),                                  // string length past the section
+    withBody('01 02 00 42 01 00 01 00 00'),                        // a cleanup handler inside its own range
+    withBody('01 02 00 42 01 00 01 02 00'),                        // a cleanup handler past the end
+    withBody('01 02 00 42 00 02 00 01 00 01'),                     // overlapping masked ranges
+    withBody('01 02 00 42 00 01 01 01'),                           // an empty masked range
   ];
   for (const b of bad) assert.throws(() => checkBytes(b), LoadError);
   for (const b of bad) assert.throws(() => decodeModule(b), FormatError); // the disassembler's reader agrees
@@ -86,9 +96,10 @@ test('hand-written bytecode: cases with fields, list access, comparisons, deferr
   NATIVE core.print
   RET
 .end
-.func task main [] -> 0 locals [["w",3],["h",3]]
+.func task main [] -> 0 locals [["w",3],["h",3],["d",3]]
   INT 99
-  DEFER_FN show
+  SET d
+guarded:
   INT 4
   CONST "a reference between two scalars does not separate them"
   INT 5
@@ -116,6 +127,12 @@ rect:
   CALL show
   DROP
 ${tail}
+unguarded:
+  GET d
+  CALL show
+  DROP
+  RESUME
+  .cleanup guarded unguarded unguarded
 .end`, '.type [17,"app.Shape",0,[["Dot",0,[]],["Rect",1,[3,3]]]]\n.type [22,3]\n' +
     '.import [0,"core.int.to_string",[3],4,1]\n.import [0,"core.print",[4],0,0]\n.import [0,"core.list.new",[3,3,3],7,1]');
   const out = await runSource(program(`  INT 2
@@ -134,12 +151,16 @@ ${tail}
   CONST "a"
   EQ_BYTES
   JFALSE bad
+  GET d
+  CALL show
+  DROP
   UNIT
   RET
 bad:
   CONST "bad"
   FAIL`));
-  // Rect(4, 5) arrives at its SWITCH target as two fields; the deferred call runs last.
+  // Rect(4, 5) arrives at its SWITCH target as two fields; the deferred call runs last,
+  // inline on the way out, or from the landing pad when a trap unwinds the frame.
   assert.deepEqual(out, ['20', '3', '30', '99']);
   await assert.rejects(runSource(program('  INT 3\n  LIST_AT\n  CALL show\n  RET')), (e) => e.code === 'IndexOutOfRange');
 });
@@ -297,9 +318,14 @@ test('verifier rejects invalid modules before execution', () => {
     'the same arm twice': asm(main(`${start} WAIT_EVENT t:0:done t:0:done\ndone:\n UNIT\n RET`, '[["t",6]]'), timer),
     'wait target expecting a field the kind lacks': asm(main(`${start} WAIT_EVENT t:0:done\ndone:\n DROP\n UNIT\n RET`, '[["t",6]]'), timer),
     'join with mismatched types': asm(main(' BOOL 1\n JFALSE b\n INT 1\n JMP j\nb:\n CONST "s"\nj:\n DROP\n UNIT\n RET')),
-    'suspending call from a deferred fn': asm(`.func fn helper [] -> 0 locals []\n CALL main\n RET\n.end\n${main(' DEFER_FN helper\n UNIT\n RET')}`),
-    'deferring a task': asm(`.func task t [] -> 0 locals []\n UNIT\n RET\n.end\n${main(' DEFER_FN t\n UNIT\n RET')}`),
-    'deferring an import that returns a value': asm(main(' INT 1\n INT 0\n DEFER_IMPORT 0\n UNIT\n RET'), timer),
+    'RESUME in ordinary code': asm(main(' RESUME')),
+    'a landing pad that returns': asm(main('a:\n UNIT\n DROP\n UNIT\n RET\npad:\n UNIT\n RET\n .cleanup a pad pad')),
+    'a landing pad that waits': asm(main(`${start}a:\n UNIT\n DROP\n UNIT\n RET\npad:\n WAIT_EVENT t:0:done\ndone:\n RESUME\n .cleanup a pad pad`, '[["t",6]]'), timer),
+    'a landing pad that spawns': asm(`.func task t [] -> 0 locals []\n UNIT\n RET\n.end\n${main('a:\n UNIT\n RET\npad:\n SPAWN t\n DROPR\n RESUME\n .cleanup a pad pad')}`),
+    'ordinary code joining a landing pad': asm(main('a:\n UNIT\n DROP\n JMP pad\npad:\n RESUME\n .cleanup a pad pad')),
+    'a landing pad reading a local set inside its range': asm(main('a:\n INT 1\n SET x\n UNIT\n RET\npad:\n GET x\n DROP\n RESUME\n .cleanup a pad pad', '[["x",3]]')),
+    'a landing pad with values on the stack at RESUME': asm(main('a:\n UNIT\n RET\npad:\n UNIT\n RESUME\n .cleanup a pad pad')),
+    'a wait in a masked range': asm(main(`${start}a:\n WAIT_EVENT t:0:done\ndone:\n UNIT\n RET\n .masked a done`, '[["t",6]]'), timer),
     'unreachable instruction': asm(main(' UNIT\n RET\n UNIT\n RET')),
     'stack underflow': asm(main(' DROP\n UNIT\n RET')),
     'RET with extra values': asm(main(' UNIT\n UNIT\n RET')),
