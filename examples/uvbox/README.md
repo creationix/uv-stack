@@ -102,7 +102,7 @@ x86_64 Linux (Ubuntu, Ryzen), runtime built ReleaseSafe and stripped, against th
 | | UVBox | BusyBox |
 |---|---|---|
 | Runtime, empty | 971,136 bytes (aarch64: 820,672) | |
-| 15-applet toolbox | 985,545 bytes | 2,190,672 bytes (≈400 applets) |
+| 15-applet toolbox | 985,545 bytes (aarch64: 835,082) | 2,190,672 bytes (≈400 applets) |
 | Applet modules | `true` 36 B, `echo` 471 B, `cat` 883 B, `wc` 1,113 B, `nc` 1,514 B, `timeout` 1,619 B, `tail` 2,118 B | |
 | Start, run and exit (`true`) | 0.6 ms | 0.3 ms |
 | `cat` 1 GiB file to /dev/null | 0.52 s, 5.7 MiB peak RSS | 0.02 s (sendfile), 1.3 MiB |
@@ -110,4 +110,4 @@ x86_64 Linux (Ubuntu, Ryzen), runtime built ReleaseSafe and stripped, against th
 | `wc -c` 1 GiB | 0.47 s, 5.9 MiB | 5.6 s, 1.3 MiB |
 | `nc` 1 GiB over loopback | client 6.0 MiB, server 6.3 MiB | |
 
-Peak memory does not grow with the input (64 MiB and 1 GiB copies peak at the same 6 MiB): every applet keeps at most one chunk in flight per direction. The test suite runs every applet packed and unpacked and compares their bytes and statuses, and also runs under the collector's stress mode.
+Peak memory does not grow with the input (64 MiB and 1 GiB copies peak at the same 6 MiB): every applet keeps at most one chunk in flight per direction. The aarch64 runtime passes the same suite, and the sandbox image's examples, under qemu-user on x86_64; it has not yet been timed on arm64 hardware. The test suite runs every applet packed and unpacked and compares their bytes and statuses, and also runs under the collector's stress mode.
