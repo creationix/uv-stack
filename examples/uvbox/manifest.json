@@ -1,0 +1,20 @@
+{
+  "name": "uvbox",
+  "applets": {
+    "basename": "applets/basename.uvs",
+    "cat": "applets/cat.uvs",
+    "dirname": "applets/dirname.uvs",
+    "echo": "applets/echo.uvs",
+    "false": "applets/false.uvs",
+    "head": "applets/head.uvs",
+    "nc": "applets/nc.uvs",
+    "pwd": "applets/pwd.uvs",
+    "sleep": "applets/sleep.uvs",
+    "tail": "applets/tail.uvs",
+    "tee": "applets/tee.uvs",
+    "timeout": "applets/timeout.uvs",
+    "true": "applets/true.uvs",
+    "watch": "applets/watch.uvs",
+    "wc": "applets/wc.uvs"
+  }
+}

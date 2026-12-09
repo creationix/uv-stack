@@ -1,0 +1,42 @@
+// dirname PATH: print PATH without its last component and the slashes
+// before it: "." when there is no directory part, "/" for the root.
+
+task main() -> Unit {
+  let given = args()
+  let path = match given.get(0) {
+    Some(p) => p.bytes()
+    None => usage()
+  }
+  if given.len() != 1 { usage() }
+  let dir = match trim_slashes(path).rfind(b"/") {
+    Some(i) => {
+      let parent = trim_slashes(path.slice(0, i))
+      if parent.is_empty() { b"/" } else { parent }
+    }
+    None => if !path.is_empty() && path.get(0) == Some(47) { b"/" } else { b"." }
+  }
+  print(text(dir))
+}
+
+/// `bytes` without its trailing slashes.
+fn trim_slashes(bytes: Bytes) -> Bytes {
+  let mut end = bytes.len()
+  loop {
+    if end == 0 || bytes.get(end - 1) != Some(47) { break } // '/'
+    end = end - 1
+  }
+  bytes.slice(0, end)
+}
+
+/// Paths come from UTF-8 arguments, and splitting at "/" keeps them UTF-8.
+fn text(bytes: Bytes) -> String {
+  match String.from_utf8(bytes) {
+    Some(s) => s
+    None => ""
+  }
+}
+
+fn usage() -> Never {
+  eprint("usage: dirname PATH")
+  exit(2)
+}

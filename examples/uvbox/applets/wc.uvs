@@ -1,0 +1,61 @@
+// wc [-l] [-c] [FILE]: count newlines (-l) and/or bytes (-c) in FILE or
+// standard input. The counts are printed in that order, then the file name
+// if one was given. At least one of -l and -c is required: word and
+// character counts are not implemented.
+
+task main() -> Unit {
+  let mut lines = false
+  let mut bytes = false
+  let mut path = "-"
+  let mut named = false
+  for arg in args() {
+    if arg == "-l" { lines = true }
+    else if arg == "-c" { bytes = true }
+    else if arg == "-lc" || arg == "-cl" { lines = true; bytes = true }
+    else if !named && !is_option(arg) { path = arg; named = true }
+    else { usage() }
+  }
+  if !lines && !bytes { usage() }
+
+  let input = open_input(path)
+  defer input.close()
+  let mut newlines = 0
+  let mut total = 0
+  loop {
+    let reading = input.read()
+    wait {
+      reading.Data(chunk) => {
+        total = total + chunk.len()
+        if lines { newlines = newlines + chunk.count(10) }
+      }
+      reading.Eof => break
+      reading.Error(err) => fail(path, err)
+    }
+  }
+  let counts = if lines && bytes { "\(newlines) \(total)" } else if lines { "\(newlines)" } else { "\(total)" }
+  print(if named { "\(counts) \(path)" } else { counts })
+}
+
+fn is_option(arg: String) -> Bool {
+  arg != "-" && arg.bytes().get(0) == Some(45) // '-'
+}
+
+fn usage() -> Never {
+  eprint("usage: wc [-l] [-c] [FILE]")
+  exit(2)
+}
+
+fn fail(path: String, err: Error) -> Never {
+  eprint("wc: \(path): \(err.message)")
+  exit(1)
+}
+
+/// Standard input for "-", otherwise the named file as a stream.
+task open_input(path: String) -> ReadStream {
+  if path == "-" { return io.stdin() }
+  let opening = fs.open(path, Read)
+  wait {
+    opening.Opened(file) => file.reader()
+    opening.Error(err) => fail(path, err)
+  }
+}

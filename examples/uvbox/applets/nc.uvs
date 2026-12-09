@@ -1,0 +1,117 @@
+// nc HOST PORT    connect to HOST (a name or a numeric address) on PORT
+// nc -l PORT      listen on every IPv4 address and accept one connection
+//
+// Then copy standard input to the connection and the connection to standard
+// output, at the same time. End of input half-closes the connection, and the
+// peer's remaining output still arrives. When the peer closes its side, nc
+// stops reading input and exits. One chunk at a time is in flight in each
+// direction, so a slow side slows the other rather than growing memory.
+// Status 1 if the connection could not be made or failed.
+
+task main() -> Unit {
+  let given = args()
+  if given.len() != 2 { usage() }
+  let first = match given.get(0) {
+    Some(a) => a
+    None => usage()
+  }
+  let conn = if first == "-l" { accept(port(given.get(1))) } else { connect(first, port(given.get(1))) }
+  defer conn.close()
+
+  let sending = spawn send(io.stdin(), conn)
+  receive(conn, io.stdout())
+  sending.cancel()
+}
+
+/// Standard input to the connection; then half-close it.
+task send(input: ReadStream, conn: TcpStream) -> Unit {
+  loop {
+    let reading = input.read()
+    let chunk = wait {
+      reading.Data(bytes) => bytes
+      reading.Eof => break
+      reading.Error(err) => fail("standard input", err)
+    }
+    let writing = conn.write(chunk)
+    wait {
+      writing.Done => {}
+      writing.Error(err) => fail("send", err)
+    }
+  }
+  let closing = conn.shutdown()
+  wait {
+    closing.Done => {}
+    closing.Error(err) => fail("shutdown", err)
+  }
+}
+
+/// The connection to standard output, until the peer closes it.
+task receive(conn: TcpStream, out: WriteStream) -> Unit {
+  loop {
+    let reading = conn.read()
+    let chunk = wait {
+      reading.Data(bytes) => bytes
+      reading.Eof => return
+      reading.Error(err) => fail("receive", err)
+    }
+    let writing = out.write(chunk)
+    wait {
+      writing.Done => {}
+      writing.Error(err) => {
+        if err.code == "EPIPE" { exit(141) }
+        fail("standard output", err)
+      }
+    }
+  }
+}
+
+/// Try each address HOST resolves to, in order.
+task connect(host: String, port: Int) -> TcpStream {
+  let resolving = dns.resolve(host, port)
+  let addresses = wait {
+    resolving.Done(list) => list
+    resolving.Error(err) => fail(host, err)
+  }
+  let mut last = "no addresses"
+  for address in addresses {
+    let connecting = tcp.connect(address)
+    wait {
+      connecting.Done(conn) => return conn
+      connecting.Error(err) => { last = err.message }
+    }
+  }
+  eprint("nc: \(host): \(last)")
+  exit(1)
+}
+
+task accept(port: Int) -> TcpStream {
+  let listener = tcp.listen("0.0.0.0", port)
+  defer listener.close()
+  loop {
+    wait {
+      listener.Ready(_) => {}
+      listener.Connection(conn) => return conn
+      listener.Error(err) => fail("listen", err)
+    }
+  }
+}
+
+fn port(text: Option<String>) -> Int {
+  match text {
+    Some(t) => match Int.parse(t) {
+      Some(n) => if n > 0 && n < 65536 { n } else { usage() }
+      None => usage()
+    }
+    None => usage()
+  }
+}
+
+fn fail(what: String, err: Error) -> Never {
+  eprint("nc: \(what): \(err.message)")
+  exit(1)
+}
+
+fn usage() -> Never {
+  eprint("usage: nc HOST PORT | nc -l PORT")
+  exit(2)
+}

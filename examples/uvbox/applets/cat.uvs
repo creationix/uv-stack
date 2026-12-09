@@ -1,0 +1,63 @@
+// cat [FILE...]: copy each FILE to standard output in order, byte for byte.
+// With no FILE, or for "-", copy standard input. A file that cannot be read
+// is reported and skipped, and the status is then 1.
+//
+// One chunk is in flight at a time: a slow reader downstream slows the copy
+// rather than growing memory.
+
+/// Copy `input` to `out` until EOF. False if reading failed (reported here);
+/// a failed write ends the program, since nothing further can be delivered.
+task copy(name: String, input: ReadStream, out: WriteStream) -> Bool {
+  loop {
+    let reading = input.read()
+    let chunk = wait {
+      reading.Data(bytes) => bytes
+      reading.Eof => return true
+      reading.Error(err) => {
+        eprint("cat: \(name): \(err.message)")
+        return false
+      }
+    }
+    let writing = out.write(chunk)
+    wait {
+      writing.Done => {}
+      writing.Error(err) => write_failed(err)
+    }
+  }
+}
+
+/// Downstream is gone or broken. EPIPE ends quietly, like the default SIGPIPE.
+fn write_failed(err: Error) -> Unit {
+  if err.code == "EPIPE" { exit(141) }
+  eprint("cat: write error: \(err.message)")
+  exit(1)
+}
+
+/// Copy one named file; it is closed before the next is opened.
+task copy_file(path: String, out: WriteStream) -> Bool {
+  let opening = fs.open(path, Read)
+  let file = wait {
+    opening.Opened(file) => file
+    opening.Error(err) => {
+      eprint("cat: \(path): \(err.message)")
+      return false
+    }
+  }
+  defer file.close()
+  copy(path, file.reader(), out)
+}
+
+task main() -> Unit {
+  let out = io.stdout()
+  let mut paths = args()
+  if paths.len() == 0 { paths = ["-"] }
+  let mut ok = true
+  for path in paths {
+    if path == "-" {
+      if !copy("standard input", io.stdin(), out) { ok = false }
+      continue
+    }
+    if !copy_file(path, out) { ok = false }
+  }
+  if !ok { exit(1) }
+}

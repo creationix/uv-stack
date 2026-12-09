@@ -1,0 +1,4 @@
+// false: do nothing, unsuccessfully.
+task main() -> Unit {
+  exit(1)
+}

@@ -1,6 +1,6 @@
 // Source compiler: type checking and lowering to a UVSB module.
 import * as T from '../types.js';
-import { TAG } from '../module.js';
+import { TAG, toHex } from '../module.js';
 import { CATALOG, SOURCE_NAMES, STD_TYPES, eventsFor, paramsOf, purityOf } from '../std.js';
 import { parse } from './parser.js';
 import { CompileError } from './lexer.js';
@@ -11,8 +11,8 @@ const INT_MIN = -(2n ** 63n), INT_MAX = 2n ** 63n - 1n;
 const DECODE_ERROR = STD_TYPES.get('core.DecodeError');
 const PRIM_NAMES = { Unit, Bool, Byte, Int, String: Str, Bytes };
 const NAMESPACES = { tcp: 'tcp', udp: 'udp', timer: 'timer', endpoint: 'endpoint', fs: 'fs', process: 'process', stream: 'stream', handle: 'handle', source: 'source', byte: 'core.byte' };
-const BUILTIN_FNS = { print: 'core.print', log: 'core.log', args: 'core.args' };
-const HANDLE_FAMILY = { 'uv.TcpStream': 'stream', 'uv.ReadStream': 'stream', 'uv.WriteStream': 'stream', 'uv.UdpSocket': 'udp', 'uv.Timer': 'timer', 'uv.Child': 'process', 'uv.File': 'fs' };
+const BUILTIN_FNS = { print: 'core.print', log: 'core.log', args: 'core.args', exit: 'core.exit', eprint: 'core.eprint', program_name: 'core.program_name' };
+const HANDLE_FAMILY = { 'uv.TcpStream': 'stream', 'uv.ReadStream': 'stream', 'uv.WriteStream': 'stream', 'uv.UdpSocket': 'udp', 'uv.Timer': 'timer', 'uv.Child': 'process', 'uv.File': 'fs', 'uv.Signal': 'signal' };
 const VALUE_METHODS = { String: 'core.string', Bytes: 'core.bytes', Byte: 'core.byte', List: 'core.list', Map: 'core.map', Set: 'core.set' };
 const TAG_OF = { Option: TAG.OPTION, Result: TAG.RESULT, List: TAG.LIST, Map: TAG.MAP, Set: TAG.SET, Task: TAG.TASK, Source: TAG.SOURCE };
 const PURE_PUSH = new Set(['UNIT', 'BOOL', 'BYTE', 'INT', 'STRING', 'BYTES', 'GET', 'DUP', 'GETR', 'DUPR']);
@@ -110,7 +110,11 @@ class Compiler {
     for (const [name, r] of this.routines) this.b.fnIndex.set(name, r.index);
     for (const r of this.routines.values()) {
       r.params = r.decl.params.map((p) => this.type(p.type));
-      r.ret = this.type(r.decl.ret);
+      // `-> Never` marks a routine that cannot complete (it exits, traps or
+      // loops forever). In bytecode it returns Unit; its callers treat the
+      // call as an unconditional transfer.
+      r.never = r.decl.ret.k !== 'pair' && r.decl.ret.name === 'Never' && !r.decl.ret.args.length;
+      r.ret = r.never ? Unit : this.type(r.decl.ret);
     }
     for (const name of this.typeDecls.keys()) this.userType(name);
     this.markPure();
@@ -257,7 +261,8 @@ class FnGen {
   generate() {
     const { decl, params, ret, mode } = this.r;
     decl.params.forEach((p, i) => this.declare(p.name, params[i], false, p));
-    const t = this.expr(decl.body, ret);
+    const t = this.expr(decl.body, this.r.never ? undefined : ret);
+    if (this.r.never && t !== Never) fail(`${decl.name} is declared -> Never but its body can complete`, decl.body);
     if (t !== Never) { this.must(t, ret, decl.body, 'function body'); this.ret(); }
     for (const ins of this.code) {
       const at = (L) => L.pos;
@@ -450,6 +455,9 @@ class FnGen {
       case 'defer': {
         this.impure(n, 'defer');
         if (n.call.k !== 'call') fail('defer needs a call', n);
+        // Deferred calls run when the routine returns, so one registered per
+        // iteration would pile up for the life of the loop.
+        if (this.loops.length) fail('defer inside a loop runs only when the routine returns; move the loop body into its own fn or task', n);
         this.call(n.call, undefined, true);
         break;
       }
@@ -531,6 +539,7 @@ class FnGen {
         return ty;
       }
       case 'return': {
+        if (this.r.never) fail(`${this.r.decl.name} is declared -> Never and cannot return`, n);
         if (n.value) this.must(this.expr(n.value, this.r.ret), this.r.ret, n.value, 'returned value');
         else { if (this.r.ret !== Unit) fail(`a bare return needs the function to return Unit, not ${this.r.ret.sig}`, n); this.op(['UNIT'], 1); }
         this.ret();
@@ -737,7 +746,7 @@ class FnGen {
         if (litTy !== ty) fail(`this literal does not match ${ty.sig}`, p);
         if (ty === Byte && (p.v < 0n || p.v > 255n)) fail(`${p.v} does not fit in a Byte`, p);
         if (ty === Bool) return { id: String(p.v), args: [] };
-        return { id: `lit:${p.lit === 'bytes' ? Buffer.from(p.v).toString('hex') : p.v}`, args: [] };
+        return { id: `lit:${p.lit === 'bytes' ? toHex(p.v) : p.v}`, args: [] };
       }
       case 'case': {
         const cases = T.casesOf(ty) ?? fail(`${ty.sig} has no cases to match`, p);
@@ -955,8 +964,21 @@ class FnGen {
           const saved = routine.task ? this.spill(routine.params.length) : [];
           this.op(['CALL', routine.index], 1 - routine.params.length, routine.ret);
           this.unspill(saved, routine.ret);
+          if (routine.never) {
+            this.drop(Unit);
+            this.trap(`${callee.name} returned`); // unreachable: tells the verifier
+            return Never;
+          }
         }
         return routine.ret;
+      }
+      if (callee.name === 'exit' && !defer) {
+        // exit(status) never returns: the VM unwinds the task inside the call.
+        // The FAIL after it is unreachable and tells the verifier so.
+        this.importCall('core.exit', n.args, Unit, n);
+        this.drop(Unit);
+        this.trap('exit returned');
+        return Never;
       }
       if (BUILTIN_FNS[callee.name]) return this.importCall(BUILTIN_FNS[callee.name], n.args, exp, n, null, defer);
       noDefer('a constructor');
@@ -1015,8 +1037,10 @@ class FnGen {
       this.op(['REFINE', this.b.tid(ty)], 0, res);
       return res;
     }
-    if (ty === Bytes && name === 'concat') return this.importCall('core.bytes.concat', n.args, exp, n);
-    if (ty === Str && name === 'from_utf8') return this.importCall('core.string.from_utf8', n.args, exp, n);
+    // Type operations on built-in scalars and text, e.g. String.join(parts, sep), Int.parse(s).
+    const key = VALUE_METHODS[ty.k] && `${VALUE_METHODS[ty.k]}.${name}`;
+    const typeKey = ty === Int ? `core.int.${name}` : key;
+    if (typeKey && this.c.catalog.some((e) => e.key === typeKey)) return this.importCall(typeKey, n.args, exp, n);
     return fail(`${ty.sig} has no operation ${name}`, n);
   }
 

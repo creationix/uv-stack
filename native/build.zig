@@ -5,9 +5,10 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const os = target.result.os.tag;
+    const strip = b.option(bool, "strip", "Omit debug information (for distributed runtimes)") orelse false;
 
     const uv_dep = b.dependency("libuv", .{});
-    const uv_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    const uv_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .strip = strip });
     uv_mod.addIncludePath(uv_dep.path("include"));
     uv_mod.addIncludePath(uv_dep.path("src"));
 
@@ -39,6 +40,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .strip = strip,
         .imports = &.{.{ .name = "uv", .module = uv_h.createModule() }},
     });
     root.linkLibrary(uv_lib);

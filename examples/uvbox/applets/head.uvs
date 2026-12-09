@@ -1,0 +1,94 @@
+// head [-c N | -n N] [FILE]: copy the first N bytes (-c) or lines (-n) of
+// FILE or standard input to standard output. The default is -n 10. N may be
+// zero. Reading stops as soon as N is reached, so `head` on an endless
+// stream finishes.
+
+task main() -> Unit {
+  let given = args()
+  let mut by_lines = true
+  let mut limit = 10
+  let mut path = "-"
+  let mut i = 0
+  loop {
+    let arg = match given.get(i) {
+      Some(a) => a
+      None => break
+    }
+    if arg == "-c" || arg == "-n" {
+      by_lines = arg == "-n"
+      limit = match given.get(i + 1) {
+        Some(text) => match Int.parse(text) {
+          Some(n) => if n >= 0 { n } else { usage() }
+          None => usage()
+        }
+        None => usage()
+      }
+      i = i + 2
+    } else if arg != "-" && arg.bytes().get(0) == Some(45) {
+      usage()
+    } else if i == given.len() - 1 {
+      path = arg
+      i = i + 1
+    } else {
+      usage()
+    }
+  }
+
+  let input = open_input(path)
+  defer input.close()
+  let out = io.stdout()
+  let mut left = limit // bytes or lines still to copy
+  loop {
+    if left == 0 { break }
+    let reading = input.read()
+    let chunk = wait {
+      reading.Data(bytes) => bytes
+      reading.Eof => break
+      reading.Error(err) => fail(path, err)
+    }
+    // How much of this chunk to keep.
+    let mut keep = chunk.len()
+    if by_lines {
+      let mut at = 0
+      loop {
+        if left == 0 { keep = at; break }
+        match chunk.find(b"\n", at) {
+          Some(nl) => { at = nl + 1; left = left - 1 }
+          None => break
+        }
+      }
+    } else if keep >= left {
+      keep = left
+      left = 0
+    } else {
+      left = left - keep
+    }
+    let writing = out.write(chunk.slice(0, keep))
+    wait {
+      writing.Done => {}
+      writing.Error(err) => {
+        if err.code == "EPIPE" { exit(141) }
+        fail("standard output", err)
+      }
+    }
+  }
+}
+
+fn usage() -> Never {
+  eprint("usage: head [-c N | -n N] [FILE]")
+  exit(2)
+}
+
+fn fail(name: String, err: Error) -> Never {
+  eprint("head: \(name): \(err.message)")
+  exit(1)
+}
+
+task open_input(path: String) -> ReadStream {
+  if path == "-" { return io.stdin() }
+  let opening = fs.open(path, Read)
+  wait {
+    opening.Opened(file) => file.reader()
+    opening.Error(err) => fail(path, err)
+  }
+}

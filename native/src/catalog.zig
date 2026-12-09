@@ -1,12 +1,13 @@
 //! Reserved standard declarations: nominal types, event sets and the
-//! signatures of the import catalog. src/std.js is the compiler's copy.
+//! signatures of the import catalog, read from catalog.txt, which the
+//! compiler shares (src/catalog-data.js is generated from it).
 const std = @import("std");
 const util = @import("util.zig");
 const types = @import("types.zig");
 const Ty = types.Ty;
 const Store = types.Store;
 
-pub const decode_errors = [_][]const u8{ "PacketTooLarge", "UnexpectedEnd", "InvalidVarint", "InvalidTag", "LimitExceeded", "InvalidUtf8", "InvalidValue", "TrailingBytes", "InvalidJson", "JsonShape", "InvalidBase64" };
+pub const text = @embedFile("catalog.txt");
 
 /// An event kind is the ordinal of a case in its source's event set. These
 /// name the ordinals the host publishes; `Catalog.init` checks them against
@@ -45,6 +46,11 @@ pub const K = struct {
     pub const input_error = 1;
     pub const release_done = 0;
     pub const release_error = 1;
+    pub const signal_received = 0;
+    pub const resolve_done = 0;
+    pub const resolve_error = 1;
+    pub const stat_done = 0;
+    pub const stat_error = 1;
     pub const task_done = 0;
     pub const task_error = 1;
 };
@@ -80,6 +86,17 @@ pub const NativeOp = enum {
     set_is_empty,
     set_values,
     equal,
+    exit,
+    eprint,
+    list_slice,
+    program_name,
+    string_join,
+    int_parse,
+    bytes_get,
+    bytes_slice,
+    bytes_find,
+    bytes_rfind,
+    bytes_count,
     handle_close,
     handle_released,
     source_dispose,
@@ -101,11 +118,22 @@ pub const NativeOp = enum {
     fs_read,
     fs_write_all,
     fs_close,
+    fs_reader,
+    fs_writer,
     process_spawn,
     process_kill,
     process_stdout,
     process_stderr,
     process_end_input,
+    process_cwd,
+    io_stdin,
+    io_stdout,
+    io_stderr,
+    process_spawn_inherit,
+    process_signal_number,
+    signal_watch,
+    dns_resolve,
+    fs_stat,
 };
 
 pub const ImportDef = struct {
@@ -121,11 +149,27 @@ pub const ImportDef = struct {
 
 pub const Resolved = struct { def: *const ImportDef, binds: types.Binds };
 
-const handle_names = [_][]const u8{ "uv.ReadStream", "uv.WriteStream", "uv.TcpStream", "uv.File", "uv.Timer", "uv.Child", "uv.TcpListener", "uv.UdpSocket" };
-
-const core_error = "core.Error";
-
 const HandleEvents = struct { handle: *const Ty, set: *const Ty };
+
+/// Split `s` at `sep` where it is not nested in <> or ().
+fn splitTop(s: []const u8, sep: u8) util.Vec([]const u8) {
+    var out: util.Vec([]const u8) = .{};
+    var depth: usize = 0;
+    var from: usize = 0;
+    for (s, 0..) |ch, i| switch (ch) {
+        '<', '(' => depth += 1,
+        ')' => depth -= 1,
+        '>' => if (i == 0 or s[i - 1] != '-') {
+            depth -= 1;
+        }, // not the arrow of `->`
+        else => if (ch == sep and depth == 0) {
+            if (i > from) out.push(s[from..i]);
+            from = i + 1;
+        },
+    };
+    if (s.len > from) out.push(s[from..]);
+    return out;
+}
 
 pub const Catalog = struct {
     store: *Store,
@@ -138,77 +182,23 @@ pub const Catalog = struct {
 
     pub fn init(store: *Store) Catalog {
         var c: Catalog = .{ .store = store };
-        c.defineTypes();
-        c.defineEvents();
-        c.defineImports();
-        return c;
-    }
-
-    // ------------------------------------------------------------ types
-
-    fn record(c: *Catalog, key: []const u8, fields: []const [2][]const u8) *const Ty {
-        const names = util.alloc([]const u8, fields.len);
-        const items = util.alloc(*const Ty, fields.len);
-        for (fields, 0..) |f, i| {
-            names[i] = f[0];
-            items[i] = c.store.parse(f[1]);
+        // Handles first: event sets and handles refer to each other.
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "handle ")) continue;
+            var w = splitTop(line, ' ');
+            if (w.len() >= 2 and std.mem.eql(u8, w.slice()[0], "handle")) _ = store.nominal(.{ .kind = .handle, .sig = w.slice()[1] }).?;
+            w.deinit();
         }
-        return c.store.nominal(.{ .kind = .record, .sig = key, .names = names, .items = items }).?;
-    }
-    /// `cases` pairs a case name with its single field signature ("" for none).
-    fn enumeration(c: *Catalog, key: []const u8, cases: []const [2][]const u8) *const Ty {
-        const out = util.alloc(types.Case, cases.len);
-        for (cases, 0..) |cs, i| {
-            const fields: []const *const Ty = if (cs[1].len == 0) &.{} else util.dupe(*const Ty, &.{c.store.parse(cs[1])});
-            out[i] = .{ .name = cs[0], .tag = @intCast(i), .fields = fields };
+        lines.reset();
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            c.define(line);
         }
-        return c.store.nominal(.{ .kind = .enumeration, .sig = key, .cases = out }).?;
-    }
-
-    fn defineTypes(c: *Catalog) void {
-        var errs: [decode_errors.len][2][]const u8 = undefined;
-        for (decode_errors, 0..) |name, i| errs[i] = .{ name, "" };
-        c.decode_error_t = c.enumeration("core.DecodeError", &errs);
-        c.error_t = c.record(core_error, &.{ .{ "code", "String" }, .{ "message", "String" }, .{ "native", "Option<Int>" } });
-        c.store.error_t = c.error_t; // Task<T> event sets need it
-        _ = c.enumeration("uv.IpFamily", &.{ .{ "V4", "" }, .{ "V6", "" } });
-        c.endpoint_t = c.record("uv.Endpoint", &.{ .{ "family", "uv.IpFamily" }, .{ "address", "Bytes" }, .{ "port", "Int" }, .{ "scope_id", "Int" } });
-        _ = c.record("uv.Datagram", &.{ .{ "from", "uv.Endpoint" }, .{ "bytes", "Bytes" }, .{ "truncated", "Bool" } });
-        _ = c.enumeration("uv.ExitStatus", &.{ .{ "Exited", "Int" }, .{ "Signaled", "String" } });
-        _ = c.enumeration("uv.OpenMode", &.{ .{ "Read", "" }, .{ "CreateTruncate", "" }, .{ "CreateAppend", "" } });
-        for (handle_names) |name| _ = c.store.nominal(.{ .kind = .handle, .sig = name }).?;
-    }
-
-    // ------------------------------------------------------- event sets
-
-    /// Define the enum `uv.<name>`; `kinds` pairs a case name with its field signature ("" for none).
-    fn eventSet(c: *Catalog, comptime name: []const u8, kinds: []const [2][]const u8) *const Ty {
-        return c.enumeration("uv." ++ name, kinds);
-    }
-    fn handleEvents(c: *Catalog, handle: []const u8, set: *const Ty) void {
-        c.handle_events.push(.{ .handle = c.store.parse(handle), .set = set });
-    }
-
-    fn defineEvents(c: *Catalog) void {
-        const E = core_error;
-        const done_or_error: []const [2][]const u8 = &.{ .{ "Done", "" }, .{ "Error", E } };
-        c.handleEvents("uv.Timer", c.eventSet("TimerEvent", &.{.{ "Tick", "" }}));
-        c.handleEvents("uv.TcpListener", c.eventSet("ListenerEvent", &.{ .{ "Ready", "Int" }, .{ "Connection", "uv.TcpStream" }, .{ "Error", E } }));
-        c.handleEvents("uv.UdpSocket", c.eventSet("UdpEvent", &.{ .{ "Datagram", "uv.Datagram" }, .{ "Overflow", "Int" }, .{ "Error", E } }));
-        c.handleEvents("uv.Child", c.eventSet("ProcessEvent", &.{ .{ "Exit", "uv.ExitStatus" }, .{ "Error", E } }));
-        // Request event sets, used as Source<E>.
-        _ = c.eventSet("ConnectEvent", &.{ .{ "Done", "uv.TcpStream" }, .{ "Error", E } });
-        _ = c.eventSet("ReadEvent", &.{ .{ "Data", "Bytes" }, .{ "Eof", "" }, .{ "Error", E } });
-        _ = c.eventSet("WriteEvent", done_or_error);
-        _ = c.eventSet("ShutdownEvent", done_or_error);
-        _ = c.eventSet("SendEvent", done_or_error);
-        _ = c.eventSet("OpenEvent", &.{ .{ "Opened", "uv.File" }, .{ "Error", E } });
-        _ = c.eventSet("FileReadEvent", &.{ .{ "Data", "Bytes" }, .{ "Eof", "" }, .{ "Error", E } });
-        _ = c.eventSet("FileWriteEvent", &.{ .{ "Written", "Int" }, .{ "Error", E } });
-        _ = c.eventSet("FileCloseEvent", &.{ .{ "Closed", "" }, .{ "Error", E } });
-        _ = c.eventSet("InputEvent", &.{ .{ "Finished", "" }, .{ "Error", E } });
-        _ = c.eventSet("ReleaseEvent", done_or_error);
-
+        c.error_t = store.find("core.Error").?;
+        c.decode_error_t = store.find("core.DecodeError").?;
+        c.endpoint_t = store.find("uv.Endpoint").?;
         // The host publishes by ordinal; make sure the names in K still mean these cases.
         const checks = .{
             .{ "uv.ListenerEvent", "Connection", K.listener_connection }, .{ "uv.ListenerEvent", "Error", K.listener_error },
@@ -217,7 +207,53 @@ pub const Catalog = struct {
             .{ "uv.ReadEvent", "Error", K.stream_error },                 .{ "uv.FileReadEvent", "Eof", K.fs_eof },
             .{ "uv.FileReadEvent", "Error", K.fs_read_error },            .{ "uv.OpenEvent", "Error", K.fs_open_error },
         };
-        inline for (checks) |row| std.debug.assert(std.mem.eql(u8, c.store.find(row[0]).?.cases[row[2]].name, row[1]));
+        inline for (checks) |row| std.debug.assert(std.mem.eql(u8, store.find(row[0]).?.cases[row[2]].name, row[1]));
+        return c;
+    }
+
+    fn define(c: *Catalog, line: []const u8) void {
+        var words = splitTop(line, ' ');
+        defer words.deinit();
+        const w = words.slice();
+        const what = w[0];
+        if (std.mem.eql(u8, what, "enum")) {
+            const cases = util.alloc(types.Case, w.len - 2);
+            for (w[2..], cases, 0..) |cs, *out, i| {
+                const open = std.mem.indexOfScalar(u8, cs, '(');
+                const fields: []const *const Ty = if (open) |o| util.dupe(*const Ty, &.{c.store.parse(cs[o + 1 .. cs.len - 1])}) else &.{};
+                out.* = .{ .name = cs[0 .. open orelse cs.len], .tag = @intCast(i), .fields = fields };
+            }
+            _ = c.store.nominal(.{ .kind = .enumeration, .sig = w[1], .cases = cases }).?;
+        } else if (std.mem.eql(u8, what, "record")) {
+            const names = util.alloc([]const u8, w.len - 2);
+            const items = util.alloc(*const Ty, w.len - 2);
+            for (w[2..], names, items) |f, *name, *item| {
+                const colon = std.mem.indexOfScalar(u8, f, ':').?;
+                name.* = f[0..colon];
+                item.* = c.store.parse(f[colon + 1 ..]);
+            }
+            const ty = c.store.nominal(.{ .kind = .record, .sig = w[1], .names = names, .items = items }).?;
+            if (std.mem.eql(u8, w[1], "core.Error")) c.store.error_t = ty; // Task<T> event sets need it
+        } else if (std.mem.eql(u8, what, "handle")) {
+            if (w.len == 3) c.handle_events.push(.{ .handle = c.store.find(w[1]).?, .set = c.store.find(w[2]).? });
+        } else if (std.mem.eql(u8, what, "import")) {
+            // import core|uv [pure] KEY(P,...) -> R = op
+            const kind: u8 = if (std.mem.eql(u8, w[1], "core")) 0 else 1;
+            const pure = std.mem.eql(u8, w[2], "pure");
+            const sig = w[if (pure) 3 else 2];
+            const open = std.mem.indexOfScalar(u8, sig, '(').?;
+            var params = splitTop(sig[open + 1 .. sig.len - 1], ',');
+            defer params.deinit();
+            var variadic = false;
+            const pats = util.alloc(*const Ty, params.len());
+            for (params.slice(), pats) |p, *pat| {
+                const vararg = std.mem.endsWith(u8, p, "...");
+                variadic = variadic or vararg;
+                pat.* = c.store.parse(if (vararg) p[0 .. p.len - 3] else p);
+            }
+            const op = std.meta.stringToEnum(NativeOp, w[w.len - 1]) orelse std.debug.panic("catalog: unknown op {s}", .{w[w.len - 1]});
+            c.imports.push(.{ .op = op, .kind = kind, .key = sig[0..open], .params = pats, .result = c.store.parse(w[w.len - 3]), .pure = pure, .variadic = variadic });
+        } else std.debug.panic("catalog: bad line {s}", .{line});
     }
 
     /// The event kinds a value of type `owner` can publish, or null if it is not a source.
@@ -231,86 +267,6 @@ pub const Catalog = struct {
             },
             else => return null,
         }
-    }
-
-    // ---------------------------------------------------------- imports
-
-    fn imp(c: *Catalog, op: NativeOp, kind: u8, key: []const u8, params: []const []const u8, result: []const u8, pure: bool) void {
-        const pats = util.alloc(*const Ty, params.len);
-        for (params, 0..) |p, i| pats[i] = c.store.parse(p);
-        c.imports.push(.{ .op = op, .kind = kind, .key = key, .params = pats, .result = c.store.parse(result), .pure = pure });
-    }
-    fn core(c: *Catalog, op: NativeOp, comptime name: []const u8, params: []const []const u8, result: []const u8, pure: bool) void {
-        c.imp(op, 0, "core." ++ name, params, result, pure);
-    }
-    fn uv(c: *Catalog, op: NativeOp, key: []const u8, params: []const []const u8, result: []const u8) void {
-        c.imp(op, 1, key, params, result, false);
-    }
-
-    fn defineImports(c: *Catalog) void {
-        const E = core_error;
-        c.core(.print, "print", &.{"String"}, "Unit", false);
-        c.core(.log, "log", &.{E}, "Unit", false);
-        c.core(.args, "args", &.{}, "List<String>", false);
-        c.core(.string_bytes, "string.bytes", &.{"String"}, "Bytes", true);
-        c.core(.string_is_empty, "string.is_empty", &.{"String"}, "Bool", true);
-        c.core(.string_concat, "string.concat", &.{ "String", "String" }, "String", true);
-        c.core(.string_from_utf8, "string.from_utf8", &.{"Bytes"}, "Option<String>", true);
-        c.core(.bytes_len, "bytes.len", &.{"Bytes"}, "Int", true);
-        c.core(.bytes_is_empty, "bytes.is_empty", &.{"Bytes"}, "Bool", true);
-        c.core(.bytes_contains, "bytes.contains", &.{ "Bytes", "Byte" }, "Bool", true);
-        c.core(.bytes_to_list, "bytes.to_list", &.{"Bytes"}, "List<Byte>", true);
-        c.core(.bytes_split_once_byte, "bytes.split_once_byte", &.{ "Bytes", "Byte" }, "Option<(Bytes,Bytes)>", true);
-        c.core(.bytes_concat, "bytes.concat", &.{"List<Bytes>"}, "Bytes", true);
-        c.core(.byte_is_ascii_alnum, "byte.is_ascii_alnum", &.{"Byte"}, "Bool", true);
-        c.core(.byte_to_int, "byte.to_int", &.{"Byte"}, "Int", true);
-        c.core(.byte_to_string, "byte.to_string", &.{"Byte"}, "String", true);
-        c.core(.int_to_string, "int.to_string", &.{"Int"}, "String", true);
-        c.core(.bool_to_string, "bool.to_string", &.{"Bool"}, "String", true);
-        c.core(.list_get, "list.get", &.{ "List<$T>", "Int" }, "Option<$T>", true);
-        c.core(.list_new, "list.new", &.{"$T"}, "List<$T>", true);
-        c.imports.list.items[c.imports.len() - 1].variadic = true;
-        c.core(.map_new, "map.new", &.{}, "Map<$K,$V>", false);
-        c.core(.map_get, "map.get", &.{ "Map<$K,$V>", "$K" }, "Option<$V>", false);
-        c.core(.map_set, "map.set", &.{ "Map<$K,$V>", "$K", "$V" }, "Unit", false);
-        c.core(.map_remove, "map.remove", &.{ "Map<$K,$V>", "$K" }, "Unit", false);
-        c.core(.set_new, "set.new", &.{}, "Set<$T>", false);
-        c.core(.set_insert, "set.insert", &.{ "Set<$T>", "$T" }, "Unit", false);
-        c.core(.set_remove, "set.remove", &.{ "Set<$T>", "$T" }, "Unit", false);
-        c.core(.set_is_empty, "set.is_empty", &.{"Set<$T>"}, "Bool", false);
-        c.core(.set_values, "set.values", &.{"Set<$T>"}, "List<$T>", false);
-        c.core(.equal, "equal", &.{ "$T", "$T" }, "Bool", true);
-
-        for (handle_names) |h| {
-            c.uv(.handle_close, "handle.close", &.{h}, "Unit");
-            c.uv(.handle_released, "handle.released", &.{h}, "Source<uv.ReleaseEvent>");
-        }
-        c.uv(.source_dispose, "source.dispose", &.{"Source<$E>"}, "Unit");
-        c.uv(.timer_start, "timer.start", &.{ "Int", "Int" }, "uv.Timer");
-        c.uv(.timer_set_repeat, "timer.set_repeat", &.{ "uv.Timer", "Int" }, "Unit");
-        c.uv(.timer_again, "timer.again", &.{"uv.Timer"}, "Unit");
-        c.uv(.endpoint_parse, "endpoint.parse", &.{ "String", "Int" }, "uv.Endpoint");
-        c.uv(.endpoint_equal, "endpoint.equal", &.{ "uv.Endpoint", "uv.Endpoint" }, "Bool");
-        c.uv(.tcp_listen, "tcp.listen", &.{ "String", "Int", "Int" }, "uv.TcpListener");
-        c.uv(.tcp_connect, "tcp.connect", &.{"uv.Endpoint"}, "Source<uv.ConnectEvent>");
-        for ([_][]const u8{ "uv.TcpStream", "uv.ReadStream" }) |s| c.uv(.stream_read, "stream.read", &.{s}, "Source<uv.ReadEvent>");
-        for ([_][]const u8{ "uv.TcpStream", "uv.WriteStream" }) |s| {
-            c.uv(.stream_write, "stream.write", &.{ s, "Bytes" }, "Source<uv.WriteEvent>");
-            c.uv(.stream_shutdown, "stream.shutdown", &.{s}, "Source<uv.ShutdownEvent>");
-        }
-        c.uv(.udp_bind, "udp.bind", &.{"uv.Endpoint"}, "uv.UdpSocket");
-        c.uv(.udp_local, "udp.local", &.{"uv.UdpSocket"}, "uv.Endpoint");
-        c.uv(.udp_send, "udp.send", &.{ "uv.UdpSocket", "uv.Endpoint", "Bytes" }, "Source<uv.SendEvent>");
-        c.uv(.fs_open, "fs.open", &.{ "String", "uv.OpenMode" }, "Source<uv.OpenEvent>");
-        c.uv(.fs_stdout, "fs.stdout", &.{}, "uv.File");
-        c.uv(.fs_read, "fs.read", &.{ "uv.File", "Int" }, "Source<uv.FileReadEvent>");
-        c.uv(.fs_write_all, "fs.write_all", &.{ "uv.File", "Bytes" }, "Source<uv.FileWriteEvent>");
-        c.uv(.fs_close, "fs.close", &.{"uv.File"}, "Source<uv.FileCloseEvent>");
-        c.uv(.process_spawn, "process.spawn", &.{ "String", "List<String>" }, "uv.Child");
-        c.uv(.process_kill, "process.kill", &.{ "uv.Child", "String" }, "Unit");
-        c.uv(.process_stdout, "process.stdout", &.{"uv.Child"}, "uv.ReadStream");
-        c.uv(.process_stderr, "process.stderr", &.{"uv.Child"}, "uv.ReadStream");
-        c.uv(.process_end_input, "process.end_input", &.{ "uv.Child", "Bytes" }, "Source<uv.InputEvent>");
     }
 
     /// Resolve (kind, key, concrete signature) to a catalog operation.

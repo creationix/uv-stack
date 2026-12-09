@@ -1,10 +1,10 @@
 // Reserved standard declarations the compiler resolves names against: nominal
-// types, event kinds and the import catalog (signatures only). The VM's copy
-// is native/src/catalog.zig; the two must stay in step.
+// types, event kinds and the import catalog (signatures only), read from the
+// catalog text the VM also embeds (native/src/catalog.txt).
 import * as T from './types.js';
+import CATALOG_TEXT from './catalog-data.js';
 
-export const DECODE_ERRORS = ['PacketTooLarge', 'UnexpectedEnd', 'InvalidVarint', 'InvalidTag', 'LimitExceeded',
-  'InvalidUtf8', 'InvalidValue', 'TrailingBytes', 'InvalidJson', 'JsonShape', 'InvalidBase64'];
+export { CATALOG_TEXT };
 
 export const STD_TYPES = new Map(); // stable key -> Ty
 
@@ -41,45 +41,53 @@ const S = (s) => {
 };
 const def = (ty) => { STD_TYPES.set(ty.key, ty); return ty; };
 
-// ------------------------------------------------------------ value types
+/** Split at `sep` outside <> and (); the `>` of `->` does not nest. */
+function splitTop(s, sep) {
+  const out = [];
+  let depth = 0, from = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '<' || ch === '(') depth++;
+    else if (ch === ')' || (ch === '>' && s[i - 1] !== '-')) depth--;
+    else if (ch === sep && depth === 0) { if (i > from) out.push(s.slice(from, i)); from = i + 1; }
+  }
+  if (s.length > from) out.push(s.slice(from));
+  return out;
+}
 
-def(T.enumT('core.DecodeError', false, DECODE_ERRORS.map((n) => [n, []])));
-def(T.record('core.Error', false, [['code', T.Str], ['message', T.Str], ['native', T.Option(T.Int)]]));
-def(T.enumT('uv.IpFamily', false, [['V4', []], ['V6', []]]));
-def(T.record('uv.Endpoint', false, [['family', S('uv.IpFamily')], ['address', T.Bytes], ['port', T.Int], ['scope_id', T.Int]]));
-def(T.record('uv.Datagram', false, [['from', S('uv.Endpoint')], ['bytes', T.Bytes], ['truncated', T.Bool]]));
-def(T.enumT('uv.ExitStatus', false, [['Exited', [T.Int]], ['Signaled', [T.Str]]]));
-def(T.enumT('uv.OpenMode', false, [['Read', []], ['CreateTruncate', []], ['CreateAppend', []]]));
-
-export const HANDLES = ['ReadStream', 'WriteStream', 'TcpStream', 'File', 'Timer', 'Child', 'TcpListener', 'UdpSocket'];
-for (const h of HANDLES) def(T.opaque('uv.' + h));
-
-// ------------------------------------------------------------- event sets
-
-// Every source-capable type has an event set: an enum whose cases are the
-// event kinds it can publish. A wait arm names a case by ordinal.
-const E = 'core.Error';
-const eventSet = (name, cases) => def(T.enumT('uv.' + name, false, cases.map(([n, ...fields]) => [n, fields.map(S)])));
+/** The catalog lines that carry declarations, trimmed. */
+export const CATALOG_LINES = CATALOG_TEXT.split('\n').map((l) => l.trim()).filter((l) => l && l[0] !== '#');
 
 /** Event sets of the source-capable handle types, by handle key. */
-export const HANDLE_EVENTS = new Map([
-  ['uv.Timer', eventSet('TimerEvent', [['Tick']])],
-  ['uv.TcpListener', eventSet('ListenerEvent', [['Ready', 'Int'], ['Connection', 'uv.TcpStream'], ['Error', E]])],
-  ['uv.UdpSocket', eventSet('UdpEvent', [['Datagram', 'uv.Datagram'], ['Overflow', 'Int'], ['Error', E]])],
-  ['uv.Child', eventSet('ProcessEvent', [['Exit', 'uv.ExitStatus'], ['Error', E]])],
-]);
-// Request event sets, used as Source<E>.
-eventSet('ConnectEvent', [['Done', 'uv.TcpStream'], ['Error', E]]);
-eventSet('ReadEvent', [['Data', 'Bytes'], ['Eof'], ['Error', E]]);
-eventSet('WriteEvent', [['Done'], ['Error', E]]);
-eventSet('ShutdownEvent', [['Done'], ['Error', E]]);
-eventSet('SendEvent', [['Done'], ['Error', E]]);
-eventSet('OpenEvent', [['Opened', 'uv.File'], ['Error', E]]);
-eventSet('FileReadEvent', [['Data', 'Bytes'], ['Eof'], ['Error', E]]);
-eventSet('FileWriteEvent', [['Written', 'Int'], ['Error', E]]);
-eventSet('FileCloseEvent', [['Closed'], ['Error', E]]);
-eventSet('InputEvent', [['Finished'], ['Error', E]]);
-eventSet('ReleaseEvent', [['Done'], ['Error', E]]);
+export const HANDLE_EVENTS = new Map();
+export const CATALOG = []; // { kind, key, params: [pattern] | (arity) => [pattern], result, pure }
+
+// Handles first: event sets and handles refer to each other.
+for (const line of CATALOG_LINES) if (line.startsWith('handle ')) def(T.opaque(splitTop(line, ' ')[1]));
+for (const line of CATALOG_LINES) {
+  const [what, ...w] = splitTop(line, ' ');
+  if (what === 'enum') {
+    def(T.enumT(w[0], false, w.slice(1).map((c) => {
+      const open = c.indexOf('(');
+      return open < 0 ? [c, []] : [c.slice(0, open), [S(c.slice(open + 1, -1))]];
+    })));
+  } else if (what === 'record') {
+    def(T.record(w[0], false, w.slice(1).map((f) => { const i = f.indexOf(':'); return [f.slice(0, i), S(f.slice(i + 1))]; })));
+  } else if (what === 'handle') {
+    if (w[1]) HANDLE_EVENTS.set(w[0], STD_TYPES.get(w[1]));
+  } else if (what === 'import') {
+    const kind = w[0] === 'core' ? 0 : 1;
+    const pure = w[1] === 'pure';
+    const sig = w[pure ? 2 : 1];
+    const open = sig.indexOf('(');
+    const ps = splitTop(sig.slice(open + 1, -1), ',');
+    const variadic = ps.length === 1 && ps[0].endsWith('...');
+    const params = variadic ? ((p) => (n) => Array(n).fill(p))(S(ps[0].slice(0, -3))) : ps.map(S);
+    CATALOG.push({ kind, key: sig.slice(0, open), params, result: S(w[w.length - 3]), pure, op: w[w.length - 1] });
+  } else throw new Error(`catalog: bad line ${line}`);
+}
+
+const E = 'core.Error';
 
 /** Event kinds a value of type `owner` can produce, as cases [{ name, fields }]; null if it is not a source. */
 export function eventsFor(owner) {
@@ -90,77 +98,6 @@ export function eventsFor(owner) {
 
 /** Unqualified source-language names of the standard nominal types. */
 export const SOURCE_NAMES = new Map([...STD_TYPES].map(([key, ty]) => [key.slice(key.indexOf('.') + 1), ty]));
-
-// ---------------------------------------------------------------- imports
-
-export const CATALOG = []; // { kind, key, params: [pattern] | (arity) => [pattern], result, pure }
-const imp = (kind, key, params, result, pure) => {
-  CATALOG.push({ kind, key, params: typeof params === 'function' ? params : params.map(S), result: S(result), pure });
-};
-const core = (name, params, result, pure = true) => imp(0, 'core.' + name, params, result, pure);
-const uv = (key, params, result) => imp(1, key, params, result, false);
-
-core('print', ['String'], 'Unit', false);
-core('log', [E], 'Unit', false);
-core('args', [], 'List<String>', false);
-core('string.bytes', ['String'], 'Bytes');
-core('string.is_empty', ['String'], 'Bool');
-core('string.concat', ['String', 'String'], 'String');
-core('string.from_utf8', ['Bytes'], 'Option<String>');
-core('bytes.len', ['Bytes'], 'Int');
-core('bytes.is_empty', ['Bytes'], 'Bool');
-core('bytes.contains', ['Bytes', 'Byte'], 'Bool');
-core('bytes.to_list', ['Bytes'], 'List<Byte>');
-core('bytes.split_once_byte', ['Bytes', 'Byte'], 'Option<(Bytes,Bytes)>');
-core('bytes.concat', ['List<Bytes>'], 'Bytes');
-core('byte.is_ascii_alnum', ['Byte'], 'Bool');
-core('byte.to_int', ['Byte'], 'Int');
-core('byte.to_string', ['Byte'], 'String');
-core('int.to_string', ['Int'], 'String');
-core('bool.to_string', ['Bool'], 'String');
-core('list.get', ['List<$T>', 'Int'], 'Option<$T>');
-core('list.new', (n) => Array(n).fill(T.Var('T')), 'List<$T>');
-core('map.new', [], 'Map<$K,$V>', false);
-core('map.get', ['Map<$K,$V>', '$K'], 'Option<$V>', false);
-core('map.set', ['Map<$K,$V>', '$K', '$V'], 'Unit', false);
-core('map.remove', ['Map<$K,$V>', '$K'], 'Unit', false);
-core('set.new', [], 'Set<$T>', false);
-core('set.insert', ['Set<$T>', '$T'], 'Unit', false);
-core('set.remove', ['Set<$T>', '$T'], 'Unit', false);
-core('set.is_empty', ['Set<$T>'], 'Bool', false);
-core('set.values', ['Set<$T>'], 'List<$T>', false);
-core('equal', ['$T', '$T'], 'Bool');
-
-for (const h of HANDLES) {
-  uv('handle.close', ['uv.' + h], 'Unit');
-  uv('handle.released', ['uv.' + h], 'Source<uv.ReleaseEvent>');
-}
-uv('source.dispose', ['Source<$E>'], 'Unit');
-uv('timer.start', ['Int', 'Int'], 'uv.Timer');
-uv('timer.set_repeat', ['uv.Timer', 'Int'], 'Unit');
-uv('timer.again', ['uv.Timer'], 'Unit');
-uv('endpoint.parse', ['String', 'Int'], 'uv.Endpoint');
-uv('endpoint.equal', ['uv.Endpoint', 'uv.Endpoint'], 'Bool');
-uv('tcp.listen', ['String', 'Int', 'Int'], 'uv.TcpListener');
-uv('tcp.connect', ['uv.Endpoint'], 'Source<uv.ConnectEvent>');
-for (const s of ['uv.TcpStream', 'uv.ReadStream']) uv('stream.read', [s], 'Source<uv.ReadEvent>');
-for (const s of ['uv.TcpStream', 'uv.WriteStream']) {
-  uv('stream.write', [s, 'Bytes'], 'Source<uv.WriteEvent>');
-  uv('stream.shutdown', [s], 'Source<uv.ShutdownEvent>');
-}
-uv('udp.bind', ['uv.Endpoint'], 'uv.UdpSocket');
-uv('udp.local', ['uv.UdpSocket'], 'uv.Endpoint');
-uv('udp.send', ['uv.UdpSocket', 'uv.Endpoint', 'Bytes'], 'Source<uv.SendEvent>');
-uv('fs.open', ['String', 'uv.OpenMode'], 'Source<uv.OpenEvent>');
-uv('fs.stdout', [], 'uv.File');
-uv('fs.read', ['uv.File', 'Int'], 'Source<uv.FileReadEvent>');
-uv('fs.write_all', ['uv.File', 'Bytes'], 'Source<uv.FileWriteEvent>');
-uv('fs.close', ['uv.File'], 'Source<uv.FileCloseEvent>');
-uv('process.spawn', ['String', 'List<String>'], 'uv.Child');
-uv('process.kill', ['uv.Child', 'String'], 'Unit');
-uv('process.stdout', ['uv.Child'], 'uv.ReadStream');
-uv('process.stderr', ['uv.Child'], 'uv.ReadStream');
-uv('process.end_input', ['uv.Child', 'Bytes'], 'Source<uv.InputEvent>');
 
 export const paramsOf = (entry, arity) => (typeof entry.params === 'function' ? entry.params(arity) : entry.params);
 

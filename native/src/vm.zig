@@ -263,6 +263,15 @@ pub const Runtime = struct {
     tasks: ?*Task = null,
     task_count: usize = 0,
     handles: ?*host.Handle = null,
+    /// Standard input, output and error, opened on first use (io.stdin() ...).
+    stdio: [3]?*host.Handle = .{ null, null, null },
+    /// The status passed to exit(), which wins over every other outcome.
+    exit_code: ?u8 = null,
+    /// How many open signal.watch handles cover each signal: a watched
+    /// signal is the program's to handle and no longer stops the runtime.
+    watched_signals: [65]u16 = @splat(0),
+    /// What program_name() returns: the applet or command name the program was invoked as.
+    program_name: []const u8 = "",
     /// Active host operations and external producers that may still publish.
     producers: usize = 0,
     root: ?*Task = null,
@@ -517,7 +526,7 @@ pub const Runtime = struct {
     fn finish(rt: *Runtime) void {
         if (rt.finishing) return;
         rt.finishing = true;
-        if (rt.failure == null) {
+        if (rt.failure == null and rt.exit_code == null) {
             var first: ?*Failure = null;
             for (rt.failed.slice()) |f| if (!f.observed and (first == null or f.seq < first.?.seq)) {
                 first = f;
@@ -1092,6 +1101,7 @@ pub const Runtime = struct {
         if (rt.root) |root| mark(&gray, &root.src.obj);
         var h = rt.handles;
         while (h) |handle| : (h = handle.next) mark(&gray, &handle.src.obj);
+        for (rt.stdio) |s| if (s) |handle| mark(&gray, &handle.src.obj);
         var o = rt.heap.head;
         while (o) |obj| : (o = obj.next) if (obj.pins > 0) mark(&gray, obj);
 

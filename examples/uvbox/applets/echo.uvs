@@ -1,0 +1,17 @@
+// echo [-n] [WORD...]: write the words separated by single spaces, then a
+// newline unless the first argument is -n. Backslash escapes are not
+// interpreted, and no other option is recognised.
+task main() -> Unit {
+  let all = args()
+  let trailing = all.get(0) != Some("-n")
+  let words = if trailing { all } else { all.slice(1, all.len()) }
+  let line = String.join(words, " ")
+  let text = if trailing { "\(line)\n" } else { line }
+
+  let out = io.stdout()
+  let writing = out.write(text.bytes())
+  wait {
+    writing.Done => {}
+    writing.Error(err) => { log(err); exit(1) }
+  }
+}

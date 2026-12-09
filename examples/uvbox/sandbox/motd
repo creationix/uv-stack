@@ -1,0 +1,38 @@
+
+  UVBox sandbox ─ Unix commands written in UVStack, one static executable
+  ────────────────────────────────────────────────────────────────────────
+  /opt/uvbox/uvbox is a ~1 MB static binary: the UVStack VM plus 15 applets
+  compiled to bytecode. They come first on PATH; everything else here is
+  BusyBox. Compare with `busybox <applet>`; `type cat` shows which you get.
+  In sh, echo, true, false and pwd are shell builtins: say `uvbox echo` or
+  /opt/uvbox/echo to run UVBox's.
+
+  Applets: true false echo pwd basename dirname sleep cat tee wc head tail
+           timeout nc watch                       (uvbox --list, uvbox --help)
+
+  Things to try
+    uvbox echo -n hi | wc -c                # 2
+    seq 1 100000 | tail -n 3
+    cat /etc/motd - /etc/profile < /dev/null | head -n 5
+    head -c 1000000 /dev/urandom | tee /tmp/r | wc -c ; wc -c /tmp/r
+    timeout 2 sleep 10 ; echo $?            # 124 after 2 s
+    timeout -k 1 1 sh -c 'trap "" TERM; exec sleep 10' ; echo $?   # 137
+    timeout 5 sh -c 'exit 7' ; echo $?      # 7
+    sleep 30   then Ctrl-C ; echo $?        # 130
+    sleep 5 | nc -l 9000 > /tmp/got &  sleep 1 ; echo hello | nc 127.0.0.1 9000 ; cat /tmp/got
+    (printf 'GET / HTTP/1.0\r\nHost: example.com\r\n\r\n'; sleep 2) | nc example.com 80 | head -n 1
+        # the sleep keeps input open: some servers drop a client that half-closes early
+    echo one > /tmp/log ; tail -f /tmp/log &   then: echo two >> /tmp/log ; kill %1
+    watch -n 1 date                         # Ctrl-C to stop
+    ln -s /opt/uvbox/uvbox /tmp/basename ; /tmp/basename /a/b/c      # dispatch by link name
+    wc -w /etc/motd ; echo $?               # unsupported option: usage, 2
+
+  Exit statuses: 0 ok, 1 failed, 2 usage, 141 reader went away (like SIGPIPE),
+  128+N stopped by signal N, 70 runtime fault, 126 bad module.
+
+  Deliberately not supported (rejected, not ignored): wc -w/-m,
+  head with several files, tail -c/-F, nc -u/-z/-k, timeout suffixes like 2s,
+  watch -d/-t. echo prints -e and
+  backslashes as they are, as POSIX echo does. Each applet is ~1-2 KB of bytecode:
+  examples/uvbox/applets/*.uvs in the repository.
+

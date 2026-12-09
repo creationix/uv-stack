@@ -1,0 +1,54 @@
+// basename PATH [SUFFIX]: print PATH without its directories or trailing
+// slashes, and without SUFFIX if it ends with it (and is not just SUFFIX).
+// "/" stays "/"; an empty PATH prints an empty line.
+
+task main() -> Unit {
+  let given = args()
+  let path = match given.get(0) {
+    Some(p) => p.bytes()
+    None => usage()
+  }
+  if given.len() > 2 { usage() }
+  let trimmed = trim_slashes(path)
+  let name = if trimmed.is_empty() && !path.is_empty() {
+    b"/"
+  } else {
+    match trimmed.rfind(b"/") {
+      Some(i) => trimmed.slice(i + 1, trimmed.len())
+      None => trimmed
+    }
+  }
+  let base = match given.get(1) {
+    Some(suffix) => strip_suffix(name, suffix.bytes())
+    None => name
+  }
+  print(text(base))
+}
+
+/// `bytes` without its trailing slashes.
+fn trim_slashes(bytes: Bytes) -> Bytes {
+  let mut end = bytes.len()
+  loop {
+    if end == 0 || bytes.get(end - 1) != Some(47) { break } // '/'
+    end = end - 1
+  }
+  bytes.slice(0, end)
+}
+
+fn strip_suffix(name: Bytes, suffix: Bytes) -> Bytes {
+  let n = name.len() - suffix.len()
+  if n > 0 && name.slice(n, name.len()) == suffix { name.slice(0, n) } else { name }
+}
+
+/// Paths come from UTF-8 arguments, and splitting at "/" keeps them UTF-8.
+fn text(bytes: Bytes) -> String {
+  match String.from_utf8(bytes) {
+    Some(s) => s
+    None => ""
+  }
+}
+
+fn usage() -> Never {
+  eprint("usage: basename PATH [SUFFIX]")
+  exit(2)
+}

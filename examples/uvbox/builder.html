@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Build a toolbox · UVStack</title>
+<meta name="description" content="Pick UVBox applets, write your own in UVStack, and download a static Linux executable, built entirely in this page.">
+<style>
+.builder { width: min(var(--wide), 100% - 3rem); margin: 0 auto; padding: 4rem 0 5rem; }
+.builder > p { color: var(--ink-2); max-width: 46rem; }
+.step { margin: 2rem 0; padding: 1.3rem 1.4rem; border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel); }
+.step h2 { margin: 0 0 0.8rem; font: 600 1rem/1.3 var(--mono); }
+.step p { color: var(--ink-2); margin: 0.4rem 0 0.8rem; }
+.applets { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: 0.4rem 1rem; font: 0.85rem/1.6 var(--mono); }
+.applets label { display: flex; gap: 0.5rem; align-items: center; }
+.row { display: flex; flex-wrap: wrap; gap: 0.8rem; align-items: center; }
+input[type=text], textarea { font: 0.85rem/1.5 var(--mono); color: var(--ink); background: var(--ground); border: 1px solid var(--line-2); border-radius: 4px; padding: 0.45rem 0.6rem; }
+textarea { width: 100%; min-height: 12rem; box-sizing: border-box; resize: vertical; }
+.status { font: 0.8rem/1.6 var(--mono); color: var(--ink-2); white-space: pre-wrap; margin: 0.8rem 0 0; }
+.status.error { color: var(--ch3, #c33); }
+</style>
+</head>
+<body data-path="/examples/uvbox/builder.html">
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/site/mark.svg" alt="">uvstack</a>
+    <nav class="site-nav">
+      <a href="/examples/">Examples</a>
+      <a href="/docs/UVStack-0.3.md">Spec</a>
+      <a href="/CHANGELOG.md">Changelog</a>
+      <a href="/blog/">Blog</a>
+      <a class="wide-only" href="https://github.com/creationix/uv-stack">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main class="builder">
+  <p class="kicker">UVBox</p>
+  <h1>Build your own toolbox</h1>
+  <p>Choose applets, add one of your own, and download a single static Linux executable. Everything happens in this page:
+    the compiler and the packer are the same JavaScript the command line uses, and no server builds anything. The runtime verifies
+    every module again when it starts. Make the download executable with <code>chmod +x</code>.</p>
+
+  <section class="step">
+    <h2>1 · Runtime</h2>
+    <p>A prebuilt, unpacked runtime for your Linux architecture, such as <code>uvstack-vm-x86_64-linux-musl</code>.</p>
+    <div class="row"><input type="file" id="runtime-file"> <span id="runtime-info" class="status"></span></div>
+  </section>
+
+  <section class="step">
+    <h2>2 · Bundled applets</h2>
+    <div class="applets" id="applets"></div>
+  </section>
+
+  <section class="step">
+    <h2>3 · Your applet</h2>
+    <div class="row"><label>name <input type="text" id="custom-name" value="hello" size="12"></label>
+      <label><input type="checkbox" id="custom-on" checked> include it</label></div>
+    <p></p>
+    <textarea id="custom-source" spellcheck="false">// Run as `./mybox hello`, or link the executable to the name hello.
+task main() -> Unit {
+  let who = match args().get(0) {
+    Some(name) => name
+    None => "world"
+  }
+  print("Hello, \(who), from \(program_name())!")
+}
+</textarea>
+  </section>
+
+  <section class="step">
+    <h2>4 · Build</h2>
+    <div class="row"><label>file name <input type="text" id="out-name" value="mybox" size="12"></label>
+      <button class="button primary" id="build">Build and download</button></div>
+    <p id="result" class="status"></p>
+  </section>
+</main>
+
+<script type="module">
+import { pack, runtimeInfo, catalogFingerprint, toHex } from '../../src/index.js';
+
+const $ = (id) => document.getElementById(id);
+const base = new URL('./', import.meta.url);
+const manifest = await (await fetch(new URL('manifest.json', base))).json();
+let runtime = null;
+
+for (const name of Object.keys(manifest.applets)) {
+  const label = document.createElement('label');
+  label.innerHTML = `<input type="checkbox" value="${name}" ${['cat', 'echo'].includes(name) ? 'checked' : ''}> ${name}`;
+  $('applets').append(label);
+}
+
+async function useRuntime(bytes, from) {
+  const info = $('runtime-info');
+  info.className = 'status';
+  try {
+    const i = runtimeInfo(bytes);
+    const same = i.catalog === await catalogFingerprint();
+    runtime = same ? bytes : null;
+    info.textContent = `${from}: ${i.target}, ${bytes.length} bytes, UVSB ${i.uvsb}, ` +
+      (same ? 'catalog matches this compiler' : 'catalog does NOT match this compiler: use a runtime from the same release');
+    if (!same) info.className = 'status error';
+  } catch (e) {
+    runtime = null;
+    info.className = 'status error';
+    info.textContent = e.message;
+  }
+}
+$('runtime-file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (file) await useRuntime(new Uint8Array(await file.arrayBuffer()), file.name);
+});
+// ?runtime=<url> loads one without picking a file.
+const preset = new URLSearchParams(location.search).get('runtime');
+if (preset) await useRuntime(new Uint8Array(await (await fetch(preset)).arrayBuffer()), preset);
+
+$('build').addEventListener('click', async () => {
+  const result = $('result');
+  result.className = 'status';
+  try {
+    if (!runtime) throw new Error('choose a runtime first');
+    const modules = [];
+    for (const box of document.querySelectorAll('#applets input:checked')) {
+      const source = await (await fetch(new URL(manifest.applets[box.value], base))).text();
+      modules.push({ name: box.value, source });
+    }
+    if ($('custom-on').checked) modules.push({ name: $('custom-name').value.trim(), source: $('custom-source').value });
+    result.textContent = 'compiling and packing…';
+    const exe = await pack({ runtime, modules, multicall: true });
+    const digest = toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', exe)));
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([exe], { type: 'application/octet-stream' }));
+    a.download = $('out-name').value.trim() || 'mybox';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+    result.textContent = `${a.download}: ${exe.length} bytes, ${modules.length} applets (${modules.map((m) => m.name).join(', ')})\nsha256 ${digest}\n\n` +
+      `chmod +x ${a.download}\n./${a.download} --list\n./${a.download} ${modules[0].name}`;
+  } catch (e) {
+    result.className = 'status error';
+    result.textContent = e.message;
+  }
+});
+</script>
+</body>
+</html>
