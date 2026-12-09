@@ -46,6 +46,11 @@ pub const K = struct {
     pub const input_error = 1;
     pub const release_done = 0;
     pub const release_error = 1;
+    pub const signal_received = 0;
+    pub const resolve_done = 0;
+    pub const resolve_error = 1;
+    pub const stat_done = 0;
+    pub const stat_error = 1;
     pub const task_done = 0;
     pub const task_error = 1;
 };
@@ -124,6 +129,11 @@ pub const NativeOp = enum {
     io_stdin,
     io_stdout,
     io_stderr,
+    process_spawn_inherit,
+    process_signal_number,
+    signal_watch,
+    dns_resolve,
+    fs_stat,
 };
 
 pub const ImportDef = struct {

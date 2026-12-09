@@ -267,6 +267,9 @@ pub const Runtime = struct {
     stdio: [3]?*host.Handle = .{ null, null, null },
     /// The status passed to exit(), which wins over every other outcome.
     exit_code: ?u8 = null,
+    /// How many open signal.watch handles cover each signal: a watched
+    /// signal is the program's to handle and no longer stops the runtime.
+    watched_signals: [65]u16 = @splat(0),
     /// What program_name() returns: the applet or command name the program was invoked as.
     program_name: []const u8 = "",
     /// Active host operations and external producers that may still publish.

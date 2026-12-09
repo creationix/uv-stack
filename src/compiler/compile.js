@@ -12,7 +12,7 @@ const DECODE_ERROR = STD_TYPES.get('core.DecodeError');
 const PRIM_NAMES = { Unit, Bool, Byte, Int, String: Str, Bytes };
 const NAMESPACES = { tcp: 'tcp', udp: 'udp', timer: 'timer', endpoint: 'endpoint', fs: 'fs', process: 'process', stream: 'stream', handle: 'handle', source: 'source', byte: 'core.byte' };
 const BUILTIN_FNS = { print: 'core.print', log: 'core.log', args: 'core.args', exit: 'core.exit', eprint: 'core.eprint', program_name: 'core.program_name' };
-const HANDLE_FAMILY = { 'uv.TcpStream': 'stream', 'uv.ReadStream': 'stream', 'uv.WriteStream': 'stream', 'uv.UdpSocket': 'udp', 'uv.Timer': 'timer', 'uv.Child': 'process', 'uv.File': 'fs' };
+const HANDLE_FAMILY = { 'uv.TcpStream': 'stream', 'uv.ReadStream': 'stream', 'uv.WriteStream': 'stream', 'uv.UdpSocket': 'udp', 'uv.Timer': 'timer', 'uv.Child': 'process', 'uv.File': 'fs', 'uv.Signal': 'signal' };
 const VALUE_METHODS = { String: 'core.string', Bytes: 'core.bytes', Byte: 'core.byte', List: 'core.list', Map: 'core.map', Set: 'core.set' };
 const TAG_OF = { Option: TAG.OPTION, Result: TAG.RESULT, List: TAG.LIST, Map: TAG.MAP, Set: TAG.SET, Task: TAG.TASK, Source: TAG.SOURCE };
 const PURE_PUSH = new Set(['UNIT', 'BOOL', 'BYTE', 'INT', 'STRING', 'BYTES', 'GET', 'DUP', 'GETR', 'DUPR']);
@@ -455,6 +455,9 @@ class FnGen {
       case 'defer': {
         this.impure(n, 'defer');
         if (n.call.k !== 'call') fail('defer needs a call', n);
+        // Deferred calls run when the routine returns, so one registered per
+        // iteration would pile up for the life of the loop.
+        if (this.loops.length) fail('defer inside a loop runs only when the routine returns; move the loop body into its own fn or task', n);
         this.call(n.call, undefined, true);
         break;
       }

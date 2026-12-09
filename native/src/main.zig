@@ -56,9 +56,10 @@ fn readFile(loop: *uv.uv_loop_t, path: [:0]const u8) ?[]u8 {
 var stop_signal: c_int = 0;
 
 fn onSignal(handle: [*c]uv.uv_signal_t, signum: c_int) callconv(.c) void {
+    const rt: *vm.Runtime = @ptrCast(@alignCast(handle.*.data));
+    if (rt.watched_signals[@intCast(signum)] > 0) return; // the program handles it
     if (stop_signal != 0) std.process.exit(@intCast(128 + signum));
     stop_signal = signum;
-    const rt: *vm.Runtime = @ptrCast(@alignCast(handle.*.data));
     rt.stop();
 }
 

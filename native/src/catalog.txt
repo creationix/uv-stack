@@ -23,6 +23,7 @@ record uv.Endpoint family:uv.IpFamily address:Bytes port:Int scope_id:Int
 record uv.Datagram from:uv.Endpoint bytes:Bytes truncated:Bool
 enum uv.ExitStatus Exited(Int) Signaled(String)
 enum uv.OpenMode Read CreateTruncate CreateAppend
+record uv.FileInfo size:Int modified_ms:Int
 
 # Event sets. A wait arm names a case by ordinal; the host publishes by ordinal.
 enum uv.TimerEvent Tick
@@ -40,6 +41,9 @@ enum uv.FileWriteEvent Written(Int) Error(core.Error)
 enum uv.FileCloseEvent Closed Error(core.Error)
 enum uv.InputEvent Finished Error(core.Error)
 enum uv.ReleaseEvent Done Error(core.Error)
+enum uv.SignalEvent Received
+enum uv.ResolveEvent Done(List<uv.Endpoint>) Error(core.Error)
+enum uv.StatEvent Done(uv.FileInfo) Error(core.Error)
 
 handle uv.ReadStream
 handle uv.WriteStream
@@ -49,6 +53,7 @@ handle uv.Timer uv.TimerEvent
 handle uv.Child uv.ProcessEvent
 handle uv.TcpListener uv.ListenerEvent
 handle uv.UdpSocket uv.UdpEvent
+handle uv.Signal uv.SignalEvent
 
 import core core.print(String) -> Unit = print
 import core core.log(core.Error) -> Unit = log
@@ -111,6 +116,8 @@ import uv handle.close(uv.TcpListener) -> Unit = handle_close
 import uv handle.released(uv.TcpListener) -> Source<uv.ReleaseEvent> = handle_released
 import uv handle.close(uv.UdpSocket) -> Unit = handle_close
 import uv handle.released(uv.UdpSocket) -> Source<uv.ReleaseEvent> = handle_released
+import uv handle.close(uv.Signal) -> Unit = handle_close
+import uv handle.released(uv.Signal) -> Source<uv.ReleaseEvent> = handle_released
 import uv source.dispose(Source<$E>) -> Unit = source_dispose
 import uv timer.start(Int,Int) -> uv.Timer = timer_start
 import uv timer.set_repeat(uv.Timer,Int) -> Unit = timer_set_repeat
@@ -141,6 +148,11 @@ import uv process.stdout(uv.Child) -> uv.ReadStream = process_stdout
 import uv process.stderr(uv.Child) -> uv.ReadStream = process_stderr
 import uv process.end_input(uv.Child,Bytes) -> Source<uv.InputEvent> = process_end_input
 import uv process.cwd() -> String = process_cwd
+import uv process.spawn_inherit(String,List<String>) -> uv.Child = process_spawn_inherit
+import uv process.signal_number(String) -> Option<Int> = process_signal_number
+import uv signal.watch(String) -> uv.Signal = signal_watch
+import uv dns.resolve(String,Int) -> Source<uv.ResolveEvent> = dns_resolve
+import uv fs.stat(uv.File) -> Source<uv.StatEvent> = fs_stat
 import uv io.stdin() -> uv.ReadStream = io_stdin
 import uv io.stdout() -> uv.WriteStream = io_stdout
 import uv io.stderr() -> uv.WriteStream = io_stderr

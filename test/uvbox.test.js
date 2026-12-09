@@ -186,3 +186,122 @@ test('exit() and -> Never in the compiler', () => {
   assert.equal(r.stdout.toString(), 'cleanup\n');
   assert.equal(exec(VM_PATH, [tempFile(encodeModule(compile('task main() -> Unit { exit(256) }')))]).status, 70);
 });
+
+// ---- milestone B: process supervision, sockets and following files
+
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+
+/** Start the packed box with arguments; resolves { status, stdout, stderr } on exit. */
+function launch(args, { input } = {}) {
+  const child = spawn(box, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  if (input !== undefined) child.stdin.end(input);
+  let stdout = '', stderr = '';
+  child.stdout.on('data', (d) => { stdout += d; });
+  child.stdin.on('error', () => {}); // a child that exits early closes its input
+  child.stderr.on('data', (d) => { stderr += d; });
+  const killer = setTimeout(() => child.kill('SIGKILL'), 15_000); // an outer deadline: fail, don't hang
+  const done = new Promise((resolve) => child.on('close', (status, signal) => { clearTimeout(killer); resolve({ status, signal, stdout, stderr }); }));
+  return { child, done, output: () => stdout };
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('timeout: deadlines, child status, signals, kill-after, missing commands', async () => {
+  const t0 = Date.now();
+  assert.equal(exec(box, ['timeout', '1', 'sleep', '10']).status, 124);
+  assert.ok(Date.now() - t0 < 3000);
+  assert.equal(exec(box, ['timeout', '5', 'sh', '-c', 'exit 3']).status, 3);
+  assert.equal(exec(box, ['timeout', '5', 'sh', '-c', 'kill -KILL $$']).status, 137);
+  assert.equal(exec(box, ['timeout', '-k', '1', '1', 'sh', '-c', 'trap "" TERM; exec sleep 10']).status, 137);
+  assert.equal(exec(box, ['timeout', '-s', 'INT', '1', 'sleep', '10']).status, 124);
+  assert.equal(exec(box, ['timeout', '0', 'true']).status, 0);
+  assert.equal(exec(box, ['timeout', '1', 'no-such-command-x']).status, 127);
+  assert.equal(exec(box, ['timeout', 'x', 'true']).status, 125);
+  assert.equal(exec(box, ['timeout', '-s', 'NOPE', '1', 'true']).status, 125);
+  // The child shares our streams.
+  assert.equal(exec(box, ['timeout', '5', 'echo', 'through']).stdout.toString(), 'through\n');
+  // SIGTERM to timeout is passed on; the child's death by it is reported as 128 + 15.
+  const run = launch(['timeout', '30', 'sleep', '30']);
+  await sleep(300);
+  run.child.kill('SIGTERM');
+  assert.equal((await run.done).status, 143);
+});
+
+test('nc: a transfer both ways, half-close, peer close with input open, errors', async () => {
+  // A server that answers with the byte count only after our side has half-closed.
+  const server = net.createServer({ allowHalfOpen: true }, (sock) => {
+    let n = 0;
+    sock.on('data', (d) => { n += d.length; });
+    sock.on('end', () => setTimeout(() => sock.end(`got ${n}\n`), 100));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = String(server.address().port);
+  const big = Buffer.alloc(4 << 20, 'x'); // well past any pipe or socket buffer
+  // Spawned asynchronously: the servers run in this process's event loop.
+  const r = await launch(['nc', 'localhost', port], { input: big }).done;
+  assert.equal(r.stdout, `got ${big.length}\n`);
+  assert.equal(r.status, 0);
+  server.close();
+
+  // The peer closes while our input stays open: nc exits instead of waiting for input.
+  const closer = net.createServer((sock) => sock.end('bye\n'));
+  await new Promise((res) => closer.listen(0, '127.0.0.1', res));
+  const t0 = Date.now();
+  const run = launch(['nc', '127.0.0.1', String(closer.address().port)]);
+  const out = await run.done;
+  assert.equal(out.stdout, 'bye\n');
+  assert.equal(out.status, 0);
+  assert.ok(Date.now() - t0 < 3000);
+  run.child.stdin.destroy();
+  closer.close();
+
+  // Listening mode, fed by our own client.
+  const listening = launch(['nc', '-l', '47391']);
+  await sleep(300);
+  const client = await launch(['nc', '127.0.0.1', '47391'], { input: 'over the wire' }).done;
+  assert.equal(client.status, 0);
+  listening.child.stdin.end();
+  assert.equal((await listening.done).stdout, 'over the wire');
+
+  assert.equal((await launch(['nc', '127.0.0.1', '1']).done).status, 1);
+  assert.equal(exec(box, ['nc', 'x']).status, 2);
+});
+
+test('tail: last lines, and -f follows growth and truncation', async () => {
+  const nums = Array.from({ length: 50 }, (_, i) => `${i + 1}`).join('\n') + '\n';
+  assert.equal(applet('tail', ['-n', '2'], { input: nums }).text, '49\n50\n');
+  assert.equal(applet('tail', [], { input: 'a\nb' }).text, 'a\nb');
+  assert.equal(applet('tail', ['-n', '0'], { input: nums }).text, '');
+  assert.equal(applet('tail', ['-f']).status, 2); // -f needs a file
+  const file = path.join(dir, 'grow.log');
+  fs.writeFileSync(file, 'one\ntwo\n');
+  const run = launch(['tail', '-f', '-s', '1', '-n', '1', file]);
+  await sleep(300);
+  fs.appendFileSync(file, 'three\n');
+  await sleep(1500);
+  fs.writeFileSync(file, 'x\n'); // truncated
+  await sleep(1500);
+  fs.appendFileSync(file, 'four\n');
+  await sleep(1500);
+  run.child.kill('SIGINT');
+  const out = await run.done;
+  assert.equal(out.stdout, 'two\nthree\nx\nfour\n');
+  assert.match(out.stderr, /file truncated/);
+  assert.equal(out.status, 130);
+});
+
+test('watch: runs one at a time, then stops its child when stopped', async () => {
+  const marker = path.join(dir, 'watch-runs');
+  const run = launch(['watch', '-n', '1', 'sh', '-c', `echo run >> "${marker}"; exec sleep 30`]);
+  await sleep(700);
+  run.child.kill('SIGTERM');
+  const out = await run.done;
+  assert.equal(out.status, 143);
+  assert.match(out.stdout, /^Every 1s: sh -c/);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'run\n'); // the long run was not overlapped
+  const runs = launch(['watch', '-n', '1', 'echo', 'tick']);
+  await sleep(2500);
+  runs.child.kill('SIGTERM');
+  const ticks = (await runs.done).stdout.match(/^tick$/gm).length;
+  assert.ok(ticks >= 2 && ticks <= 3, `ran ${ticks} times`);
+});

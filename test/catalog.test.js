@@ -10,6 +10,6 @@ test('src/catalog-data.js is generated from native/src/catalog.txt', () => {
 test('the catalog text declares every import, type and handle event set', () => {
   assert.equal(CATALOG.length, CATALOG_LINES.filter((l) => l.startsWith('import ')).length);
   assert.ok(STD_TYPES.get('core.Error') && STD_TYPES.get('uv.ExitStatus'));
-  assert.deepEqual([...HANDLE_EVENTS.keys()], ['uv.Timer', 'uv.Child', 'uv.TcpListener', 'uv.UdpSocket']);
+  assert.deepEqual([...HANDLE_EVENTS.keys()], ['uv.Timer', 'uv.Child', 'uv.TcpListener', 'uv.UdpSocket', 'uv.Signal']);
   assert.deepEqual(CATALOG.find((e) => e.key === 'core.list.new').params(3).map((t) => t.sig), ['$T', '$T', '$T']);
 });

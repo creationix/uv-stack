@@ -1,0 +1,157 @@
+// tail [-n N] [-f [-s SECONDS]] [FILE]
+//
+// Print the last N lines (default 10) of FILE or standard input. With -f,
+// keep the file open and print what is appended to it, checking every
+// SECONDS (default 1) whole seconds, until interrupted. If the file shrinks
+// below what has been read, it was truncated: tail says so and starts again
+// from its beginning, reopening it by name. -f needs a FILE.
+//
+// Only the last N lines are kept while reading, so memory is bounded by
+// their length, not the file's.
+
+task main() -> Unit {
+  let given = args()
+  let mut lines = 10
+  let mut follow = false
+  let mut interval = 1
+  let mut path = "-"
+  let mut i = 0
+  loop {
+    let arg = match given.get(i) {
+      Some(a) => a
+      None => break
+    }
+    i = i + 1
+    if arg == "-n" { lines = number(given.get(i)); i = i + 1 }
+    else if arg == "-s" { interval = number(given.get(i)); i = i + 1 }
+    else if arg == "-f" { follow = true }
+    else if path == "-" && (arg == "-" || arg.bytes().get(0) != Some(45)) { path = arg }
+    else { usage() }
+  }
+  if follow && (path == "-" || interval == 0) { usage() }
+
+  let out = io.stdout()
+  if path == "-" {
+    write(out, read_stream(io.stdin(), lines))
+    return
+  }
+  let mut file = open(path)
+  let mut offset = 0
+  let mut kept = b""
+  loop {
+    match read_some(file, path) {
+      Some(chunk) => {
+        offset = offset + chunk.len()
+        kept = last_lines(Bytes.concat([kept, chunk]), lines)
+      }
+      None => break
+    }
+  }
+  write(out, kept)
+  if !follow { return }
+
+  let poll = timer.start(interval * 1000, interval * 1000)
+  defer poll.close()
+  loop {
+    wait { poll.Tick => {} }
+    let checking = file.stat()
+    let size = wait {
+      checking.Done(info) => info.size
+      checking.Error(err) => fail(path, err)
+    }
+    if size < offset {
+      eprint("tail: \(path): file truncated")
+      file.close()
+      file = open(path)
+      offset = 0
+    }
+    loop {
+      match read_some(file, path) {
+        Some(chunk) => {
+          offset = offset + chunk.len()
+          write(out, chunk)
+        }
+        None => break
+      }
+    }
+  }
+}
+
+/// The last `n` lines of `data`; text after the final newline counts as one.
+fn last_lines(data: Bytes, n: Int) -> Bytes {
+  let open_end = !data.is_empty() && data.get(data.len() - 1) != Some(10)
+  let total = data.count(10) + if open_end { 1 } else { 0 }
+  let mut drop = total - n
+  let mut at = 0
+  loop {
+    if drop <= 0 { break }
+    match data.find(b"\n", at) {
+      Some(nl) => { at = nl + 1; drop = drop - 1 }
+      None => { at = data.len(); break }
+    }
+  }
+  data.slice(at, data.len())
+}
+
+/// The next chunk of `file` from its current offset, or None at its end.
+task read_some(file: File, path: String) -> Option<Bytes> {
+  let reading = file.read(65536)
+  wait {
+    reading.Data(bytes) => Some(bytes)
+    reading.Eof => None
+    reading.Error(err) => fail(path, err)
+  }
+}
+
+/// The last `n` lines of a stream, trimmed after every chunk.
+task read_stream(input: ReadStream, n: Int) -> Bytes {
+  let mut kept = b""
+  loop {
+    let reading = input.read()
+    wait {
+      reading.Data(bytes) => { kept = last_lines(Bytes.concat([kept, bytes]), n) }
+      reading.Eof => return kept
+      reading.Error(err) => fail("standard input", err)
+    }
+  }
+}
+
+task open(path: String) -> File {
+  let opening = fs.open(path, Read)
+  wait {
+    opening.Opened(file) => file
+    opening.Error(err) => fail(path, err)
+  }
+}
+
+task write(out: WriteStream, data: Bytes) -> Unit {
+  if data.is_empty() { return }
+  let writing = out.write(data)
+  wait {
+    writing.Done => {}
+    writing.Error(err) => {
+      if err.code == "EPIPE" { exit(141) }
+      fail("standard output", err)
+    }
+  }
+}
+
+fn number(text: Option<String>) -> Int {
+  match text {
+    Some(t) => match Int.parse(t) {
+      Some(n) => if n >= 0 { n } else { usage() }
+      None => usage()
+    }
+    None => usage()
+  }
+}
+
+fn fail(what: String, err: Error) -> Never {
+  eprint("tail: \(what): \(err.message)")
+  exit(1)
+}
+
+fn usage() -> Never {
+  eprint("usage: tail [-n N] [-f [-s SECONDS]] [FILE]")
+  exit(2)
+}

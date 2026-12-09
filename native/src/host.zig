@@ -174,7 +174,7 @@ fn parseAddress(rt: *Runtime, ip: []const u8, port: i64, out: *SockAddr) Trap!vo
 
 // ------------------------------------------------------------------ handles
 
-const Kind = enum { timer, stream, listener, udp, file, child };
+const Kind = enum { timer, stream, listener, udp, file, child, signal };
 
 const TimerState = struct { t: *uv.uv_timer_t, active: bool = false };
 const StreamState = struct {
@@ -198,11 +198,13 @@ const FileState = struct {
     terminal: ?u32 = null,
     terminal_val: ?Value = null,
 };
+const SignalState = struct { s: *uv.uv_signal_t, signum: c_int, live: bool = false };
 const ChildState = struct {
     proc: *uv.uv_process_t,
     live: bool = false,
     stdin: ?*uv.uv_pipe_t = null,
-    pipes: [2]*Handle = undefined, // stdout, stderr
+    /// stdout and stderr, or null when the child shares this process's stdio.
+    pipes: ?[2]*Handle = null,
     claimed: [2]bool = .{ false, false },
     input_ended: bool = false,
 };
@@ -220,7 +222,7 @@ pub const Handle = struct {
     observers: util.Vec(*Source) = .{},
     prev: ?*Handle = null,
     next: ?*Handle = null,
-    impl: union(Kind) { timer: TimerState, stream: StreamState, listener: ListenerState, udp: UdpState, file: FileState, child: ChildState },
+    impl: union(Kind) { timer: TimerState, stream: StreamState, listener: ListenerState, udp: UdpState, file: FileState, child: ChildState, signal: SignalState },
 
     fn new(rt: *Runtime, kinds: usize) *Handle {
         const h = util.create(Handle);
@@ -288,9 +290,15 @@ pub const Handle = struct {
             .child => |*c| {
                 h.endProducer(&c.live);
                 // Closing releases observation and unclaimed pipes; it does not signal the child.
-                for (c.pipes, c.claimed) |pipe, claimed| if (!claimed) pipe.close();
+                if (c.pipes) |pipes| for (pipes, c.claimed) |pipe, claimed| if (!claimed) pipe.close();
                 h.closeStdin();
                 h.closeUv(c.proc);
+            },
+            .signal => |*g| {
+                h.endProducer(&g.live);
+                h.rt.watched_signals[@intCast(g.signum)] -= 1;
+                _ = uv.uv_signal_stop(g.s);
+                h.closeUv(g.s);
             },
         }
     }
@@ -338,7 +346,7 @@ pub const Handle = struct {
                 if (s.reads) |r| Runtime.mark(gray, &r.obj);
                 if (s.terminal_val) |v| Runtime.mark(gray, v.obj);
             },
-            .child => |c| for (c.pipes) |pipe| Runtime.mark(gray, &pipe.src.obj),
+            .child => |c| if (c.pipes) |pipes| for (pipes) |pipe| Runtime.mark(gray, &pipe.src.obj),
             .file => |f| {
                 if (f.reads) |r| Runtime.mark(gray, &r.obj);
                 if (f.terminal_val) |v| Runtime.mark(gray, v.obj);
@@ -581,8 +589,8 @@ pub const Handle = struct {
 
     // ---- files: operations on one file run strictly in submission order
 
-    const FileOpKind = enum { read, write, close_request, close_native, stream_read, stream_write, stream_shutdown };
-    const FileOp = struct { req: uv.uv_fs_t, h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, buf: []u8 = &.{}, off: usize = 0 };
+    const FileOpKind = enum { read, write, close_request, close_native, stream_read, stream_write, stream_shutdown, stat };
+    const FileOp = struct { req: uv.uv_fs_t, h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, buf: []u8 = &.{}, off: usize = 0, read_ms: i64 = 0 };
 
     fn submit(h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, read_len: usize) void {
         const op = util.create(FileOp);
@@ -622,12 +630,18 @@ pub const Handle = struct {
             },
             .close_request, .close_native => uv.uv_fs_close(loop, &op.req, fd, onFs),
             .stream_shutdown => return 1,
+            .stat => uv.uv_fs_fstat(loop, &op.req, fd, onFs),
         };
         return if (rc < 0) rc else 0;
     }
     fn onFs(req: [*c]uv.uv_fs_t) callconv(.c) void {
         const op: *FileOp = @ptrCast(@alignCast(req.*.data.?));
         const result: isize = uv.uv_fs_get_result(req);
+        if (op.kind == .stat and result >= 0) {
+            const st = req.*.statbuf;
+            op.off = @intCast(st.st_size);
+            op.read_ms = @as(i64, @intCast(st.st_mtim.tv_sec)) * 1000 + @divTrunc(@as(i64, @intCast(st.st_mtim.tv_nsec)), 1_000_000);
+        }
         uv.uv_fs_req_cleanup(req);
         const h = op.h;
         if ((op.kind == .write or op.kind == .stream_write) and result > 0) {
@@ -663,6 +677,10 @@ pub const Handle = struct {
             },
             .stream_write => if (failed) settle(rt, op.src.?, K.write_error, err) else settle(rt, op.src.?, K.write_done, null),
             .stream_shutdown => settle(rt, op.src.?, K.shutdown_done, null),
+            .stat => if (failed) settle(rt, op.src.?, K.stat_error, err) else {
+                const info = rt.heap.array(&.{ .{ .int = @intCast(op.off) }, .{ .int = op.read_ms } }, 0);
+                settle(rt, op.src.?, K.stat_done, info);
+            },
         }
         util.gpa.destroy(op);
     }
@@ -718,6 +736,37 @@ pub const Handle = struct {
         const h = new(rt, 0);
         h.impl = .{ .file = .{ .fd = fd } };
         return h;
+    }
+
+    // ---- signals
+
+    fn onSignal(native: [*c]uv.uv_signal_t, signum: c_int) callconv(.c) void {
+        _ = signum;
+        const h = fromData(native.*.data);
+        // Coalesce, like timer ticks: one queued Received stands for any number.
+        if (h.src.kinds[K.signal_received].q.count() == 0) h.rt.publish(&h.src, K.signal_received, null);
+    }
+
+    // ---- DNS
+
+    const ResolveReq = struct { req: uv.uv_getaddrinfo_t, rt: *Runtime, src: *Source, port: u16 };
+    fn onResolved(req: [*c]uv.uv_getaddrinfo_t, status: c_int, res: [*c]uv.struct_addrinfo) callconv(.c) void {
+        const r: *ResolveReq = @ptrCast(@alignCast(req.*.data.?));
+        const rt = r.rt;
+        defer util.gpa.destroy(r);
+        defer if (res != null) uv.uv_freeaddrinfo(res);
+        if (status < 0) return settle(rt, r.src, K.resolve_error, errorValue(rt, status));
+        var found: util.Vec(Value) = .{};
+        defer found.deinit();
+        var it: ?*uv.struct_addrinfo = res;
+        while (it) |ai| : (it = ai.ai_next) {
+            if (ai.ai_family != uv.AF_INET and ai.ai_family != uv.AF_INET6) continue;
+            var addr: SockAddr = undefined;
+            @memcpy(std.mem.asBytes(&addr)[0..@intCast(ai.ai_addrlen)], @as([*]const u8, @ptrCast(ai.ai_addr))[0..@intCast(ai.ai_addrlen)]);
+            if (ai.ai_family == uv.AF_INET) addr.in.sin_port = std.mem.nativeToBig(u16, r.port) else addr.in6.sin6_port = std.mem.nativeToBig(u16, r.port);
+            found.push(fromSockaddr(rt, &addr));
+        }
+        settle(rt, r.src, K.resolve_done, rt.heap.array(found.slice(), ~@as(u64, 0)));
     }
 
     // ---- processes
@@ -982,7 +1031,53 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             return h.val();
         },
 
-        .process_spawn => return spawn(rt, a[0].blob(), a[1].array()),
+        .process_spawn => return spawn(rt, a[0].blob(), a[1].array(), false),
+        .process_spawn_inherit => return spawn(rt, a[0].blob(), a[1].array(), true),
+        .process_signal_number => {
+            const n = signalNumber(a[0].blob()) orelse return rt.heap.none();
+            return rt.heap.some(.{ .int = n }, false);
+        },
+        .signal_watch => {
+            const signum = signalNumber(a[0].blob()) orelse return invalid(rt, "unknown signal {s}", .{a[0].blob()});
+            if (signum == uv.SIGKILL or signum == uv.SIGSTOP) return invalid(rt, "{s} cannot be watched", .{a[0].blob()});
+            const g = newUv(uv.uv_signal_t);
+            _ = uv.uv_signal_init(loop, g);
+            const rc = uv.uv_signal_start(g, Handle.onSignal, signum);
+            if (rc < 0) {
+                uv.uv_close(@ptrCast(g), onClosedFree);
+                return rt.trap(errName(rc), "{s}", .{std.mem.span(uv.uv_strerror(rc))});
+            }
+            // A watched signal no longer stops the runtime: the program decides.
+            const h = Handle.new(rt, 1);
+            g.data = h;
+            h.impl = .{ .signal = .{ .s = g, .signum = signum, .live = true } };
+            rt.watched_signals[@intCast(signum)] += 1;
+            rt.hold();
+            return h.val();
+        },
+        .dns_resolve => {
+            const port = try range(rt, a[1].int, 65535, "port");
+            const host_z = util.dupeZ(util.gpa, a[0].blob());
+            defer util.gpa.free(host_z);
+            if (std.mem.indexOfScalar(u8, a[0].blob(), 0) != null) return invalid(rt, "host name cannot contain NUL", .{});
+            const r = util.create(Handle.ResolveReq);
+            r.* = .{ .req = undefined, .rt = rt, .src = request(rt, 2), .port = @intCast(port) };
+            r.req.data = r;
+            var hints = std.mem.zeroes(uv.struct_addrinfo);
+            hints.ai_family = uv.AF_UNSPEC;
+            hints.ai_socktype = uv.SOCK_STREAM;
+            const src = r.src;
+            const rc = uv.uv_getaddrinfo(loop, &r.req, Handle.onResolved, host_z.ptr, null, &hints);
+            if (rc < 0) Handle.onResolved(&r.req, rc, null);
+            return src.val();
+        },
+        .fs_stat => {
+            const h = Handle.of(a[0]);
+            try h.use();
+            const src = request(rt, 2);
+            h.submit(.stat, src, null, 0);
+            return src.val();
+        },
         .process_kill => {
             const h = Handle.of(a[0]);
             try h.use();
@@ -996,8 +1091,9 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             const h = Handle.of(a[0]);
             try h.use();
             const i: usize = @intFromBool(imp.op == .process_stderr);
+            const pipes = h.impl.child.pipes orelse return invalid(rt, "the child shares this process's standard streams", .{});
             h.impl.child.claimed[i] = true; // the guest now owns closing this pipe
-            return h.impl.child.pipes[i].val();
+            return pipes[i].val();
         },
         .process_end_input => return Handle.of(a[0]).endInput(a[1]),
         .process_cwd => {
@@ -1048,7 +1144,7 @@ fn openStdio(rt: *Runtime, fd: c_int) Trap!*Handle {
     return h;
 }
 
-fn spawn(rt: *Runtime, exe: []const u8, args: []const Value) Trap!Value {
+fn spawn(rt: *Runtime, exe: []const u8, args: []const Value, inherit: bool) Trap!Value {
     var arena_state = std.heap.ArenaAllocator.init(util.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1063,18 +1159,27 @@ fn spawn(rt: *Runtime, exe: []const u8, args: []const Value) Trap!Value {
     const h = Handle.new(rt, 2);
     const proc = newUv(uv.uv_process_t);
     proc.data = h;
-    var pipes: [3]*uv.uv_pipe_t = undefined;
     var stdio: [3]uv.uv_stdio_container_t = undefined;
-    for (&pipes, &stdio, 0..) |*pipe, *slot, i| {
-        pipe.* = newUv(uv.uv_pipe_t);
-        _ = uv.uv_pipe_init(rt.loop, pipe.*, 0);
-        slot.* = std.mem.zeroes(uv.uv_stdio_container_t);
-        slot.flags = @intCast(uv.UV_CREATE_PIPE | (if (i == 0) uv.UV_READABLE_PIPE else uv.UV_WRITABLE_PIPE));
-        slot.data.stream = @ptrCast(pipe.*);
-    }
-    h.impl = .{ .child = .{ .proc = proc, .stdin = pipes[0] } };
+    h.impl = .{ .child = .{ .proc = proc } };
     const c = &h.impl.child;
-    c.pipes = .{ Handle.newStream(rt, @ptrCast(pipes[1]), true), Handle.newStream(rt, @ptrCast(pipes[2]), true) };
+    if (inherit) {
+        for (&stdio, 0..) |*slot, i| {
+            slot.* = std.mem.zeroes(uv.uv_stdio_container_t);
+            slot.flags = uv.UV_INHERIT_FD;
+            slot.data.fd = @intCast(i);
+        }
+    } else {
+        var pipes: [3]*uv.uv_pipe_t = undefined;
+        for (&pipes, &stdio, 0..) |*pipe, *slot, i| {
+            pipe.* = newUv(uv.uv_pipe_t);
+            _ = uv.uv_pipe_init(rt.loop, pipe.*, 0);
+            slot.* = std.mem.zeroes(uv.uv_stdio_container_t);
+            slot.flags = @intCast(uv.UV_CREATE_PIPE | (if (i == 0) uv.UV_READABLE_PIPE else uv.UV_WRITABLE_PIPE));
+            slot.data.stream = @ptrCast(pipe.*);
+        }
+        c.stdin = pipes[0];
+        c.pipes = .{ Handle.newStream(rt, @ptrCast(pipes[1]), true), Handle.newStream(rt, @ptrCast(pipes[2]), true) };
+    }
 
     var options = std.mem.zeroes(uv.uv_process_options_t);
     options.file = argv[0];

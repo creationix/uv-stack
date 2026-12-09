@@ -1,0 +1,131 @@
+// timeout [-s SIGNAL] [-k KILL_AFTER] DURATION COMMAND [ARG...]
+//
+// Run COMMAND, sharing this process's standard streams. If it is still
+// running after DURATION whole seconds, send it SIGNAL (default SIGTERM) and,
+// with -k, SIGKILL KILL_AFTER seconds later if it has not exited by then.
+// DURATION 0 disables the deadline. SIGINT and SIGTERM sent to timeout are
+// passed on to the command.
+//
+// Status: the command's own status; 124 if the deadline passed (137 if it
+// had to be killed); 128 + N if the command died of signal N; 125 for a
+// usage error; 126 if COMMAND could not be run, 127 if it was not found.
+// Only the direct child is managed, not processes it starts in turn.
+
+task main() -> Unit {
+  let given = args()
+  let mut signal_name = "SIGTERM"
+  let mut kill_after = 0
+  let mut i = 0
+  loop {
+    let arg = match given.get(i) {
+      Some(a) => a
+      None => usage()
+    }
+    if arg == "-s" {
+      signal_name = normalize(given.get(i + 1))
+      i = i + 2
+    } else if arg == "-k" {
+      kill_after = seconds(given.get(i + 1))
+      i = i + 2
+    } else {
+      break
+    }
+  }
+  let duration = seconds(given.get(i))
+  let command = match given.get(i + 1) {
+    Some(c) => c
+    None => usage()
+  }
+
+  let child = process.spawn_inherit(command, given.slice(i + 2, given.len()))
+  defer child.close()
+  let term = signal.watch("SIGTERM")
+  let interrupt = signal.watch("SIGINT")
+  defer term.close()
+  defer interrupt.close()
+
+  // Until the deadline.
+  if duration > 0 {
+    let deadline = timer.start(duration * 1000, 0)
+    defer deadline.close()
+    loop {
+      wait {
+        child.Exit(status) => finish(status, false)
+        child.Error(err) => cannot_run(command, err)
+        term.Received => child.kill("SIGTERM")
+        interrupt.Received => child.kill("SIGINT")
+        deadline.Tick => break
+      }
+    }
+    child.kill(signal_name)
+  }
+
+  // After it, or with no deadline at all: until the command exits.
+  let grace = timer.start(if kill_after > 0 { kill_after * 1000 } else { 0 }, 0)
+  defer grace.close()
+  let mut armed = kill_after > 0 && duration > 0
+  loop {
+    wait {
+      child.Exit(status) => finish(status, duration > 0)
+      child.Error(err) => cannot_run(command, err)
+      term.Received => child.kill("SIGTERM")
+      interrupt.Received => child.kill("SIGINT")
+      grace.Tick => if armed {
+        child.kill("SIGKILL")
+        armed = false
+      }
+    }
+  }
+}
+
+fn finish(status: ExitStatus, timed_out: Bool) -> Never {
+  match status {
+    Exited(code) => exit(if timed_out { 124 } else { code })
+    Signaled(name) => {
+      if timed_out { exit(if name == "SIGKILL" { 137 } else { 124 }) }
+      match process.signal_number(name) {
+        Some(n) => exit(128 + n)
+        None => exit(255)
+      }
+    }
+  }
+}
+
+fn cannot_run(command: String, err: Error) -> Never {
+  eprint("timeout: \(command): \(err.message)")
+  exit(if err.code == "ENOENT" { 127 } else { 126 })
+}
+
+/// A whole number of seconds, or a usage error.
+fn seconds(text: Option<String>) -> Int {
+  let n = match text {
+    Some(t) => match Int.parse(t) {
+      Some(n) => n
+      None => -1
+    }
+    None => -1
+  }
+  if n < 0 || n > 2_000_000 { usage() }
+  n
+}
+
+/// "TERM" and "SIGTERM" both name SIGTERM.
+fn normalize(name: Option<String>) -> String {
+  let given = match name {
+    Some(n) => n
+    None => usage()
+  }
+  let full = if given.bytes().slice(0, 3) == b"SIG" { given } else { "SIG\(given)" }
+  match process.signal_number(full) {
+    Some(_) => full
+    None => {
+      eprint("timeout: unknown signal \(given)")
+      exit(125)
+    }
+  }
+}
+
+fn usage() -> Never {
+  eprint("usage: timeout [-s SIGNAL] [-k KILL_AFTER] DURATION COMMAND [ARG...]")
+  exit(125)
+}
