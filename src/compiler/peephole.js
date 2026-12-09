@@ -2,12 +2,15 @@
 // every branch target is an instruction index, and only makes local rewrites
 // that keep the verifier's view of the stacks intact: jump threading, removal
 // of values that are pushed only to be dropped, and fusion of common
-// instruction pairs into the single-instruction forms of the catalog.
+// instruction pairs into the single-instruction forms of the catalog, and
+// removal of stores to locals that nothing reads again.
 //
 // Cleanup ranges ([start, end) pairs, with a handler for each in `cleanups`)
 // are kept in step: a boundary between ranges is treated like a label, so no
 // rewrite merges instructions that unwind differently, and a handler, which
 // only unwinding reaches, counts as reached.
+
+import { ENDS, targetsOf, deadStores } from './liveness.js';
 
 const INVERT = { JTRUE: 'JFALSE', JFALSE: 'JTRUE', JILT: 'JIGE', JIGE: 'JILT', JIGT: 'JILE', JILE: 'JIGT', JIEQ: 'JINE', JINE: 'JIEQ' };
 const JUMPS = new Set(['JMP', ...Object.keys(INVERT)]);
@@ -15,18 +18,10 @@ const JUMPS = new Set(['JMP', ...Object.keys(INVERT)]);
 const FUSED = {
   ILT: ['JILT', 'JIGE'], IGT: ['JIGT', 'JILE'], ILE: ['JILE', 'JIGT'], IGE: ['JIGE', 'JILT'], EQ_INT: ['JIEQ', 'JINE'],
 };
-/** Instructions after which control never falls through. */
-const ENDS = new Set(['JMP', 'RET', 'RETR', 'RET_UNIT', 'FAIL', 'SWITCH', 'AWAIT', 'WAIT_EVENT', 'RESUME']);
 /** Pushes without side effects, and the drop that undoes each. */
 const PURE = { UNIT: 'DROP', BOOL: 'DROP', BYTE: 'DROP', INT: 'DROP', GET: 'DROP', STRING: 'DROPR', BYTES: 'DROPR', GETR: 'DROPR' };
 const I64_MIN = -(2n ** 63n);
 
-const targetsOf = (ins) => {
-  if (JUMPS.has(ins[0])) return [ins[1]];
-  if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') return ins[2];
-  if (ins[0] === 'WAIT_EVENT') return ins[1].map((arm) => arm[2]);
-  return [];
-};
 const retarget = (ins, fn) => {
   if (JUMPS.has(ins[0])) ins[1] = fn(ins[1]);
   else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2] = ins[2].map(fn);
@@ -72,6 +67,13 @@ function round(input, tables) {
   }
   if (reached.includes(false)) {
     code = compact(code.map((ins, i) => (reached[i] ? ins : null)), tables);
+    changed = true;
+  }
+
+  // A store nothing reads again goes; a pushed value it took is dropped.
+  const dead = deadStores(code, tables.cleanups);
+  if (dead) {
+    code = compact(dead, tables);
     changed = true;
   }
 

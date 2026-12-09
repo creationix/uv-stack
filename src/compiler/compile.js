@@ -5,6 +5,7 @@ import { CATALOG, SOURCE_NAMES, STD_TYPES, eventsFor, paramsOf, purityOf } from 
 import { parse } from './parser.js';
 import { CompileError } from './lexer.js';
 import { optimize } from './peephole.js';
+import { shareSlots } from './liveness.js';
 
 const { Unit, Bool, Byte, Int, Str, Bytes, Never } = T;
 const INT_MIN = -(2n ** 63n), INT_MAX = 2n ** 63n - 1n;
@@ -278,8 +279,9 @@ class FnGen {
       else if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) arm[2] = at(arm[2]);
     }
     const tids = this.locals.map((ty) => this.b.tid(ty));
-    const { code, cleanups, masked } = optimize(this.code, ...this.tables());
-    return { name: decl.name, mode, params: tids.slice(0, params.length), result: this.b.tid(ret), locals: tids.slice(params.length), code, cleanups, masked };
+    const opt = optimize(this.code, ...this.tables());
+    const { code, types } = shareSlots(opt.code, opt.cleanups, tids, params.length);
+    return { name: decl.name, mode, params: tids.slice(0, params.length), result: this.b.tid(ret), locals: types.slice(params.length), code, cleanups: opt.cleanups, masked: opt.masked };
   }
 
   /** Cleanup ranges and masked ranges, from the handler each instruction was emitted under. */

@@ -333,7 +333,8 @@ section { padding: 4.5rem 0; }
 <pre><code class="language-uvs" data-channels="interval:1 deadline:2">let expired = wait {
   interval.Tick => false
   deadline.Tick => true
-}</code></pre>
+}
+if expired { break }</code></pre>
       <span class="arrow" aria-hidden="true">→</span>
 <pre><code class="language-uva" data-channels="l0:1 l1:2">  WAIT_EVENT l0:0:L15 l1:0:L17
 L15:
@@ -342,7 +343,7 @@ L15:
 L17:
   BOOL 1         # deadline.Tick
 L18:
-  TEE l3         # expired</code></pre>
+  JTRUE L27      # if expired { break }</code></pre>
     </div>
     <div class="chain">
       <div><b>.uvs / .uva</b><span>source or assembly</span></div>

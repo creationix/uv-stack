@@ -141,15 +141,19 @@ The fused instructions and the peephole pass gave `loop` the rest.
 * **Block-scoped defer** (UVSB 0.4). The compiler emits deferred calls inline on normal exits, and
   each body's cleanup ranges send traps and cancellation to a landing pad. The run-time defer stack,
   its captured arguments and both `DEFER` opcodes are gone, at a cost of about 4% in module size.
+* **Liveness in the compiler** (`src/compiler/liveness.js`). The verifier computes reference-slot
+  liveness for the collector; the compiler now computes it over all locals, with the same rule for a
+  trap's edge to its landing pad. The peephole pass removes stores nothing reads (`TEER x` after a
+  wait arm that binds a field it uses once was the common case), and locals of one type that are never
+  live together share a slot. Over the examples and UVBox applets: 17,120 to 16,806 bytes, 2,955 to
+  2,863 instructions, 330 to 209 locals. Run times didn't move beyond noise; the gain is smaller
+  frames for parked tasks.
 
 ### Still open
 
 * **Unboxed sums.** `Option` of a reference as a null pointer and field-free enums as small integers,
   with `SOME`, `NONE`, `JNONE` and a `TRY` for `?`.
 * **A list iteration instruction.** A `for` header is still four instructions and its step two.
-* **Dead stores.** `TEER x` where `x` is never read again is common after a wait arm binds a field
-  only to use it once. Removing it needs liveness. The verifier now computes reference-slot liveness
-  for the collector; the compiler could use the same analysis to drop the store.
 * **Fixed-width instructions on disk**, so that a loader verifies in place and decodes nothing.
 
 **A ready wait may continue within its quantum** (small, semantic).

@@ -5,6 +5,7 @@ task main() -> Unit {
     opening.Opened(file) => file
     opening.Error(err) => { log(err); return }
   }
+  defer out.close()
   let chunk = "0123456789abcdef".bytes()
   let mut i = 0
   loop {

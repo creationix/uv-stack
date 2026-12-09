@@ -1,5 +1,6 @@
 // Binary module format, assembler and verifier.
 import test from 'node:test';
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { assemble, disassemble, encodeModule, decodeModule, compile, FormatError } from '../src/index.js';
 import { hex, runSource, check as checkBytes, VerifyError, LoadError } from './helpers.js';
@@ -237,6 +238,11 @@ good:
   assert.throws(() => check(asm('.func task main [] -> 0 locals []\n UNIT\n RET\n.end\n.func fn f [] -> 3 locals []\n RET_UNIT\n.end')), VerifyError);
 });
 
+test('the benchmarks compile', () => {
+  const dir = new URL('../bench/', import.meta.url);
+  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith('.uvs'))) compile(fs.readFileSync(new URL(f, dir), 'utf8'));
+});
+
 test('the peephole pass threads jumps and fuses pairs without changing behavior', async () => {
   const src = `task main() -> Unit {
   let mut i = 0
@@ -252,6 +258,73 @@ test('the peephole pass threads jumps and fuses pairs without changing behavior'
   for (const op of ['INC', 'JIEQ', 'IADDI']) assert.ok(ops.includes(op), op);
   assert.ok(!ops.includes('UNIT'), 'no value is pushed just to be dropped');
   assert.deepEqual(await runSource(src), ['6 5']);
+});
+
+test('the compiler drops stores nothing reads and lets dead locals share a slot', async () => {
+  // a and b are each read twice, so each needs a slot, but never both at once;
+  // the same goes for x and y. Nothing reads err, and c is read once, straight
+  // from the stack, so neither gets a slot. t and the copy its defer keeps are
+  // live together, and done is a source.
+  const src = `task main() -> Unit {
+  let a = "one"
+  print(a)
+  print(a)
+  let b = "two"
+  print(b)
+  print(b)
+  let x = 3
+  let y = x * x
+  print("\\(y) \\(y)")
+  let c = "three"
+  print(c)
+  let t = timer.start(1, 0)
+  defer t.close()
+  let done = t.released()
+  wait { t.Tick => print("tick") }
+  t.close()
+  wait {
+    done.Done => print("released")
+    done.Error(err) => print("error")
+  }
+}`;
+  const fn = compile(src).functions[0];
+  const names = { 4: 'String', 3: 'Int' };
+  assert.deepEqual(fn.locals.map((t) => names[t] ?? 'handle or source').sort(),
+    ['Int', 'String', 'handle or source', 'handle or source', 'handle or source']);
+  assert.deepEqual(await runSource(src), ['one', 'one', 'two', 'two', '9 9', 'three', 'tick', 'released']);
+
+  // what a defer captured stays in its own slot until the block ends, though its name is dead
+  assert.deepEqual(await runSource(`task main() -> Unit {
+  let a = "first"
+  defer print(a)
+  let b = "second"
+  print(b)
+  print(b)
+  let c = "third"
+  print(c)
+  print(c)
+}`), ['second', 'second', 'third', 'third', 'first']);
+
+  // a loop that only a trap leaves: the copy is read by the landing pad alone
+  assert.deepEqual(await runSource(`task spin(n: Int) -> Unit {
+  let a = "cleanup"
+  defer print(a)
+  let mut i = n
+  loop {
+    let b = "pass \\(i)"
+    print(b)
+    print(b)
+    i = i - 1
+    print("\\(10 / i)")
+  }
+}
+task main() -> Unit {
+  let s = spawn spin(1)
+  wait {
+    s.Done => print("done")
+    s.Error(e) => print(e.code)
+  }
+}`), ['pass 1', 'pass 1', 'cleanup', 'DivideByZero']);
 });
 
 const RELEASE = ['.type [19,"uv.Timer"]', '.type [20,3]', '.type [16,"core.Error",0,[["code",4],["message",4],["native",7]]]',
