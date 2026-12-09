@@ -1,8 +1,8 @@
 # Design note: handle lifetimes
 
-**Status:** steps 1 and 2 are built (unreleased); step 3 is a proposal that may never be needed.
+**Status:** both steps are built (unreleased). Linear handles were considered and dropped.
 
-A program leaks a handle when it opens a timer, socket, file, child, listener or signal watch and never closes it. In a long-running server, one error path that misses a `close` leaks a file descriptor every time it's taken. This note fixes that in three steps, simplest first, and stops after any step that turns out to be enough. Steps 1 and 2 are small. Step 3 is listed so it isn't forgotten, not because it's planned.
+A program leaks a handle when it opens a timer, socket, file, child, listener or signal watch and never closes it. In a long-running server, one error path that misses a `close` leaks a file descriptor every time it's taken. This note fixes that in two small steps, simplest first.
 
 ## What we have today
 
@@ -65,14 +65,6 @@ Such a binding must be closed somewhere in its block, by `defer x.close()` or `x
 
 **What it found.** The examples, the UVBox applets and every program on the site already passed. Programs in eight tests didn't: stall tests and timing tests that left a pause timer, a child or its pipe open. They now close them, and the stall tests still stall.
 
-## Step 3, only if 1 and 2 aren't enough: linear handles
+## Not doing: linear handles
 
-[Encantis](https://github.com/creationix/encantis) has minimal linear values: no copying, no discarding, no storing in memory. `linear x` adds the obligation, `consume` removes it, and a flow pass checks every path. Applied here, a `linear` binding of a handle would have to be closed, or handed on, exactly once on every path. A use after close would become a compile error.
-
-It fits block-scoped `defer`, and it needs no change to the bytecode or the VM. It doesn't fit handles as easily as it fits Encantis's allocator marks:
-
-- **Operations borrow.** `read`, `write` and `stat` would have to borrow the handle without consuming it, and only `close` consumes it. Encantis threads the value through instead, which would be noisy here.
-- **Handles are shared between tasks.** `nc` gives one connection to a reader task and a writer task.
-- **Handles are stored.** They live in maps, records and options, and they arrive in events.
-
-So it would be opt-in per binding, and would refuse storage. It would need the per-path flow analysis that step 2 avoids, over wait arms, match arms, loops, `spawn` and `defer`. Revisit it only if real programs still leak or use handles after close once steps 1 and 2 are in.
+[Encantis](https://github.com/creationix/encantis)'s minimal linear values were considered as a third step: a `linear` binding of a handle would have to be closed, or handed on, exactly once on every path, and a use after close would be a compile error. Decided against (2026-12-09). Handles here are shared between tasks, stored in maps and records, and delivered in events, and every operation would have to borrow rather than consume them. That's a per-path flow analysis and an opt-in qualifier for a case that block-scoped `defer`, the close check and the collector already cover. A use after close stays a run-time trap.
