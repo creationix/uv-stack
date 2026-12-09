@@ -1,0 +1,180 @@
+// TCP publish/subscribe broker: the UDP example's protocol over streams,
+// with one task per connection.
+//
+//   broker [PORT [HOST]]    default 9000 on 127.0.0.1
+//
+// Each frame on a connection is one packet encoded as a wire Bytes value:
+// its length as LEB128, then the packet. Clients send Command packets and
+// receive Reply packets. A publish goes to every connection subscribed to
+// its topic when it arrives, the publisher's own included; nothing is kept
+// for later. Writes are not awaited: a subscriber that reads slowly
+// buffers in the broker.
+
+fn valid_topic(s: String) -> Bool {
+  if s.is_empty() { return false }
+  for b in s.bytes().to_list() {
+    if !byte.is_ascii_alnum(b) && !b"._-".contains(b) { return false }
+  }
+  return true
+}
+
+@wire newtype Topic(String) where valid_topic
+
+@wire enum Command {
+  Subscribe(Topic) = 1
+  Publish(Topic, Bytes) = 2
+  Unsubscribe(Topic) = 3
+  Ping = 4
+}
+
+@wire enum Reply {
+  Message(Topic, Bytes) = 1
+  Pong = 2
+}
+
+task main() -> Unit {
+  let given = args()
+  let port = match given.get(0) {
+    Some(text) => match Int.parse(text) {
+      Some(n) => n
+      None => usage()
+    }
+    None => 9000
+  }
+  let host = match given.get(1) {
+    Some(h) => h
+    None => "127.0.0.1"
+  }
+  let listener = tcp.listen(host, port, 4096)
+  defer listener.close()
+
+  // Every open connection by id, and the ids subscribed to each topic.
+  let clients = Map<Int, TcpStream>.new()
+  let members = Map<Topic, Set<Int>>.new()
+  let mut next = 0
+  loop {
+    let peer = wait {
+      listener.Ready(_) => continue
+      listener.Connection(peer) => peer
+      listener.Error(err) => { log(err); return }
+    }
+    next = next + 1
+    clients.set(next, peer)
+    spawn session(next, peer, clients, members)
+  }
+}
+
+/// One connection: read frames until it ends, then forget it.
+task session(id: Int, peer: TcpStream, clients: Map<Int, TcpStream>, members: Map<Topic, Set<Int>>) -> Unit {
+  defer peer.close()
+  let mine = Set<Topic>.new()
+  defer leave(id, mine, clients, members)
+
+  let mut pending = b""
+  loop {
+    let reading = peer.read()
+    let chunk = wait {
+      reading.Data(chunk) => chunk
+      reading.Eof => return
+      reading.Error(_) => return
+    }
+    pending = if pending.is_empty() { chunk } else { Bytes.concat([pending, chunk]) }
+    loop {
+      match next_frame(pending) {
+        Partial => break
+        Invalid => return
+        Whole(packet, rest) => {
+          pending = rest
+          match Command.decode(packet) {
+            Err(_) => return
+            Ok(command) => handle(id, peer, command, mine, clients, members)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn handle(id: Int, peer: TcpStream, command: Command, mine: Set<Topic>, clients: Map<Int, TcpStream>, members: Map<Topic, Set<Int>>) -> Unit {
+  match command {
+    Subscribe(topic) => {
+      mine.insert(topic)
+      match members.get(topic) {
+        Some(group) => { group.insert(id) }
+        None => {
+          let group = Set<Int>.new()
+          group.insert(id)
+          members.set(topic, group)
+        }
+      }
+    }
+    Unsubscribe(topic) => {
+      mine.remove(topic)
+      unsubscribe(id, topic, members)
+    }
+    Ping => { let _ = peer.write(Reply.Pong.encode().encode()) }
+    Publish(topic, body) => {
+      match members.get(topic) {
+        None => {}
+        Some(group) => {
+          let frame = Reply.Message(topic, body).encode().encode()
+          for member in group.values() {
+            match clients.get(member) {
+              Some(stream) => { let _ = stream.write(frame) }
+              None => {}
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn unsubscribe(id: Int, topic: Topic, members: Map<Topic, Set<Int>>) -> Unit {
+  match members.get(topic) {
+    None => {}
+    Some(group) => {
+      group.remove(id)
+      if group.is_empty() { members.remove(topic) }
+    }
+  }
+}
+
+fn leave(id: Int, mine: Set<Topic>, clients: Map<Int, TcpStream>, members: Map<Topic, Set<Int>>) -> Unit {
+  clients.remove(id)
+  for topic in mine.values() { unsubscribe(id, topic, members) }
+}
+
+enum Frame {
+  Partial
+  Invalid
+  Whole(Bytes, Bytes)
+}
+
+/// The first frame in `buffer`, and what follows it. A length takes at most
+/// three LEB128 bytes, since a packet is at most 1 MiB.
+fn next_frame(buffer: Bytes) -> Frame {
+  let mut size = 0
+  let mut scale = 1
+  let mut at = 0
+  loop {
+    if at == 3 { return Invalid }
+    let b = match buffer.get(at) {
+      Some(b) => b.to_int()
+      None => return Partial
+    }
+    size = size + (b % 128) * scale
+    scale = scale * 128
+    at = at + 1
+    if b < 128 { break }
+  }
+  if size > 1048576 { return Invalid }
+  let end = at + size
+  if buffer.len() < end { return Partial }
+  Whole(buffer.slice(at, end), buffer.slice(end, buffer.len()))
+}
+
+fn usage() -> Never {
+  eprint("usage: broker [PORT [HOST]]")
+  exit(2)
+}
