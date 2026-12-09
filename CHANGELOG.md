@@ -5,6 +5,12 @@ description: Every version of the UVStack language, bytecode and VM. Breaking ch
 
 Each version of the specification, the UVSB bytecode and the tools that implement them. **Breaking** marks a change that makes existing modules or source stop working: a VM rejects a module whose version it doesn't implement. The [blog](/blog/) explains the reasoning behind the bigger changes.
 
+## Unreleased
+
+### Wire types
+
+- **Breaking:** JSON names an enum's case directly, as serde's externally tagged form does, in place of `{"case":…,"fields":[…]}`. A case without fields is its name as a string, `"None"`; one with one field is a one-member object holding that field, `{"Some":x}`; one with several holds an array of them, `{"Publish":["news","aGk="]}`. The binary encoding and the bytecode are unchanged. The 581 golden vectors were migrated mechanically, keeping every expected result.
+
 ## 0.5 · 2026-12-08
 
 Cleanup belongs to blocks, and handles can no longer leak for the life of a run. [Handle lifetimes](/docs/handle-lifetimes.md) explains the handle changes. **Modules are UVSB 0.4:** a 0.5 runtime rejects UVSB 0.3 modules, so rebuild them from source.

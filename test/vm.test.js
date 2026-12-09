@@ -145,7 +145,7 @@ task main() -> Unit {
   print(show(Command.decode(b"\\x01\\x01a\\x00")))
   print(show(Command.decode_json("[]".bytes())))
 }`);
-  assert.deepEqual(out, ['rejected', 'true', '{"case":"Publish","fields":["news","aGk="]}', 'publish news 2', 'publish news 2',
+  assert.deepEqual(out, ['rejected', 'true', '{"Publish":["news","aGk="]}', 'publish news 2', 'publish news 2',
     'invalid value', 'trailing', 'error']);
 });
 

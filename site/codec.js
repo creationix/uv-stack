@@ -47,9 +47,7 @@ export function encode(name, topic, body = new Uint8Array()) {
 
 /** Canonical JSON for a decoded or constructed Command */
 export function json(name, topic, body) {
-  const fields = [topic]
-  if (name === 'Publish') fields.push(base64(body))
-  return JSON.stringify({ case: name, fields })
+  return JSON.stringify({ [name]: name === 'Publish' ? [topic, base64(body)] : topic })
 }
 
 class DecodeError extends Error {}

@@ -295,16 +295,28 @@ const SchemaDecoder = struct {
                 return heap.arrayOwned(try d.fields(ty.items, ordered, depth), types.maskOf(ty.items));
             },
             .option, .result, .enumeration => {
-                if (n.* != .object or n.object.len != 2) return d.fail(.JsonShape);
-                const name = member(n.object, "case") orelse return d.fail(.JsonShape);
-                const items = member(n.object, "fields") orelse return d.fail(.JsonShape);
-                if (name.* != .string or items.* != .array) return d.fail(.JsonShape);
+                // A case without fields is its name. Any other is an object with
+                // one member, named for the case, holding its one field, or an
+                // array of its fields.
+                const name: []const u8, const payload: ?*const Node = switch (n.*) {
+                    .string => .{ n.string, null },
+                    .object => if (n.object.len == 1) .{ n.object[0].key, &n.object[0].val } else return d.fail(.JsonShape),
+                    else => return d.fail(.JsonShape),
+                };
                 const ord = for (ty.cases, 0..) |c, i| {
-                    if (std.mem.eql(u8, c.name, name.string)) break i;
+                    if (std.mem.eql(u8, c.name, name)) break i;
                 } else return d.fail(.InvalidTag);
                 const c = &ty.cases[ord];
-                if (items.array.len != c.fields.len) return d.fail(.JsonShape);
-                const vals = try d.fields(c.fields, items.array, depth);
+                const items: []const Node = switch (c.fields.len) {
+                    0 => if (payload == null) &.{} else return d.fail(.JsonShape),
+                    1 => (payload orelse return d.fail(.JsonShape))[0..1],
+                    else => blk: {
+                        const p = payload orelse return d.fail(.JsonShape);
+                        if (p.* != .array or p.array.len != c.fields.len) return d.fail(.JsonShape);
+                        break :blk p.array;
+                    },
+                };
+                const vals = try d.fields(c.fields, items, depth);
                 defer util.gpa.free(vals);
                 return heap.variant(@intCast(ord), vals, types.maskOf(c.fields));
             },
@@ -419,10 +431,11 @@ const Encoder = struct {
             .option, .result, .enumeration => {
                 const x = v.variant();
                 const c = &ty.cases[x.tag];
-                e.out.pushSlice("{\"case\":");
+                if (c.fields.len == 0) return e.quote(c.name);
+                e.out.push('{');
                 e.quote(c.name);
-                e.out.pushSlice(",\"fields\":");
-                try e.list(c.fields, null, x.fields(), depth);
+                e.out.push(':');
+                if (c.fields.len == 1) try e.enc(c.fields[0], x.fields()[0], depth + 1) else try e.list(c.fields, null, x.fields(), depth);
                 e.out.push('}');
             },
             else => unreachable,
