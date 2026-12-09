@@ -1,0 +1,8 @@
+// pwd: print the current working directory. Options are not accepted.
+task main() -> Unit {
+  if args().len() != 0 {
+    eprint("usage: pwd")
+    exit(2)
+  }
+  print(process.cwd())
+}

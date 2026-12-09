@@ -1,0 +1,77 @@
+// tee [-a] [FILE...]: copy standard input to standard output and to each
+// FILE, truncating it first or, with -a, appending. A file that cannot be
+// opened or written is reported and dropped, and the status is then 1.
+//
+// Each chunk is written to every output before the next is read, so memory
+// stays bounded by one chunk whatever the speed of the slowest output.
+
+task open_all(paths: List<String>, mode: OpenMode, outs: Map<String, WriteStream>) -> Bool {
+  let mut ok = true
+  for path in paths {
+    let opening = fs.open(path, mode)
+    wait {
+      opening.Opened(file) => outs.set(path, file.writer())
+      opening.Error(err) => {
+        eprint("tee: \(path): \(err.message)")
+        ok = false
+      }
+    }
+  }
+  ok
+}
+
+task main() -> Unit {
+  let all = args()
+  let append = all.get(0) == Some("-a")
+  let paths = if append { all.slice(1, all.len()) } else { all }
+  let outs = Map<String, WriteStream>.new()
+  let mut ok = open_all(paths, if append { CreateAppend } else { CreateTruncate }, outs)
+  let stdout = io.stdout()
+  let input = io.stdin()
+
+  loop {
+    let reading = input.read()
+    let chunk = wait {
+      reading.Data(bytes) => bytes
+      reading.Eof => break
+      reading.Error(err) => {
+        eprint("tee: standard input: \(err.message)")
+        exit(1)
+      }
+    }
+    // Standard output and every file write at once; then wait for each.
+    let to_stdout = stdout.write(chunk)
+    for path in paths {
+      match outs.get(path) {
+        Some(out) => {
+          let writing = out.write(chunk)
+          wait {
+            writing.Done => {}
+            writing.Error(err) => {
+              eprint("tee: \(path): \(err.message)")
+              out.close()
+              outs.remove(path)
+              ok = false
+            }
+          }
+        }
+        None => {}
+      }
+    }
+    wait {
+      to_stdout.Done => {}
+      to_stdout.Error(err) => {
+        if err.code == "EPIPE" { exit(141) }
+        eprint("tee: write error: \(err.message)")
+        exit(1)
+      }
+    }
+  }
+  for path in paths {
+    match outs.get(path) {
+      Some(out) => out.close()
+      None => {}
+    }
+  }
+  if !ok { exit(1) }
+}

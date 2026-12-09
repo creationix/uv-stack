@@ -1,0 +1,24 @@
+// sleep SECONDS: wait for a whole, nonnegative number of seconds.
+// SIGINT or SIGTERM ends the wait early with status 128 + the signal number.
+task main() -> Unit {
+  let given = args()
+  let text = match given.get(0) {
+    Some(t) => if given.len() == 1 { t } else { "" }
+    None => ""
+  }
+  if text == "" {
+    eprint("usage: \(program_name()) SECONDS")
+    exit(2)
+  }
+  let seconds = match Int.parse(text) {
+    Some(n) => n
+    None => -1
+  }
+  if seconds < 0 || seconds > 2_000_000 {
+    eprint("\(program_name()): invalid time interval '\(text)'")
+    exit(2)
+  }
+  let alarm = timer.start(seconds * 1000, 0)
+  defer alarm.close()
+  wait { alarm.Tick => {} }
+}
