@@ -48,7 +48,7 @@ The runtime opens its own executable through `uv_exepath` (on Linux, `/proc/self
 - **Single program:** the one module runs with every argument, dashes included. `program_name()` is the executable's base name.
 - **Multicall:** if the executable's base name is an applet's name (a symlink or hard link), that applet runs with every argument. Otherwise the first argument names the applet and the rest are its arguments. `--list` prints the applet names, and `--help` or no arguments print usage, status 0. An unknown name is reported with status 2. `program_name()` is the applet's name.
 
-The selected module is decoded, verified and linked against the runtime's catalog before anything runs, exactly as for a module file; a module that fails is reported with status 126, and the other applets still run. See [Programs as commands](UVStack-0.3.md#programs-as-commands) for exit statuses.
+The selected module is decoded, verified and linked against the runtime's catalog before anything runs, exactly as for a module file; a module that fails is reported with status 126, and the other applets still run. See [Programs as commands](UVStack-0.4.md#programs-as-commands) for exit statuses.
 
 ## The JavaScript API
 

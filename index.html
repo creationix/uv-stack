@@ -160,7 +160,7 @@ section { padding: 4.5rem 0; }
     <a class="brand" href="/"><img src="/site/mark.svg" alt="">uvstack</a>
     <nav class="site-nav">
       <a href="/examples/">Examples</a>
-      <a href="/docs/UVStack-0.3.md">Spec</a>
+      <a href="/docs/UVStack-0.4.md">Spec</a>
       <a href="/CHANGELOG.md">Changelog</a>
       <a href="/blog/">Blog</a>
       <a class="wide-only" href="https://github.com/creationix/uv-stack">GitHub</a>
@@ -181,7 +181,7 @@ section { padding: 4.5rem 0; }
         <div class="actions">
           <a class="button primary" href="#run">Run it</a>
           <a class="button" href="/examples/">Examples</a>
-          <a class="button" href="/docs/UVStack-0.3.md">Read the spec</a>
+          <a class="button" href="/docs/UVStack-0.4.md">Read the spec</a>
         </div>
       </div>
     </div>
@@ -214,7 +214,7 @@ section { padding: 4.5rem 0; }
         </div>
       </div>
     </figure>
-    <p class="status"><b>v0.3 · design draft.</b> The language and bytecode still change between versions; the <a href="/CHANGELOG.md">changelog</a> lists what broke. The VM runs on Linux and macOS.</p>
+    <p class="status"><b>v0.4 · design draft.</b> The language and bytecode still change between versions; the <a href="/CHANGELOG.md">changelog</a> lists what broke. The VM runs on Linux and macOS.</p>
   </div>
 </section>
 
@@ -412,12 +412,12 @@ uvstack-vm --check &lt;module.uvsb&gt;</code></pre>
       <div>
         <h3>Changelog <a href="/CHANGELOG.md">all versions →</a></h3>
         <div class="release">
-          <span class="tag">0.3 · 2026-11-25</span>
+          <span class="tag">0.4 · 2026-12-08</span>
           <ul>
-            <li><b>Breaking:</b> scalars and references on separate operand stacks, so every move instruction has an <code>R</code> form.</li>
-            <li><b>Breaking:</b> operand stacks must be empty at <code>WAIT_EVENT</code>, <code>AWAIT</code> and a call to a task.</li>
-            <li><code>AWAIT</code>: submit an operation and branch on its event in one instruction.</li>
-            <li>Fused instructions and a peephole pass in the compiler.</li>
+            <li><b>Breaking:</b> <code>defer</code> inside a loop is a compile error.</li>
+            <li><b>Breaking:</b> exit statuses: 70 for a runtime fault, 126 for an invalid module, 128 + N when stopped by a signal.</li>
+            <li><code>exit</code>, <code>-&gt; Never</code>, standard streams, signals, DNS and one host catalog for the VM and the compiler.</li>
+            <li>Packed executables, static Linux runtimes, and <a href="/examples/uvbox/README.md">UVBox</a>. The bytecode is still UVSB 0.3.</li>
           </ul>
         </div>
       </div>
@@ -437,7 +437,7 @@ uvstack-vm --check &lt;module.uvsb&gt;</code></pre>
 <footer class="site-footer">
   <div class="wrap">
     <span>uvstack · a language and bytecode for event loops</span>
-    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.3.md">Spec</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/CHANGELOG.md">Changelog</a><a href="/blog/">Blog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
+    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.4.md">Spec</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/CHANGELOG.md">Changelog</a><a href="/blog/">Blog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
   </div>
 </footer>
 </body>
