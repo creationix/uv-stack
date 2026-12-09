@@ -35,43 +35,49 @@ task main() -> Unit {
     write(out, read_stream(io.stdin(), lines))
     return
   }
-  let mut file = open(path)
-  let mut offset = 0
-  let mut kept = b""
+  // One pass per opening of the file. The first prints its last lines; a
+  // pass after a truncation prints the reopened file from its start. The
+  // file and the poll timer close as each pass ends.
+  let mut first = true
   loop {
-    match read_some(file, path) {
-      Some(chunk) => {
-        offset = offset + chunk.len()
-        kept = last_lines(Bytes.concat([kept, chunk]), lines)
-      }
-      None => break
-    }
-  }
-  write(out, kept)
-  if !follow { return }
-
-  let poll = timer.start(interval * 1000, interval * 1000)
-  defer poll.close()
-  loop {
-    wait { poll.Tick => {} }
-    let checking = file.stat()
-    let size = wait {
-      checking.Done(info) => info.size
-      checking.Error(err) => fail(path, err)
-    }
-    if size < offset {
-      eprint("tail: \(path): file truncated")
-      file.close()
-      file = open(path)
-      offset = 0
-    }
+    let file = open(path)
+    defer file.close()
+    let mut offset = 0
+    let mut kept = b""
     loop {
       match read_some(file, path) {
         Some(chunk) => {
           offset = offset + chunk.len()
-          write(out, chunk)
+          if first { kept = last_lines(Bytes.concat([kept, chunk]), lines) } else { write(out, chunk) }
         }
         None => break
+      }
+    }
+    if first { write(out, kept) }
+    first = false
+    if !follow { return }
+
+    let poll = timer.start(interval * 1000, interval * 1000)
+    defer poll.close()
+    loop {
+      wait { poll.Tick => {} }
+      let checking = file.stat()
+      let size = wait {
+        checking.Done(info) => info.size
+        checking.Error(err) => fail(path, err)
+      }
+      if size < offset {
+        eprint("tail: \(path): file truncated")
+        break
+      }
+      loop {
+        match read_some(file, path) {
+          Some(chunk) => {
+            offset = offset + chunk.len()
+            write(out, chunk)
+          }
+          None => break
+        }
       }
     }
   }

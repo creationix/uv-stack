@@ -74,6 +74,8 @@ The [review of 0.3](/blog/next.md) predicted that function-scoped `defer` would 
 
 The real fix is still block-scoped `defer`, which needs the compiler changes the review describes. For now `defer` inside a loop is a compile error, and a loop body that owns a resource goes in its own routine. It's a **breaking** change, made on purpose so that code relying on the current behaviour doesn't build up before the fix.
 
+*Update:* `defer` now belongs to its block (see the [changelog](/CHANGELOG.md)), and `cat`, `tail -f` and `watch` use it inside their loops.
+
 ### Standard input isn't one thing
 
 Before UVBox, a program could only `print`. Streaming standard input and output meant giving the guest stream handles over descriptors 0, 1 and 2. These turn out to be at least three kinds of thing:

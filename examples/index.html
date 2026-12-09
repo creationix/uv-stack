@@ -90,7 +90,7 @@
     <article class="example" id="cat">
       <header>
         <h2>cat.uvs</h2>
-        <p>Copies each file named on the command line to standard output. <code>main</code> calls the <code>copy</code> task directly, which runs it in the same coroutine, so the files are copied in order and each write finishes before the next read starts.</p>
+        <p>Copies each file named on the command line to standard output. Each pass of <code>main</code>'s loop opens one file and defers its close, which runs as that pass ends, so only one file is open at a time. <code>main</code> calls the <code>copy</code> task directly, which runs it in the same coroutine, so the files are copied in order and each write finishes before the next read starts.</p>
         <div class="meta"><span>waits on <span class="src ch1">opening</span> <span class="src ch2">reading</span> <span class="src ch3">writing</span></span><span>$ uvstack run examples/cat.uvs README.md</span></div>
       </header>
       <pre><code class="language-uvs" data-src="cat.uvs" data-channels="opening:1 reading:2 writing:3"></code></pre>

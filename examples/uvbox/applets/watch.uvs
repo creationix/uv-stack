@@ -30,32 +30,26 @@ task main() -> Unit {
   loop {
     print("Every \(interval)s: \(shown)")
     print("")
-    run(command, rest)
+    {
+      let child = process.spawn_inherit(command, rest)
+      defer child.close()
+      defer child.kill("SIGTERM") // stops the run if watch is interrupted; a no-op once it has exited
+      wait {
+        child.Exit(status) => match status {
+          Exited(0) => {}
+          Exited(code) => print("[exit status \(code)]")
+          Signaled(name) => print("[killed by \(name)]")
+        }
+        child.Error(err) => {
+          eprint("watch: \(command): \(err.message)")
+          exit(1)
+        }
+      }
+    }
     print("")
-    sleep(interval)
-  }
-}
-
-task sleep(seconds: Int) -> Unit {
-  let pause = timer.start(seconds * 1000, 0)
-  defer pause.close()
-  wait { pause.Tick => {} }
-}
-
-task run(command: String, rest: List<String>) -> Unit {
-  let child = process.spawn_inherit(command, rest)
-  defer child.close()
-  defer child.kill("SIGTERM") // a no-op once it has exited
-  wait {
-    child.Exit(status) => match status {
-      Exited(0) => {}
-      Exited(code) => print("[exit status \(code)]")
-      Signaled(name) => print("[killed by \(name)]")
-    }
-    child.Error(err) => {
-      eprint("watch: \(command): \(err.message)")
-      exit(1)
-    }
+    let pause = timer.start(interval * 1000, 0)
+    defer pause.close() // each round's timer closes as the round ends
+    wait { pause.Tick => {} }
   }
 }
 

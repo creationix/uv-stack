@@ -33,20 +33,6 @@ fn write_failed(err: Error) -> Unit {
   exit(1)
 }
 
-/// Copy one named file; it is closed before the next is opened.
-task copy_file(path: String, out: WriteStream) -> Bool {
-  let opening = fs.open(path, Read)
-  let file = wait {
-    opening.Opened(file) => file
-    opening.Error(err) => {
-      eprint("cat: \(path): \(err.message)")
-      return false
-    }
-  }
-  defer file.close()
-  copy(path, file.reader(), out)
-}
-
 task main() -> Unit {
   let out = io.stdout()
   let mut paths = args()
@@ -57,7 +43,17 @@ task main() -> Unit {
       if !copy("standard input", io.stdin(), out) { ok = false }
       continue
     }
-    if !copy_file(path, out) { ok = false }
+    let opening = fs.open(path, Read)
+    let file = wait {
+      opening.Opened(file) => file
+      opening.Error(err) => {
+        eprint("cat: \(path): \(err.message)")
+        ok = false
+        continue
+      }
+    }
+    defer file.close() // at the end of this iteration, before the next file opens
+    if !copy(path, file.reader(), out) { ok = false }
   }
   if !ok { exit(1) }
 }

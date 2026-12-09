@@ -136,11 +136,14 @@ The fused instructions and the peephole pass gave `loop` the rest.
 * **Codecs, refinement and cancel as catalog operations.** Same reasoning. As opcodes they carry their
   type operand and need no import entry.
 
+### Done since
+
+* **Block-scoped defer** (UVSB 0.4). The compiler emits deferred calls inline on normal exits, and
+  each body's cleanup ranges send traps and cancellation to a landing pad. The run-time defer stack,
+  its captured arguments and both `DEFER` opcodes are gone, at a cost of about 4% in module size.
+
 ### Still open
 
-* **Block-scoped defer.** With `defer` scoped to its block as in Zig, the compiler can emit cleanup
-  inline on normal exits and a static pc-range table can cover traps and cancellation. The run-time
-  defer stack, its captured arguments and both `DEFER` opcodes would go. It changes the language.
 * **Unboxed sums.** `Option` of a reference as a null pointer and field-free enums as small integers,
   with `SOME`, `NONE`, `JNONE` and a `TRY` for `?`.
 * **A list iteration instruction.** A `for` header is still four instructions and its step two.
