@@ -87,6 +87,62 @@ test('UDP publish/subscribe conformance', async () => {
   assert.deepEqual(err, []);
 });
 
+test('TCP broker: fanout, framing across chunks, ping, and departures', async () => {
+  let src = swap(example('broker'), 'None => 9000', 'None => 0');
+  src = swap(src, 'listener.Ready(_) => continue', 'listener.Ready(port) => { print("\\(port)"); continue }');
+  const { stop, out, err, done } = start(src);
+  const port = +(await until(() => out[0], 'listening port'));
+
+  // A frame is a packet encoded as wire Bytes: its length, then the packet.
+  const frame = (h) => { const p = Buffer.from(hex(h)); return Buffer.concat([Buffer.from([p.length]), p]); };
+  const client = async () => {
+    const sock = net.connect({ port, host: '127.0.0.1' });
+    await once(sock, 'connect');
+    const state = { inbox: Buffer.alloc(0), closed: false };
+    sock.on('data', (d) => { state.inbox = Buffer.concat([state.inbox, d]); });
+    sock.on('close', () => { state.closed = true; });
+    sock.on('error', () => {});
+    return Object.assign(state, { sock, send: (b) => sock.write(b) });
+  };
+  const SUB = '01 03 61 2e 62', UNSUB = '03 03 61 2e 62', PUB = '02 03 61 2e 62 03 00 ff 41';
+  const MSG = frame('01 03 61 2e 62 03 00 ff 41').toString('hex'), PONG = '0102';
+  const [a, b, c] = [await client(), await client(), await client()];
+
+  // A subscribes with two frames in one write; B's frame arrives in two pieces.
+  a.send(Buffer.concat([frame(SUB), frame('04')]));
+  const sub = frame(SUB);
+  b.send(sub.subarray(0, 3));
+  await sleep(20);
+  b.send(Buffer.concat([sub.subarray(3), frame('04')]));
+  await until(() => a.inbox.length === 2 && b.inbox.length === 2, 'pongs');
+  assert.deepEqual([a.inbox.toString('hex'), b.inbox.toString('hex')], [PONG, PONG]);
+
+  c.send(frame(PUB));
+  await until(() => a.inbox.length > 2 && b.inbox.length > 2, 'first delivery');
+  await sleep(30);
+  assert.deepEqual([a.inbox.toString('hex'), b.inbox.toString('hex'), c.inbox.length], [PONG + MSG, PONG + MSG, 0]);
+
+  // A unsubscribes, B leaves: the next publish reaches no one, and the broker carries on.
+  a.send(frame(UNSUB));
+  b.sock.destroy();
+  await sleep(30);
+  c.send(Buffer.concat([frame(PUB), frame('04')]));
+  await until(() => c.inbox.length === 2, 'pong after publishing');
+  await sleep(30);
+  assert.equal(a.inbox.toString('hex'), PONG + MSG, 'nothing more for A');
+
+  // A packet that does not decode ends that connection only.
+  c.send(frame('05 00'));
+  await until(() => c.closed, 'invalid packet closes the connection');
+  a.send(frame('04'));
+  await until(() => a.inbox.toString('hex') === PONG + MSG + PONG, 'A still served');
+
+  a.sock.destroy();
+  stop();
+  await done;
+  assert.deepEqual(err, []);
+});
+
 test('TCP client: connect, write, read back, connection errors', async () => {
   const server = net.createServer((sock) => sock.on('data', (d) => sock.end(d.toString().toUpperCase())));
   server.listen(0, '127.0.0.1');

@@ -47,6 +47,7 @@
     <ol>
       <li><a href="#tcp-echo">tcp-echo.uvs</a></li>
       <li><a href="#udp-pubsub">udp-pubsub.uvs</a></li>
+      <li><a href="#broker">broker.uvs</a></li>
       <li><a href="#timers">timers.uvs</a></li>
       <li><a href="#cat">cat.uvs</a></li>
       <li><a href="#hello">hello.uva</a></li>
@@ -76,6 +77,15 @@
         <div class="meta"><span>waits on <span class="src ch1">socket</span> <span class="src ch2">send</span></span><span>$ uvstack run examples/udp-pubsub.uvs, listens on 127.0.0.1:9000</span></div>
       </header>
       <pre><code class="language-uvs" data-src="udp-pubsub.uvs" data-channels="socket:1 send:2"></code></pre>
+    </article>
+
+    <article class="example" id="broker">
+      <header>
+        <h2>broker.uvs</h2>
+        <p>The same protocol over TCP, with one task per connection. Each frame is a packet encoded as a wire <code>Bytes</code> value, so its length comes first, and <code>next_frame</code> cuts frames out of whatever the reads deliver. The tasks share two collections: every open connection by id, and the ids subscribed to each topic. A session's deferred <code>leave</code> removes it from both, however the connection ends. The <a href="/bench/broker/README.md">broker comparison</a> measures it against the same broker in Go and Node.</p>
+        <div class="meta"><span>waits on <span class="src ch1">listener</span> <span class="src ch2">reading</span></span><span>$ uvstack run examples/broker.uvs, listens on 127.0.0.1:9000</span></div>
+      </header>
+      <pre><code class="language-uvs" data-src="broker.uvs" data-channels="listener:1 reading:2"></code></pre>
     </article>
 
     <article class="example" id="timers">
