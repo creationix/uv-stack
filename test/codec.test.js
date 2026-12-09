@@ -19,8 +19,8 @@ fn valid_topic(s: String) -> Bool {
   return true
 }
 @wire newtype Topic(String) where valid_topic
-@wire enum Command { Subscribe(Topic) = 1; Publish(Topic, Bytes) = 2; Unsubscribe(Topic) = 3 }
-@wire enum Reply { Message(Topic, Bytes) = 1 }
+@wire enum Command { Subscribe(Topic) = 1; Publish(Topic, Bytes) = 2; Unsubscribe(Topic) = 3; Ping = 4 }
+@wire enum Reply { Message(Topic, Bytes) = 1; Pong = 2 }
 @wire record Pair { name: String; size: Int }
 fn shapes(a: List<Unit>, b: Option<Unit>, c: (Int, Int), d: List<Result<(Pair, Option<Unit>), Byte>>,
           e: Option<Int>, f: List<Int>, g: ${DEEP(64)}, h: List<Bool>, i: List<Command>) -> Unit {}
@@ -40,13 +40,15 @@ function codec(type, format, packet) {
 }
 
 test('specification vectors: binary', () => {
-  const PUBLISH = 'ok 0203612e620300ff41 {"case":"Publish","fields":["a.b","AP9B"]}';
+  const PUBLISH = 'ok 0203612e620300ff41 {"Publish":["a.b","AP9B"]}';
   assert.equal(codec('app.Command', 'binary', hex('02 03 61 2e 62 03 00 ff 41')), PUBLISH);
-  assert.equal(codec('app.Reply', 'binary', hex('01 03 61 2e 62 03 00 ff 41')), 'ok 0103612e620300ff41 {"case":"Message","fields":["a.b","AP9B"]}');
+  assert.equal(codec('app.Reply', 'binary', hex('01 03 61 2e 62 03 00 ff 41')), 'ok 0103612e620300ff41 {"Message":["a.b","AP9B"]}');
+  assert.equal(codec('app.Command', 'binary', hex('04')), 'ok 04 "Ping"');
+  assert.equal(codec('app.Reply', 'binary', hex('02')), 'ok 02 "Pong"');
   assert.equal(codec('Int', 'binary', hex('01')), 'ok 01 "-1"');
   assert.equal(codec('Int', 'binary', hex('ff ff ff ff ff ff ff ff ff 01')), 'ok ffffffffffffffffff01 "-9223372036854775808"');
   const errors = [
-    ['app.Command', '82 00', 'InvalidVarint'], ['app.Command', '04', 'InvalidTag'], ['app.Command', '02 00 00', 'InvalidValue'],
+    ['app.Command', '82 00', 'InvalidVarint'], ['app.Command', '05', 'InvalidTag'], ['app.Command', '02 00 00', 'InvalidValue'],
     ['app.Reply', '01 01 ff 00', 'InvalidUtf8'], ['app.Command', '02 01 61 02 ff', 'UnexpectedEnd'],
     ['List<Unit>', '80 80 40', 'LimitExceeded'], ['app.Command', '01 01 61 00', 'TrailingBytes'],
   ];
@@ -54,17 +56,34 @@ test('specification vectors: binary', () => {
 });
 
 test('specification vectors: JSON', () => {
-  assert.equal(codec('app.Command', 'json', text('{"case":"Publish","fields":["a.b","AP9B"]}')), 'ok 0203612e620300ff41 {"case":"Publish","fields":["a.b","AP9B"]}');
-  assert.equal(codec('app.Reply', 'json', text('{"case":"Message","fields":["a.b","AP9B"]}')), 'ok 0103612e620300ff41 {"case":"Message","fields":["a.b","AP9B"]}');
+  assert.equal(codec('app.Command', 'json', text('{"Publish":["a.b","AP9B"]}')), 'ok 0203612e620300ff41 {"Publish":["a.b","AP9B"]}');
+  assert.equal(codec('app.Reply', 'json', text('{"Message":["a.b","AP9B"]}')), 'ok 0103612e620300ff41 {"Message":["a.b","AP9B"]}');
   // Command.Publish(Topic "news", "hi"): encode_json and the wire encoding of the same value
-  assert.equal(codec('app.Command', 'binary', hex('02 04 6e 65 77 73 02 68 69')), 'ok 02046e6577730268' + '69 {"case":"Publish","fields":["news","aGk="]}');
+  assert.equal(codec('app.Command', 'binary', hex('02 04 6e 65 77 73 02 68 69')), 'ok 02046e6577730268' + '69 {"Publish":["news","aGk="]}');
   assert.equal(codec('Int', 'json', text('"-9223372036854775808"')), 'ok ffffffffffffffffff01 "-9223372036854775808"');
   assert.equal(codec('Int', 'json', text('"9223372036854775807"')), 'ok feffffffffffffffff01 "9223372036854775807"');
   assert.equal(codec('Byte', 'json', text('1e0')), 'err InvalidValue');
   assert.equal(codec('Bytes', 'json', text('"AR=="')), 'err InvalidBase64');
-  assert.equal(codec('Option<Unit>', 'json', text('{"fields":[null],"case":"Some"}')), 'ok 01 {"case":"Some","fields":[null]}');
-  assert.equal(codec('app.Command', 'json', text('{"case":"Subscribe","fields":[""]}')), 'err InvalidValue');
-  assert.equal(codec('app.Command', 'json', text('{"case":"Subscribe","\\u0063ase":"Publish","fields":[]}')), 'err InvalidJson');
+  assert.equal(codec('Option<Unit>', 'json', text('{ "Some" : null }')), 'ok 01 {"Some":null}');
+  assert.equal(codec('Option<Unit>', 'json', text('"None"')), 'ok 00 "None"');
+  assert.equal(codec('app.Command', 'json', text('"Ping"')), 'ok 04 "Ping"');
+  assert.equal(codec('app.Command', 'json', text('{"Ping":null}')), 'err JsonShape');
+  assert.equal(codec('app.Command', 'json', text('{"Subscribe":""}')), 'err InvalidValue');
+  assert.equal(codec('app.Command', 'json', text('{"Subscribe":"a","\\u0053ubscribe":"b"}')), 'err InvalidJson');
+  // the case's form follows its field count, and a case is one member
+  assert.equal(codec('Option<Unit>', 'json', text('{"None":[]}')), 'err JsonShape');
+  assert.equal(codec('Option<Unit>', 'json', text('"Some"')), 'err JsonShape');
+  assert.equal(codec('Option<Unit>', 'json', text('{"Some":[null]}')), 'err JsonShape');
+  assert.equal(codec('app.Command', 'json', text('{"Publish":"a.b"}')), 'err JsonShape');
+  assert.equal(codec('app.Command', 'json', text('{"Publish":["a.b"]}')), 'err JsonShape');
+  assert.equal(codec('app.Command', 'json', text('{"Subscribe":"a","Unsubscribe":"b"}')), 'err JsonShape');
+  assert.equal(codec('app.Command', 'json', text('{}')), 'err JsonShape');
+  assert.equal(codec('app.Command', 'json', text('{"Nope":"a"}')), 'err InvalidTag');
+  assert.equal(codec('app.Command', 'json', text('["Subscribe","a"]')), 'err JsonShape');
+  // one field that is itself a tuple is that tuple's array, with no extra wrapping
+  const nested = 'List<Result<(app.Pair,Option<Unit>),Byte>>';
+  assert.equal(codec(nested, 'json', text('[{"Ok":[{"name":"x","size":"4"},"None"]}]')), 'ok 010001780800 [{"Ok":[{"name":"x","size":"4"},"None"]}]');
+  assert.equal(codec(nested, 'json', text('[{"Ok":[[{"name":"x","size":"4"},"None"]]}]')), 'err JsonShape');
 });
 
 test('golden vectors', () => {

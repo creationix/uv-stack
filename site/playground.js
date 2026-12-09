@@ -14,8 +14,10 @@ const escapeHtml = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;
 
 function build() {
   const name = form.elements.case.value
-  form.elements.body.disabled = name !== 'Publish'
-  form.elements.body.closest('label').classList.toggle('off', name !== 'Publish')
+  for (const [field, used] of [['topic', name !== 'Ping'], ['body', name === 'Publish']]) {
+    form.elements[field].disabled = !used
+    form.elements[field].closest('label').classList.toggle('off', !used)
+  }
   const topic = form.elements.topic.value
   const body = text.encode(form.elements.body.value)
   let segments
@@ -54,7 +56,7 @@ function read() {
   }
   const { name, topic, body } = r.ok
   result.className = 'ok'
-  result.textContent = `Ok(${name}(Topic(${JSON.stringify(topic)})${body ? `, ${show(body)}` : ''}))`
+  result.textContent = topic === undefined ? `Ok(${name})` : `Ok(${name}(Topic(${JSON.stringify(topic)})${body ? `, ${show(body)}` : ''}))`
 }
 
 form.addEventListener('input', build)

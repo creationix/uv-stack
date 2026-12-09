@@ -1,6 +1,6 @@
 # UVStack language and bytecode specification
 
-**Version 0.5 · design draft · 8 December 2026** · bytecode UVSB 0.4. The [changelog](../CHANGELOG.md) lists what changed since 0.4.
+**Version 0.6 draft · unreleased** · bytecode UVSB 0.4. The [changelog](../CHANGELOG.md) lists what changed since 0.5.
 
 UVStack is a statically typed language for writing event-driven programs on a libuv loop. A task suspends on a table of specific **(source identity, event kind)** pairs. Its next instruction depends on which pair receives an event. The portable target is a stack machine with typed locals. The protocol for sending an algebraic data type (ADT) over a socket is defined independently of the executable module format.
 
@@ -345,7 +345,8 @@ Hex groups are octets. For these vectors `Command` has variants `Subscribe(Topic
 | Int | `01` | −1. |
 | Int | `ff ff ff ff ff ff ff ff ff 01` | −9,223,372,036,854,775,808. |
 | Command | `82 00` | InvalidVarint, overlong encoding of tag 2. |
-| Command | `04` | InvalidTag. |
+| Command | `04` | Ping, a case without fields: the tag alone. |
+| Command | `05` | InvalidTag. |
 | Command | `02 00 00` | InvalidValue, empty topic. |
 | Reply | `01 01 ff 00` | InvalidUtf8 in the topic. |
 | Command | `02 01 61 02 ff` | UnexpectedEnd in the byte payload. |
@@ -367,8 +368,8 @@ The same `@wire` schema supports two explicit representations. `value.encode()` 
 | Bytes | A string containing standard RFC 4648 base64, using `A–Z a–z 0–9 + /` and required terminal `=` padding. The empty string represents empty bytes. |
 | List, tuple | An array in element order. A wire tuple requires exactly its declared arity. |
 | Record | An object with exactly the declared field names. Emit keys in declaration order. |
-| Enum | An object with exactly the keys `case` and `fields`, emitted in that order. The case is its case-sensitive ASCII identifier. Fields is an array of the declared variant fields in order, empty for a nullary variant. One field produces a one-element array even when its value is a record, tuple, or Unit. |
-| Option, Result | Use the same tagged object. `None` has zero fields. `Some`, `Ok`, and `Err` each have one. Thus `Some(())` carries `[null]` and `None` carries `[]`. |
+| Enum | Named by its case, the case-sensitive ASCII identifier; the case's field count decides the form. A case without fields is a JSON string of its name: `"Red"`. A case with one field is an object with one member, named for the case, whose value is the field itself: `{"Circle":"2"}`, even when that field is a record, tuple or Unit. A case with several fields is an object with one member whose value is an array of the fields in order: `{"Rect":["4","5"]}`. This is serde's externally tagged form. |
+| Option, Result | Enums like any other. `None` is `"None"`; `Some`, `Ok` and `Err` have one field each. Thus `Some(())` is `{"Some":null}`, `Ok((a, b))` is `{"Ok":[a,b]}`, and `Some(Some(1))` is `{"Some":{"Some":"1"}}`. |
 | Checked newtype | Encode the base value directly. Decode the base first, then apply the declared constructor predicate. Rejection yields `InvalidValue`. |
 
 JSON refers to case and record-field names. Renaming a case breaks JSON compatibility even when its binary tag stays the same. Changing its numeric tag breaks compact binary compatibility even when its JSON name stays the same. Receivers accept record members in any order. Both representations depend on the order of variant payload fields. Adding an enum variant lets a newer decoder accept older packets; an older decoder returns InvalidTag if it receives the new case. Trailing binary fields and unexpected JSON members are errors. Peers that evolve an incompatible payload should introduce a new variant or negotiate a schema version.
@@ -383,21 +384,26 @@ A decoder accepts standard JSON whitespace (space, tab, CR, LF), object keys in 
 
 Apply the compact codec's 1,048,576-byte packet limit, 64-level value depth and 1,048,576 value-node budget. Charge semantic nodes for the decoded type. Synthetic JSON wrapper objects, member names, field arrays and base64 characters consume packet bytes but do not add semantic nodes. Additionally cap JSON syntax at 128 nested open objects or arrays, charging one level before entering each container. Check the input byte bound before parsing, check syntax depth before pushing a parser frame, and enforce byte and node bounds before growing decoded collections. An encoder that exceeds a limit traps before exposing output.
 
-Check packet size first (`PacketTooLarge`), then UTF-8 over the whole packet (`InvalidUtf8`). Scan the first JSON value left to right. Exceeding syntax depth yields `LimitExceeded`. Syntax errors, truncation, duplicate keys and invalid surrogate escapes yield `InvalidJson`. Non-whitespace after the complete value yields `TrailingBytes`. Then check the schema, applying semantic limits before allocating children. Wrong JSON kinds, wrong field sets and wrong arity yield `JsonShape`. For an enum validate the two members and their JSON kinds, then the case name (`InvalidTag` if unknown), then arity and payload. Check record children in declaration order and array elements in index order. Out-of-range or disallowed numeric forms yield `InvalidValue`. Malformed base64 yields `InvalidBase64`. Numeric fields never require conversion through floating point.
+Check packet size first (`PacketTooLarge`), then UTF-8 over the whole packet (`InvalidUtf8`). Scan the first JSON value left to right. Exceeding syntax depth yields `LimitExceeded`. Syntax errors, truncation, duplicate keys and invalid surrogate escapes yield `InvalidJson`. Non-whitespace after the complete value yields `TrailingBytes`. Then check the schema, applying semantic limits before allocating children. Wrong JSON kinds, wrong field sets and wrong arity yield `JsonShape`. For an enum, require a string or an object with exactly one member (`JsonShape`), then a known case name (`InvalidTag`), then the form the case's field count requires: no payload for a case without fields, a payload for one field, and an array of exactly the field count for several (`JsonShape`). Then decode the payload. Check record children in declaration order and array elements in index order. Out-of-range or disallowed numeric forms yield `InvalidValue`. Malformed base64 yields `InvalidBase64`. Numeric fields never require conversion through floating point.
 
 ### Vectors
 
 | Root | JSON packet | Expected outcome |
 |---|---|---|
-| Command | `{"case":"Publish","fields":["a.b","AP9B"]}` | Same PUB as compact hex `02 03 61 2e 62 03 00 ff 41`. |
-| Reply | `{"case":"Message","fields":["a.b","AP9B"]}` | Same MSG as compact hex `01 03 61 2e 62 03 00 ff 41`. |
-| Command | `{"case":"Publish","fields":["news","aGk="]}` | Publish the two ASCII bytes of `hi` to topic `news`. |
+| Command | `{"Publish":["a.b","AP9B"]}` | Same PUB as compact hex `02 03 61 2e 62 03 00 ff 41`. |
+| Reply | `{"Message":["a.b","AP9B"]}` | Same MSG as compact hex `01 03 61 2e 62 03 00 ff 41`. |
+| Command | `{"Publish":["news","aGk="]}` | Publish the two ASCII bytes of `hi` to topic `news`. |
 | Int | `"-9223372036854775808"` | Minimum signed Int. |
 | Byte | `1e0` | InvalidValue. |
 | Bytes | `"AR=="` | InvalidBase64 due to nonzero pad bits. |
-| `Option<Unit>` | `{"fields":[null],"case":"Some"}` | Some(()). Re-encoding writes case first. |
-| Command | `{"case":"Subscribe","fields":[""]}` | InvalidValue from the Topic predicate. |
-| Command | `{"case":"Subscribe","\u0063ase":"Publish","fields":[]}` | InvalidJson due to duplicate key. |
+| `Option<Unit>` | `{ "Some" : null }` | Some(()). Re-encoding writes `{"Some":null}`. |
+| `Option<Unit>` | `"None"` | None. |
+| Command | `"Ping"` | Same Ping as compact hex `04`. |
+| `Option<Unit>` | `{"None":[]}` | JsonShape: a case without fields is a bare string. |
+| Command | `{"Publish":["a.b"]}` | JsonShape: Publish has two fields. |
+| Command | `{"Subscribe":"a","Unsubscribe":"b"}` | JsonShape: a case is one member. |
+| Command | `{"Subscribe":""}` | InvalidValue from the Topic predicate. |
+| Command | `{"Subscribe":"a","\u0053ubscribe":"b"}` | InvalidJson due to duplicate key. |
 
 ## Assembly
 
@@ -643,10 +649,12 @@ fn valid_topic(s: String) -> Bool {
   Subscribe(Topic) = 1
   Publish(Topic, Bytes) = 2
   Unsubscribe(Topic) = 3
+  Ping = 4
 }
 
 @wire enum Reply {
   Message(Topic, Bytes) = 1
+  Pong = 2
 }
 
 task main() -> Unit {
@@ -683,6 +691,13 @@ task main() -> Unit {
           }
         }
       }
+      Ok(Ping) => {
+        let send = socket.send(packet.from, Reply.Pong.encode())
+        wait {
+          send.Done => {}
+          send.Error(err) => { log(err) }
+        }
+      }
       Ok(Publish(topic, body)) => {
         match members.get(topic) {
           None => {}
@@ -703,7 +718,7 @@ task main() -> Unit {
 }
 ```
 
-One task owns the membership map. It processes packets in delivery order, encoding each outgoing message once and sharing the immutable bytes across send requests. While a send is pending, the receive adapter applies its documented queue and overflow policy. The topic predicate runs on both construction and decoding. A malformed or truncated packet cannot change membership.
+A `Ping` from any client is answered with a `Pong`. One task owns the membership map. It processes packets in delivery order, encoding each outgoing message once and sharing the immutable bytes across send requests. While a send is pending, the receive adapter applies its documented queue and overflow policy. The topic predicate runs on both construction and decoding. A malformed or truncated packet cannot change membership.
 
 ### Reading a wait at each level
 

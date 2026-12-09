@@ -66,7 +66,8 @@ test('UDP publish/subscribe conformance', async () => {
 
   // Malformed packets are discarded and cannot change membership.
   await c.send('01 03 61 2e 62 00');  // trailing bytes
-  await c.send('04 03 61 2e 62');     // unknown command tag
+  await c.send('05 03 61 2e 62');     // unknown command tag
+  await c.send('04 00');              // a Ping with trailing bytes
   await c.send('01 00');              // topic rejected by the predicate
   await c.send('01 03 61');           // truncated
   await a.send(UNSUB);
@@ -74,6 +75,11 @@ test('UDP publish/subscribe conformance', async () => {
   await until(() => b.inbox.length === 2, 'second delivery');
   await sleep(30);
   assert.deepEqual([a.inbox.length, b.inbox.length, c.inbox.length], [1, 2, 0], 'after A unsubscribes only B receives');
+
+  // A Ping, a case without fields, is answered with a Pong.
+  await c.send('04');
+  await until(() => c.inbox.length === 1, 'pong');
+  assert.deepEqual(c.inbox, ['02']);
 
   for (const x of [a, b, c]) x.close();
   stop();

@@ -13,10 +13,12 @@ fn valid_topic(s: String) -> Bool {
   Subscribe(Topic) = 1
   Publish(Topic, Bytes) = 2
   Unsubscribe(Topic) = 3
+  Ping = 4
 }
 
 @wire enum Reply {
   Message(Topic, Bytes) = 1
+  Pong = 2
 }
 
 task main() -> Unit {
@@ -51,6 +53,13 @@ task main() -> Unit {
             group.remove(packet.from)
             if group.is_empty() { members.remove(topic) }
           }
+        }
+      }
+      Ok(Ping) => {
+        let send = socket.send(packet.from, Reply.Pong.encode())
+        wait {
+          send.Done => {}
+          send.Error(err) => { log(err) }
         }
       }
       Ok(Publish(topic, body)) => {

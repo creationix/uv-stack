@@ -3,10 +3,10 @@
 // test/site.test.js checks it against the golden vectors the VM is tested with.
 //
 //   @wire newtype Topic(String) where valid_topic
-//   @wire enum Command { Subscribe(Topic) = 1  Publish(Topic, Bytes) = 2  Unsubscribe(Topic) = 3 }
+//   @wire enum Command { Subscribe(Topic) = 1  Publish(Topic, Bytes) = 2  Unsubscribe(Topic) = 3  Ping = 4 }
 
-export const CASES = { Subscribe: 1, Publish: 2, Unsubscribe: 3 }
-const NAMES = { 1: 'Subscribe', 2: 'Publish', 3: 'Unsubscribe' }
+export const CASES = { Subscribe: 1, Publish: 2, Unsubscribe: 3, Ping: 4 }
+const NAMES = { 1: 'Subscribe', 2: 'Publish', 3: 'Unsubscribe', 4: 'Ping' }
 const MAX_PACKET = 1048576
 
 // valid_topic: nonempty, and only ASCII letters, digits, dot, underscore or hyphen
@@ -31,10 +31,12 @@ export const base64 = (bytes) => btoa(String.fromCharCode(...bytes))
 
 /** Encodes a Command. Returns its bytes as labelled segments, or throws when the topic is invalid. */
 export function encode(name, topic, body = new Uint8Array()) {
+  const tag = { label: `tag ${CASES[name]}`, part: 'tag', bytes: leb128(CASES[name]) }
+  if (name === 'Ping') return [tag]
   if (!validTopic(topic)) throw new Error('topic fails valid_topic')
   const t = utf8.encode(topic)
   const segments = [
-    { label: `tag ${CASES[name]}`, part: 'tag', bytes: leb128(CASES[name]) },
+    tag,
     { label: `length ${t.length}`, part: 'len', bytes: leb128(t.length) },
     { label: 'topic', part: 'topic', bytes: [...t] },
   ]
@@ -47,9 +49,8 @@ export function encode(name, topic, body = new Uint8Array()) {
 
 /** Canonical JSON for a decoded or constructed Command */
 export function json(name, topic, body) {
-  const fields = [topic]
-  if (name === 'Publish') fields.push(base64(body))
-  return JSON.stringify({ case: name, fields })
+  if (name === 'Ping') return JSON.stringify(name) // a case without fields is its name
+  return JSON.stringify({ [name]: name === 'Publish' ? [topic, base64(body)] : topic })
 }
 
 class DecodeError extends Error {}
@@ -90,7 +91,8 @@ export function decode(bytes) {
   try {
     if (bytes.length > MAX_PACKET) fail('PacketTooLarge')
     const name = NAMES[varint()] ?? fail('InvalidTag')
-    const value = { name, topic: topic() }
+    const value = { name }
+    if (name !== 'Ping') value.topic = topic()
     if (name === 'Publish') value.body = sized()
     if (at < bytes.length) fail('TrailingBytes')
     return { ok: value }
