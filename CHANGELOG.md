@@ -7,6 +7,25 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 ## Unreleased
 
+### Language and compiler
+
+- **Breaking:** `defer` inside a loop is a compile error. Deferred calls run when the routine returns, so one registered per iteration piled up; move the loop body into its own `fn` or `task`.
+- `fn name(…) -> Never` declares a routine that cannot complete; a call to it, like `exit(status)`, is an unconditional transfer and can stand in any branch.
+- `Type.op(…)` reaches any core operation of a built-in type, such as `String.join(parts, " ")` and `Int.parse(text)`.
+- The compiler and packer use no Node APIs (`Buffer` is gone), so the whole toolchain runs in a browser.
+
+### Runtime and host catalog
+
+- **Breaking:** exit statuses. A runtime fault (a trap at the root, an unobserved failure, a stall) is 70, not 1; an invalid or unverifiable module is 126; a run stopped by SIGINT or SIGTERM is 128 + the signal number, not 0. A second signal ends the process at once.
+- One host catalog, [native/src/catalog.txt](native/src/catalog.txt), read by the VM and (as a generated copy) by the compiler, in place of two hand-kept lists. Its SHA-256 identifies the catalog a runtime implements.
+- New operations: `exit`, `eprint`, `program_name`, `String.join`, `Int.parse`, `bytes.get/slice/find/rfind/count`, `list.slice`, `io.stdin/stdout/stderr`, `file.reader/writer`, `fs.stat`, `process.cwd`, `process.spawn_inherit`, `process.signal_number`, `signal.watch` and `dns.resolve`. See [Programs as commands](docs/UVStack-0.3.md#programs-as-commands).
+
+### Packaging
+
+- `uvstack pack` and `unpack`, over a portable `pack()` API: a runtime with modules appended makes a standalone executable, either one program or a multicall toolbox dispatched by link name or subcommand. [Packaging](docs/Packaging.md) defines the archive format.
+- Static, reproducible Linux runtimes for x86_64 and aarch64 (`npm run build:runtimes`, about 1 MB), each with a compatibility manifest, and `uvstack-vm --version`.
+- [UVBox](examples/uvbox/README.md): 15 applets written in UVStack, packed into one 985 KB static executable, and a browser page that builds your own toolbox.
+
 ### Project
 
 - The website, served from this repository by revision: an animated trace of a running program on the home page, a codec playground that passes all 50 golden vectors for `Command`, the examples, this changelog, and a [blog](/blog/).

@@ -26,6 +26,7 @@
   "scripts": {
     "build:native": "cd native && zig build -Doptimize=ReleaseSafe",
     "test": "node --test test/*.test.js",
-    "gen:catalog": "node scripts/gen-catalog.mjs"
+    "gen:catalog": "node scripts/gen-catalog.mjs",
+    "build:runtimes": "node scripts/build-runtimes.mjs"
   }
 }

@@ -31,3 +31,46 @@ jobs:
         run: npm test
         env:
           UVSTACK_GC_STRESS: '1'
+
+  # The distributable runtimes: static, reproducible, and enough on their own.
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Zig
+        run: |
+          pip install ziglang==0.17.1
+          echo "ZIG=$(python -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" >> "$GITHUB_ENV"
+      - name: Build release runtimes
+        run: npm run build:runtimes
+      - name: Check the build is reproducible
+        run: |
+          node scripts/build-runtimes.mjs --out /tmp/again
+          cmp dist/runtimes/uvstack-vm-x86_64-linux-musl /tmp/again/uvstack-vm-x86_64-linux-musl
+          cmp dist/runtimes/uvstack-vm-aarch64-linux-musl /tmp/again/uvstack-vm-aarch64-linux-musl
+      - name: Static and self-contained
+        run: |
+          file dist/runtimes/uvstack-vm-x86_64-linux-musl | grep 'statically linked'
+          ! ldd dist/runtimes/uvstack-vm-x86_64-linux-musl
+      - name: Test suite on the static runtime
+        run: npm test
+        env:
+          UVSTACK_VM_BIN: dist/runtimes/uvstack-vm-x86_64-linux-musl
+      - name: UVBox in an empty container (no libc, shell or toolchain)
+        run: |
+          node examples/uvbox/build.mjs --runtime dist/runtimes/uvstack-vm-x86_64-linux-musl -o ctx/uvbox
+          printf 'FROM scratch\nCOPY uvbox /uvbox\nENTRYPOINT ["/uvbox"]\n' > ctx/Dockerfile
+          docker build -q -t uvbox ctx
+          test "$(docker run --rm uvbox echo hello)" = hello
+          test "$(echo abc | docker run --rm -i uvbox wc -c)" = 4
+          docker run --rm uvbox timeout 1 /uvbox sleep 5 || test $? = 124
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtimes
+          path: dist/runtimes/

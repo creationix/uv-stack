@@ -5,3 +5,4 @@ native/zig-out/
 native/zig-pkg/
 agent.mjs
 examples/uvbox/out/
+dist/
