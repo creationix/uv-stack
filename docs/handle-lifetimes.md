@@ -1,6 +1,6 @@
 # Design note: handle lifetimes
 
-**Status:** both steps are built (unreleased). Linear handles were considered and dropped.
+**Status:** both steps are in 0.5. Linear handles were considered and dropped.
 
 A program leaks a handle when it opens a timer, socket, file, child, listener or signal watch and never closes it. In a long-running server, one error path that misses a `close` leaks a file descriptor every time it's taken. This note fixes that in two small steps, simplest first.
 
@@ -67,4 +67,4 @@ Such a binding must be closed somewhere in its block, by `defer x.close()` or `x
 
 ## Not doing: linear handles
 
-[Encantis](https://github.com/creationix/encantis)'s minimal linear values were considered as a third step: a `linear` binding of a handle would have to be closed, or handed on, exactly once on every path, and a use after close would be a compile error. Decided against (2026-12-09). Handles here are shared between tasks, stored in maps and records, and delivered in events, and every operation would have to borrow rather than consume them. That's a per-path flow analysis and an opt-in qualifier for a case that block-scoped `defer`, the close check and the collector already cover. A use after close stays a run-time trap.
+[Encantis](https://github.com/creationix/encantis)'s minimal linear values were considered as a third step: a `linear` binding of a handle would have to be closed, or handed on, exactly once on every path, and a use after close would be a compile error. Decided against (2026-12-08). Handles here are shared between tasks, stored in maps and records, and delivered in events, and every operation would have to borrow rather than consume them. That's a per-path flow analysis and an opt-in qualifier for a case that block-scoped `defer`, the close check and the collector already cover. A use after close stays a run-time trap.
