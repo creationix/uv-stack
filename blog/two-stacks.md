@@ -5,7 +5,7 @@ description: Scalars and references on separate stacks, empty stacks at every su
 ---
 # Two stacks and an AWAIT
 
-0.3 is the current version of the [specification](/docs/UVStack-0.5.md). It changes how values are laid out, gives suspension one fixed shape, and makes the commonest sequences single instructions.
+0.3 is the current version of the [specification](/docs/UVStack-0.6.md). It changes how values are laid out, gives suspension one fixed shape, and makes the commonest sequences single instructions.
 
 ## Two operand stacks
 

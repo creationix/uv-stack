@@ -5,7 +5,9 @@ description: Every version of the UVStack language, bytecode and VM. Breaking ch
 
 Each version of the specification, the UVSB bytecode and the tools that implement them. **Breaking** marks a change that makes existing modules or source stop working: a VM rejects a module whose version it doesn't implement. The [blog](/blog/) explains the reasoning behind the bigger changes.
 
-## Unreleased
+## 0.6 · 2026-12-09
+
+Shorter JSON, and values a function is done with no longer outlive their last use. **The bytecode is unchanged:** modules are still UVSB 0.4, and 0.5 modules run as before. JSON packets from 0.5 do not decode: see Wire types.
 
 ### Wire types
 
@@ -54,7 +56,7 @@ Cleanup belongs to blocks, and handles can no longer leak for the life of a run.
 
 - **Breaking:** exit statuses. A runtime fault (a trap at the root, an unobserved failure, a stall) is 70, not 1; an invalid or unverifiable module is 126; a run stopped by SIGINT or SIGTERM is 128 + the signal number, not 0. A second signal ends the process at once, and a signal ignored at startup stays ignored.
 - One host catalog, [native/src/catalog.txt](native/src/catalog.txt), read by the VM and (as a generated copy) by the compiler, in place of two hand-kept lists. Its SHA-256 identifies the catalog a runtime implements.
-- New operations: `exit`, `eprint`, `program_name`, `String.join`, `Int.parse`, `bytes.get/slice/find/rfind/count`, `list.slice`, `io.stdin/stdout/stderr`, `file.reader/writer`, `fs.stat`, `process.cwd`, `process.spawn_inherit`, `process.signal_number`, `signal.watch` and `dns.resolve`. See [Programs as commands](docs/UVStack-0.5.md#programs-as-commands).
+- New operations: `exit`, `eprint`, `program_name`, `String.join`, `Int.parse`, `bytes.get/slice/find/rfind/count`, `list.slice`, `io.stdin/stdout/stderr`, `file.reader/writer`, `fs.stat`, `process.cwd`, `process.spawn_inherit`, `process.signal_number`, `signal.watch` and `dns.resolve`. See [Programs as commands](docs/UVStack-0.6.md#programs-as-commands).
 
 ### Packaging
 

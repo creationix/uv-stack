@@ -1,6 +1,6 @@
 {
   "name": "uv-stack",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "UVStack: a statically typed language and stack bytecode for event-driven programs on a libuv loop",
   "type": "module",
   "author": "Tim Caswell <tim@creationix.com>",
