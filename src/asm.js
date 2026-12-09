@@ -1,5 +1,5 @@
 // Text assembly: assembler and disassembler for UVSB modules.
-import { OPS, MODES, TAG } from './module.js';
+import { OPS, MODES, TAG, toHex } from './module.js';
 import { parseBytesLiteral } from './compiler/lexer.js';
 import { HANDLE_EVENTS } from './std.js';
 
@@ -215,7 +215,7 @@ export function disassemble(mod) {
       const [op, ...a] = ins;
       let text;
       if (op === 'STRING') text = J(a[0]);
-      else if (op === 'BYTES') text = J(Buffer.from(a[0]).toString('hex'));
+      else if (op === 'BYTES') text = J(toHex(a[0]));
       else if (LOCAL_OPS.has(op)) text = names[a[0]] ?? String(a[0]);
       else if (op === 'INC') text = `${names[a[0]] ?? a[0]} ${a[1]}`;
       else if (JUMPS.has(op)) text = `L${a[0]}`;

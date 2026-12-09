@@ -35,7 +35,7 @@ export class LoadError extends Error {}
 export function check(bytes) {
   const r = vmSync(['--check', tempFile(bytes)]);
   if (r.status === 0) return;
-  if (r.status !== 1) throw new Error(`uvstack-vm crashed: ${r.stderr}`);
+  if (r.status !== 126) throw new Error(`uvstack-vm crashed: ${r.stderr}`);
   throw new (r.stderr.includes('invalid module') ? LoadError : VerifyError)(r.stderr.trim());
 }
 
@@ -56,11 +56,13 @@ export function start(source, { args = [] } = {}) {
   child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; out.splice(0, out.length, ...lines(stdout)); });
   child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; err.splice(0, err.length, ...lines(stderr)); });
   children.add(child);
+  let stopped = false;
   const done = new Promise((resolve, reject) => {
     child.on('error', reject);
     child.on('close', (status, signal) => {
       children.delete(child);
-      if (status === 0) return resolve();
+      // A stop is SIGTERM, which a clean run answers with 128 + 15.
+      if (status === 0 || (stopped && status === 143)) return resolve();
       const last = err.pop() ?? `terminated by ${signal}`; // the final stderr line is the run failure
       const e = new Error(last);
       e.code = last.split(':')[0];
@@ -68,7 +70,7 @@ export function start(source, { args = [] } = {}) {
     });
   });
   // SIGTERM asks the VM to cancel every task and exit cleanly.
-  return { stop: () => child.kill('SIGTERM'), out, err, done };
+  return { stop: () => { stopped = true; child.kill('SIGTERM'); }, out, err, done };
 }
 
 /** Run a program to completion; returns captured stdout lines. */

@@ -70,8 +70,17 @@ pub fn writeLine(fd: c_int, text: []const u8) void {
     var off: usize = 0;
     while (off < line.len) {
         const n = std.c.write(fd, line.ptr + off, line.len - off);
-        if (n <= 0) return;
-        off += @intCast(n);
+        if (n > 0) {
+            off += @intCast(n);
+            continue;
+        }
+        // A stdio stream may have made the descriptor non-blocking: wait until it drains.
+        if (n < 0 and std.c._errno().* == @intFromEnum(std.c.E.AGAIN)) {
+            var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
+            if (std.c.poll(&pfd, 1, -1) >= 0) continue;
+        }
+        if (n < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+        return;
     }
 }
 
@@ -178,7 +187,17 @@ const StreamState = struct {
 };
 const ListenerState = struct { tcp: *uv.uv_tcp_t, live: bool = false, limit: usize = accept_max };
 const UdpState = struct { u: *uv.uv_udp_t, live: bool = false, queued: usize = 0 };
-const FileState = struct { fd: c_int, busy: bool = false, queue: util.Fifo(*Handle.FileOp) = .{} };
+const FileState = struct {
+    fd: c_int,
+    busy: bool = false,
+    queue: util.Fifo(*Handle.FileOp) = .{},
+    /// Set when the file serves as a ReadStream (standard input redirected from a file):
+    /// the stable read source and its credit, as for a native stream.
+    reads: ?*Source = null,
+    credit: bool = false,
+    terminal: ?u32 = null,
+    terminal_val: ?Value = null,
+};
 const ChildState = struct {
     proc: *uv.uv_process_t,
     live: bool = false,
@@ -262,7 +281,10 @@ pub const Handle = struct {
                 _ = uv.uv_udp_recv_stop(u.u);
                 h.closeUv(u.u);
             },
-            .file => h.submit(.close_native, null, null, 0),
+            .file => |*f| {
+                if (f.reads) |r| h.rt.dispose(r);
+                h.submit(.close_native, null, null, 0);
+            },
             .child => |*c| {
                 h.endProducer(&c.live);
                 // Closing releases observation and unclaimed pipes; it does not signal the child.
@@ -317,6 +339,10 @@ pub const Handle = struct {
                 if (s.terminal_val) |v| Runtime.mark(gray, v.obj);
             },
             .child => |c| for (c.pipes) |pipe| Runtime.mark(gray, &pipe.src.obj),
+            .file => |f| {
+                if (f.reads) |r| Runtime.mark(gray, &r.obj);
+                if (f.terminal_val) |v| Runtime.mark(gray, v.obj);
+            },
             else => {},
         }
     }
@@ -365,6 +391,7 @@ pub const Handle = struct {
     }
     fn streamRead(h: *Handle) Trap!Value {
         try h.use();
+        if (h.impl == .file) return h.fileStreamRead();
         const rt = h.rt;
         const s = &h.impl.stream;
         const reads = s.reads orelse return rt.trap("InvalidArgument", "stream is not readable", .{});
@@ -415,6 +442,11 @@ pub const Handle = struct {
     fn streamWrite(h: *Handle, bytes: Value) Trap!Value {
         try h.use();
         const rt = h.rt;
+        if (h.impl == .file) {
+            const src = request(rt, 2);
+            h.submit(.stream_write, src, bytes.obj, 0);
+            return src.val();
+        }
         const w = util.create(WriteReq);
         w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = request(rt, 2), .blob = bytes.obj };
         pin(bytes.obj); // the buffer stays live until the write completes
@@ -436,6 +468,12 @@ pub const Handle = struct {
     fn streamShutdown(h: *Handle) Trap!Value {
         try h.use();
         const rt = h.rt;
+        if (h.impl == .file) {
+            // A file has no half-close: done once the writes before it are.
+            const src = request(rt, 2);
+            h.submit(.stream_shutdown, src, null, 0);
+            return src.val();
+        }
         const w = util.create(WriteReq);
         w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = request(rt, 2), .blob = null };
         w.shutdown.data = w;
@@ -543,14 +581,14 @@ pub const Handle = struct {
 
     // ---- files: operations on one file run strictly in submission order
 
-    const FileOpKind = enum { read, write, close_request, close_native };
+    const FileOpKind = enum { read, write, close_request, close_native, stream_read, stream_write, stream_shutdown };
     const FileOp = struct { req: uv.uv_fs_t, h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, buf: []u8 = &.{}, off: usize = 0 };
 
     fn submit(h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, read_len: usize) void {
         const op = util.create(FileOp);
         op.* = .{ .req = undefined, .h = h, .kind = kind, .src = src, .blob = blob };
         if (blob) |b| pin(b);
-        if (kind == .read) op.buf = util.alloc(u8, read_len);
+        if (kind == .read or kind == .stream_read) op.buf = util.alloc(u8, read_len);
         const file = &h.impl.file;
         file.queue.push(op);
         if (!file.busy) h.pump();
@@ -572,17 +610,18 @@ pub const Handle = struct {
         const fd = h.impl.file.fd;
         op.req.data = op;
         const rc: c_int = switch (op.kind) {
-            .read => blk: {
+            .read, .stream_read => blk: {
                 var buf = bufOf(op.buf);
                 break :blk uv.uv_fs_read(loop, &op.req, fd, &buf, 1, -1, onFs);
             },
-            .write => blk: {
+            .write, .stream_write => blk: {
                 const data = @as(*value.Blob, @fieldParentPtr("obj", op.blob.?)).data();
                 if (op.off >= data.len) return 1;
                 var buf = bufOf(data[op.off..]);
                 break :blk uv.uv_fs_write(loop, &op.req, fd, &buf, 1, -1, onFs);
             },
             .close_request, .close_native => uv.uv_fs_close(loop, &op.req, fd, onFs),
+            .stream_shutdown => return 1,
         };
         return if (rc < 0) rc else 0;
     }
@@ -591,12 +630,12 @@ pub const Handle = struct {
         const result: isize = uv.uv_fs_get_result(req);
         uv.uv_fs_req_cleanup(req);
         const h = op.h;
-        if (op.kind == .write and result > 0) {
+        if ((op.kind == .write or op.kind == .stream_write) and result > 0) {
             op.off += @intCast(result);
             const rc = h.startOp(op); // continue a partial write
             if (rc == 0) return;
             h.finishOp(op, rc);
-        } else h.finishOp(op, if (result < 0) result else if (op.kind == .read) result + 1 else 1);
+        } else h.finishOp(op, if (result < 0) result else if (op.kind == .read or op.kind == .stream_read) result + 1 else 1);
         h.impl.file.busy = false;
         h.pump();
     }
@@ -618,8 +657,43 @@ pub const Handle = struct {
                 h.didRelease(if (failed) @intCast(result) else 0);
             },
             .close_native => h.didRelease(if (failed) @intCast(result) else 0),
+            .stream_read => {
+                h.finishFileStreamRead(if (failed) K.stream_error else if (result == 1) K.stream_eof else K.stream_data, if (failed) err else if (result == 1) null else rt.heap.bytes(op.buf[0..@intCast(result - 1)]));
+                util.gpa.free(op.buf);
+            },
+            .stream_write => if (failed) settle(rt, op.src.?, K.write_error, err) else settle(rt, op.src.?, K.write_done, null),
+            .stream_shutdown => settle(rt, op.src.?, K.shutdown_done, null),
         }
         util.gpa.destroy(op);
+    }
+
+    /// stream.read on a file-backed ReadStream: one chunk of credit, like a native stream.
+    fn fileStreamRead(h: *Handle) Trap!Value {
+        const rt = h.rt;
+        const f = &h.impl.file;
+        const reads = f.reads orelse return rt.trap("InvalidArgument", "stream is not readable", .{});
+        if (reads.disposed) return rt.trap("ClosedSource", "the read source of this stream was disposed", .{});
+        if (f.terminal) |kind| {
+            if (reads.kinds[kind].q.count() == 0) rt.publish(reads, kind, f.terminal_val);
+        } else if (!f.credit and reads.kinds[K.stream_data].q.count() == 0) {
+            f.credit = true;
+            rt.hold();
+            h.submit(.stream_read, null, null, chunk);
+        }
+        return reads.val();
+    }
+    fn finishFileStreamRead(h: *Handle, kind: u32, payload: ?Value) void {
+        const rt = h.rt;
+        const f = &h.impl.file;
+        const reads = f.reads.?;
+        f.credit = false;
+        rt.publish(reads, kind, payload);
+        if (kind != K.stream_data) {
+            f.terminal = kind;
+            f.terminal_val = payload;
+            rt.spend(reads, &.{ K.stream_data, if (kind == K.stream_eof) K.stream_error else K.stream_eof });
+        }
+        rt.release();
     }
 
     const OpenReq = struct { req: uv.uv_fs_t, rt: *Runtime, src: *Source, path: [:0]u8 };
@@ -898,6 +972,16 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             return src.val();
         },
 
+        .fs_reader, .fs_writer => {
+            // The same handle, seen as a stream: its reads take one chunk of
+            // credit at a time and its writes complete whole, in order with
+            // the file's other operations.
+            const h = Handle.of(a[0]);
+            try h.use();
+            if (imp.op == .fs_reader and h.impl.file.reads == null) h.impl.file.reads = rt.newSource(3, false);
+            return h.val();
+        },
+
         .process_spawn => return spawn(rt, a[0].blob(), a[1].array()),
         .process_kill => {
             const h = Handle.of(a[0]);
@@ -916,9 +1000,52 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             return h.impl.child.pipes[i].val();
         },
         .process_end_input => return Handle.of(a[0]).endInput(a[1]),
+        .process_cwd => {
+            var buf: [4096]u8 = undefined;
+            var len: usize = buf.len;
+            const rc = uv.uv_cwd(&buf, &len);
+            if (rc < 0) return rt.trap(errName(rc), "{s}", .{std.mem.span(uv.uv_strerror(rc))});
+            return rt.heap.bytes(buf[0..len]);
+        },
+        .io_stdin, .io_stdout, .io_stderr => {
+            const fd: usize = switch (imp.op) {
+                .io_stdin => 0,
+                .io_stdout => 1,
+                else => 2,
+            };
+            if (rt.stdio[fd] == null) rt.stdio[fd] = try openStdio(rt, @intCast(fd));
+            return rt.stdio[fd].?.val();
+        },
 
         else => unreachable, // core operations are handled in corelib.zig
     }
+}
+
+/// A stream over a duplicate of standard descriptor `fd`, so closing it leaves
+/// the descriptor itself open. Terminals and pipes (and sockets) are libuv
+/// streams, whose reads can be abandoned at exit; anything else (a regular
+/// file, /dev/null) goes through the ordered file queue.
+fn openStdio(rt: *Runtime, fd: c_int) Trap!*Handle {
+    const readable = fd == 0;
+    const copy = std.c.dup(fd);
+    if (copy < 0) return rt.trap("EBADF", "standard descriptor {d} is not open", .{fd});
+    switch (uv.uv_guess_handle(copy)) {
+        uv.UV_TTY => {
+            const t = newUv(uv.uv_tty_t);
+            if (uv.uv_tty_init(rt.loop, t, copy, @intFromBool(readable)) == 0) return Handle.newStream(rt, @ptrCast(t), readable);
+            freeUv(t);
+        },
+        uv.UV_NAMED_PIPE, uv.UV_TCP => {
+            const p = newUv(uv.uv_pipe_t);
+            _ = uv.uv_pipe_init(rt.loop, p, 0);
+            if (uv.uv_pipe_open(p, copy) == 0) return Handle.newStream(rt, @ptrCast(p), readable);
+            uv.uv_close(@ptrCast(p), onClosedFree);
+        },
+        else => {},
+    }
+    const h = Handle.newFile(rt, copy);
+    if (readable) h.impl.file.reads = rt.newSource(3, false);
+    return h;
 }
 
 fn spawn(rt: *Runtime, exe: []const u8, args: []const Value) Trap!Value {

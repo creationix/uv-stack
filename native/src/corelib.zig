@@ -15,6 +15,9 @@ fn boolean(b: bool) Value {
 fn int(n: usize) Value {
     return .{ .int = @intCast(n) };
 }
+fn clamp(i: i64, len: usize) usize {
+    return if (i <= 0) 0 else @min(@as(usize, @intCast(i)), len);
+}
 fn isAlnum(b: u8) bool {
     return (b >= '0' and b <= '9') or (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z');
 }
@@ -104,6 +107,12 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             return if (i >= 0 and i < items.len) heap.some(items[@intCast(i)], imp.binds.get('T').isRef()) else heap.none();
         },
         .list_new => return heap.array(a, types.listMask(imp.binds.get('T'))),
+        .list_slice => {
+            const items = a[0].array();
+            const from = clamp(a[1].int, items.len);
+            const to = @max(from, clamp(a[2].int, items.len));
+            return heap.array(items[from..to], types.listMask(imp.binds.get('T')));
+        },
 
         .map_new => return heap.map(imp.binds.get('K').isRef(), imp.binds.get('V').isRef()),
         .set_new => return heap.map(imp.binds.get('T').isRef(), false),
@@ -143,6 +152,69 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         },
 
         .equal => return boolean(value.equal(imp.binds.get('T'), a[0], a[1])),
+
+        .exit => {
+            const code = a[0].int;
+            if (code < 0 or code > 255) return rt.trap("InvalidArgument", "exit status {d} is outside 0..255", .{code});
+            if (rt.exit_code == null) rt.exit_code = @intCast(code);
+            // Every task is cancelled, so deferred cleanup runs; this one unwinds now.
+            rt.stop();
+            return rt.trap("Exit", "exit({d})", .{code});
+        },
+        .program_name => return heap.bytes(rt.program_name),
+        .eprint => {
+            host.writeLine(2, a[0].blob());
+            return .unit;
+        },
+        .string_join => {
+            const parts = a[0].array();
+            const sep = a[1].blob();
+            var total: usize = 0;
+            for (parts, 0..) |part, i| total += part.blob().len + if (i > 0) sep.len else 0;
+            const joined = heap.newBlob(total);
+            var o: usize = 0;
+            for (parts, 0..) |part, i| {
+                if (i > 0) {
+                    @memcpy(joined.data()[o .. o + sep.len], sep);
+                    o += sep.len;
+                }
+                @memcpy(joined.data()[o .. o + part.blob().len], part.blob());
+                o += part.blob().len;
+            }
+            return .{ .obj = &joined.obj };
+        },
+        .int_parse => {
+            const text = a[0].blob();
+            // Decimal only, with an optional sign: no spaces, underscores or radix prefixes.
+            const digits = if (text.len > 0 and (text[0] == '+' or text[0] == '-')) text[1..] else text;
+            if (digits.len == 0) return heap.none();
+            for (digits) |ch| if (ch < '0' or ch > '9') return heap.none();
+            const n = std.fmt.parseInt(i64, text, 10) catch return heap.none();
+            return heap.some(.{ .int = n }, false);
+        },
+        .bytes_get => {
+            const b = a[0].blob();
+            const i = a[1].int;
+            return if (i >= 0 and i < b.len) heap.some(.{ .byte = b[@intCast(i)] }, false) else heap.none();
+        },
+        .bytes_slice => {
+            // Bounds are clamped to the bytes, so a slice never traps.
+            const b = a[0].blob();
+            const from = clamp(a[1].int, b.len);
+            const to = @max(from, clamp(a[2].int, b.len));
+            return heap.bytes(b[from..to]);
+        },
+        .bytes_find => {
+            const b = a[0].blob();
+            const from = if (a.len > 2) clamp(a[2].int, b.len) else 0;
+            const i = std.mem.indexOfPos(u8, b, from, a[1].blob()) orelse return heap.none();
+            return heap.some(int(i), false);
+        },
+        .bytes_rfind => {
+            const i = std.mem.lastIndexOf(u8, a[0].blob(), a[1].blob()) orelse return heap.none();
+            return heap.some(int(i), false);
+        },
+        .bytes_count => return int(std.mem.count(u8, a[0].blob(), &.{a[1].byte})),
 
         else => return host.call(rt, imp, a),
     }

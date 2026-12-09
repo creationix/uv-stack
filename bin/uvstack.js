@@ -6,13 +6,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { compile, assemble, disassemble, encodeModule, decodeModule } from '../src/index.js';
+import { compile, assemble, disassemble, encodeModule, decodeModule, pack, unpack } from '../src/index.js';
 
 const USAGE = `usage:
   uvstack run <file> [args...]        run a program (.uvs source, .uva assembly or .uvsb bytecode)
   uvstack build <file> [-o out.uvsb]  compile or assemble to a verified UVSB module
   uvstack dis <file>                  print the module as assembly
   uvstack check <file>                compile or decode, then verify
+  uvstack pack <file> [-o out]        make a standalone executable that runs one program
+  uvstack pack --applet name=<file>... [--manifest m.json] -o out
+                                      make a multicall executable: applets are chosen by
+                                      the executable's name (a link) or the first argument
+  uvstack unpack <executable>         list the modules packed into an executable
+
+pack options: --runtime <path> (default: the native VM, or UVSTACK_RUNTIME),
+--allow-catalog-mismatch. A manifest is {"applets": {"name": "path", ...}} with
+paths relative to it. A packed file is executable as is: no compiler,
+linker or toolchain is involved, only the prebuilt runtime.
 
 run, build and check use the native VM: build it with "npm run build:native".`;
 
@@ -30,9 +40,9 @@ function needVm() {
 }
 
 /** Run `fn(path)` with the module bytes in a temporary file. */
-async function withModule(bytes, fn) {
+async function withModule(bytes, fn, name = 'module') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-'));
-  const file = path.join(dir, 'module.uvsb');
+  const file = path.join(dir, `${name}.uvsb`); // the VM names the program after its file
   fs.writeFileSync(file, bytes);
   try { return await fn(file); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
@@ -44,7 +54,7 @@ function verify(bytes) {
 }
 
 /** Run a module, passing stdio and signals through; resolves to the VM's exit status. */
-function run(bytes, args) {
+function run(bytes, args, name) {
   needVm();
   return withModule(bytes, (file) => new Promise((resolve, reject) => {
     const child = spawn(VM, [file, ...args], { stdio: 'inherit' });
@@ -53,16 +63,59 @@ function run(bytes, args) {
     process.on('SIGTERM', forward);
     child.on('error', reject);
     child.on('close', (status, signal) => resolve(status ?? (signal ? 128 : 1)));
-  }));
+  }), name);
+}
+
+/** `uvstack pack`: append modules to a prebuilt runtime. */
+async function packCmd(args) {
+  const opts = { multicall: false, runtime: process.env.UVSTACK_RUNTIME ?? VM, out: null, allow: false };
+  const applets = []; // [name, file]
+  const value = (i) => args[i + 1] ?? (() => { throw new Error(`${args[i]} needs a value`); })();
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--multicall') opts.multicall = true;
+    else if (a === '--allow-catalog-mismatch') opts.allow = true;
+    else if (a === '-o') opts.out = value(i++);
+    else if (a === '--runtime') opts.runtime = value(i++);
+    else if (a === '--applet') {
+      const spec = value(i++), eq = spec.indexOf('=');
+      if (eq <= 0) throw new Error(`--applet needs name=file, not ${spec}`);
+      applets.push([spec.slice(0, eq), spec.slice(eq + 1)]);
+      opts.multicall = true;
+    } else if (a === '--manifest') {
+      const file = value(i++);
+      const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+      for (const [name, rel] of Object.entries(manifest.applets ?? {})) applets.push([name, path.resolve(path.dirname(file), rel)]);
+      opts.multicall = true;
+    } else if (a.startsWith('-')) throw new Error(`unknown pack option ${a}`);
+    else applets.push([path.basename(a).replace(/\.[^.]+$/, ''), a]);
+  }
+  if (!applets.length) { console.error(USAGE); return 2; }
+  const modules = applets.map(([name, file]) => ({ name, bytes: load(file) }));
+  const out = opts.out ?? (opts.multicall ? null : modules[0].name);
+  if (!out) throw new Error('a multicall executable needs -o <out>');
+  const runtime = new Uint8Array(fs.readFileSync(opts.runtime));
+  const exe = await pack({ runtime, modules, multicall: opts.multicall, allowCatalogMismatch: opts.allow });
+  fs.writeFileSync(out, exe, { mode: 0o755 });
+  console.error(`wrote ${out}: ${exe.length} bytes (runtime ${runtime.length}; ${modules.map((m) => `${m.name} ${m.bytes.length}`).join(', ')})`);
+  return 0;
 }
 
 async function main([cmd, file, ...rest]) {
+  if (cmd === 'pack') return packCmd([file, ...rest].filter((a) => a !== undefined));
+  if (cmd === 'unpack' && file) {
+    const a = unpack(new Uint8Array(fs.readFileSync(file)));
+    if (!a) { console.error(`${file} carries no modules`); return 1; }
+    console.log(`${a.multicall ? 'multicall' : 'single'} · runtime ${a.runtime.length} bytes · ${a.manifest.runtime.target} · catalog ${a.manifest.runtime.catalog.slice(0, 12)}`);
+    for (const m of a.modules) console.log(`${m.name}\t${m.bytes.length}`);
+    return 0;
+  }
   if (!cmd || !file || !['run', 'build', 'dis', 'check'].includes(cmd)) {
     console.error(USAGE);
     return 2;
   }
   const bytes = load(file);
-  if (cmd === 'run') return run(bytes, rest); // the VM verifies before it executes
+  if (cmd === 'run') return run(bytes, rest, path.basename(file).replace(/\.[^.]+$/, '')); // the VM verifies before it executes
   if (cmd === 'dis') {
     process.stdout.write(disassemble(decodeModule(bytes)));
     return 0;

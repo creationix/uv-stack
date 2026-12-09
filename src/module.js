@@ -81,6 +81,9 @@ class Writer {
   vec(items, fn) { this.u(items.length); for (const x of items) fn(x); }
 }
 
+/** Lowercase hex of a byte array (no Node Buffer: the toolchain runs in browsers too). */
+export const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
 export function encodeModule(mod) {
   const pool = [], poolIndex = new Map();
   const str = (s) => {
