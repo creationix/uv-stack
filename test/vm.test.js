@@ -76,14 +76,17 @@ fn add3(a: Int, b: Int, c: Int) -> Int { a + b + c }
 fn pick(s: String, n: Int, t: String) -> String { "\\(s)\\(n)\\(t)" }
 task slow(n: Int) -> Int {
   let t = timer.start(1, 0)
+  defer t.close()
   wait { t.Tick => n * 2 }
 }
 task label(s: String) -> String {
   let t = timer.start(1, 0)
+  defer t.close()
   wait { t.Tick => s }
 }
 task main() -> Unit {
   let t = timer.start(1, 0)
+  defer t.close()
   let x = add3(1, wait { t.Tick => 10 }, slow(50))
   print("\\(x)")
   print("a\\(label("b"))c\\(slow(4))")
@@ -91,6 +94,7 @@ task main() -> Unit {
   let mut i = 0
   loop {
     let u = timer.start(1, 0)
+    defer u.close()
     i = i + add3(i, wait { u.Tick => { if i > 5 { break }; 1 } }, 0)
   }
   print("\\(i)")
@@ -98,8 +102,8 @@ task main() -> Unit {
 `;
   assert.deepEqual(await runSource(src), ['111', 'abc8', 'p2q', '7']);
   // statement-level waits and task calls need no spill code at all
-  const plain = compile('task t() -> Int { 1 }\ntask main() -> Unit { let a = t(); let u = timer.start(1, 0); wait { u.Tick => print("\\(a)") } }');
-  assert.equal(plain.functions[1].locals.length, 2);
+  const plain = compile('task t() -> Int { 1 }\ntask main() -> Unit { let a = t(); let u = timer.start(1, 0); defer u.close(); wait { u.Tick => print("\\(a)") } }');
+  assert.equal(plain.functions[1].locals.length, 3); // a, u and the close's captured u
 });
 
 test('wire codecs and refinements from source', async () => {
@@ -151,6 +155,9 @@ task main() -> Unit {
   let deadline = timer.start(1, 0)
   let interval = timer.start(8, 0)
   let pause = timer.start(40, 0)
+  defer deadline.close()
+  defer interval.close()
+  defer pause.close()
   wait { pause.Tick => {} }
   let first = wait {
     interval.Tick => false
@@ -204,6 +211,7 @@ task confused(t: Timer) -> Unit {
 task main() -> Unit {
   let t = timer.start(1, 0)
   let pause = timer.start(20, 0)
+  defer pause.close()
   wait { pause.Tick => {} }
   let child = spawn confused(t)
   wait {
@@ -236,6 +244,7 @@ task main() -> Unit {
   }
   let p = spawn parked(timer.start(100000, 0))
   let tick = timer.start(5, 0)
+  defer tick.close()
   wait { tick.Tick => {} }
   p.cancel(); p.cancel()
   wait {
@@ -355,6 +364,7 @@ task looping() -> Unit {
 task main() -> Unit {
   let l = spawn looping()
   let pause = timer.start(50, 0)
+  defer pause.close()
   wait { pause.Tick => {} }
   l.cancel()
   wait {
@@ -432,6 +442,16 @@ test('run outcome: failures, stalls and exhausted sources', async () => {
 task main() -> Unit { spawn boom(); }`, 'DivideByZero');
   await fails(`task main() -> Unit {
   let t = timer.start(1, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+  wait { t.Tick => {} }
+}`, 'StalledRuntime');
+  // A dropped repeating timer would keep the run alive forever; once every
+  // task has been parked for a quiet second, a collection closes it.
+  await fails(`task main() -> Unit {
+  timer.start(5, 5)
+  let t = timer.start(1, 0)
+  defer t.close()
   wait { t.Tick => {} }
   wait { t.Tick => {} }
 }`, 'StalledRuntime');
@@ -448,7 +468,7 @@ task main() -> Unit {
 }`, 'ClosedSource');
   // an observed child failure, or an explicitly cancelled child, does not fail the run
   assert.deepEqual(await runSource(`task boom() -> Unit { let z = 0; print("\\(1 / z)") }
-task forever() -> Unit { let t = timer.start(100000, 0); wait { t.Tick => {} } }
+task forever() -> Unit { let t = timer.start(100000, 0); defer t.close(); wait { t.Tick => {} } }
 task main() -> Unit {
   let b = spawn boom()
   wait { b.Done => {}
@@ -483,4 +503,27 @@ test('static errors', () => {
   rejects(main('let x = 1 < 2 < 3'), /chained/);
   rejects(main('let m = Map<List<Int>, Int>.new()'), /key/);
   rejects(main('print(1)'), /does not accept/);
+});
+
+test('a handle a let owns must be closed in its block, unless handed on', () => {
+  const rejects = (body, name) => assert.throws(() => compile(`task use(t: Timer) -> Unit {}\ntask main() -> Unit {\n${body}\n}`),
+    (e) => e instanceof CompileError && e.message.includes(`${name} is opened and never closed`), name);
+  const accepts = (body) => compile(`task use(t: Timer) -> Unit {}\nfn keep(t: Timer) -> Timer { t }\ntask main() -> Unit {\n${body}\n}`);
+  rejects('let t = timer.start(1, 0)', 't');
+  rejects('let t = timer.start(1, 0)\nwait { t.Tick => {} }', 't');
+  rejects('let g = signal.watch("SIGINT")\ng.released()', 'g');
+  rejects('let c = process.spawn("true", [])\nwait { c.Exit(s) => {}\nc.Error(e) => {} }', 'c');
+  rejects('if true {\n  let t = timer.start(1, 0)\n}\nprint("x")', 't');
+  rejects('loop {\n  let t = timer.start(1, 0)\n  wait { t.Tick => break }\n}', 't');
+  rejects('let out = fs.stdout()', 'out'); // a duplicate the program owns
+  accepts('let t = timer.start(1, 0)\ndefer t.close()\nwait { t.Tick => {} }');
+  accepts('let t = timer.start(1, 0)\nwait { t.Tick => {} }\nt.close()');
+  accepts('let t = timer.start(1, 0)\nif false { t.close() }'); // one path is enough
+  accepts('let t = timer.start(1, 0)\nuse(t)'); // handed to a routine
+  accepts('let t = timer.start(1, 0)\nlet kept = [t]'); // stored
+  accepts('let t = keep(timer.start(1, 0))\nlet alias = t\nalias.close()'); // an alias borrows
+  accepts('let mut t = timer.start(1, 0)'); // reassignable bindings are not checked
+  accepts('let _ = timer.start(1, 0)');
+  accepts('let out = io.stdout()\nlet input = io.stdin()'); // views of the runtime's own
+  accepts('let t = timer.start(1, 0)\ndefer t.close()\nlet u = t.released()');
 });

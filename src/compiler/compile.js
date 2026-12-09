@@ -13,6 +13,8 @@ const PRIM_NAMES = { Unit, Bool, Byte, Int, String: Str, Bytes };
 const NAMESPACES = { tcp: 'tcp', udp: 'udp', timer: 'timer', endpoint: 'endpoint', fs: 'fs', process: 'process', stream: 'stream', handle: 'handle', source: 'source', byte: 'core.byte' };
 const BUILTIN_FNS = { print: 'core.print', log: 'core.log', args: 'core.args', exit: 'core.exit', eprint: 'core.eprint', program_name: 'core.program_name' };
 const HANDLE_FAMILY = { 'uv.TcpStream': 'stream', 'uv.ReadStream': 'stream', 'uv.WriteStream': 'stream', 'uv.UdpSocket': 'udp', 'uv.Timer': 'timer', 'uv.Child': 'process', 'uv.File': 'fs', 'uv.Signal': 'signal' };
+/** Imports whose handle is a view of one that already has an owner. */
+const BORROWS = new Set(['io.stdin', 'io.stdout', 'io.stderr', 'fs.reader', 'fs.writer']);
 const VALUE_METHODS = { String: 'core.string', Bytes: 'core.bytes', Byte: 'core.byte', List: 'core.list', Map: 'core.map', Set: 'core.set' };
 const TAG_OF = { Option: TAG.OPTION, Result: TAG.RESULT, List: TAG.LIST, Map: TAG.MAP, Set: TAG.SET, Task: TAG.TASK, Source: TAG.SOURCE };
 const PURE_PUSH = new Set(['UNIT', 'BOOL', 'BYTE', 'INT', 'STRING', 'BYTES', 'GET', 'DUP', 'GETR', 'DUPR']);
@@ -408,7 +410,21 @@ class FnGen {
   scoped(fn) {
     this.scopes.push(new Map());
     this.cscopes.push({ defers: [] });
-    try { return fn(); } finally { this.scopes.pop(); this.cscopes.pop(); }
+    try {
+      const result = fn();
+      this.closedAll(this.scopes[this.scopes.length - 1]);
+      return result;
+    } finally { this.scopes.pop(); this.cscopes.pop(); }
+  }
+  /**
+   * A handle a `let` owns must be closed in its block, unless it is handed on:
+   * used other than as a method receiver or a wait arm's source.
+   */
+  closedAll(scope) {
+    for (const [name, v] of scope) {
+      const o = v.owned;
+      if (o && !o.closed && o.uses === o.receiver) fail(`${name} is opened and never closed: add \`defer ${name}.close()\` after it`, o.node);
+    }
   }
 
   // ---- deferred calls
@@ -549,7 +565,14 @@ class FnGen {
           this.op(['SET', this.declare(n.binding[0], ty.items[0], n.mut, n)], -1);
           this.op(['FIELD', id, 1], 0, ty.items[1]);
           this.op(['SET', this.declare(n.binding[1], ty.items[1], n.mut, n)], -1);
-        } else this.op(['SET', this.declare(n.binding, ty, n.mut, n)], -1);
+        } else {
+          // An owned handle: not a view of another, and not reassigned later.
+          const last = this.lastImport;
+          const view = n.value.k === 'call' && last?.at === this.code.length && BORROWS.has(last.key);
+          const owned = ty.k === 'opaque' && !n.mut && n.binding !== '_' && n.value.k !== 'name' && !view;
+          this.op(['SET', this.declare(n.binding, ty, n.mut, n)], -1);
+          if (owned) this.lookup(n.binding).owned = { node: n, uses: 0, receiver: 0, closed: false };
+        }
         break;
       }
       case 'assign': {
@@ -712,7 +735,11 @@ class FnGen {
 
   name(n, exp) {
     const v = n.targs ? null : this.lookup(n.name);
-    if (v) { this.op(['GET', v.slot], 1, v.ty); return v.ty; }
+    if (v) {
+      if (v.owned) v.owned.uses++;
+      this.op(['GET', v.slot], 1, v.ty);
+      return v.ty;
+    }
     if (isUpper(n.name) && !n.targs) return this.construct(n.name, null, [], exp, n);
     return fail(`unknown name ${n.name}`, n);
   }
@@ -1156,7 +1183,12 @@ class FnGen {
   /** `value.method(args)` */
   method(n, exp, defer) {
     const { obj, name } = n.callee;
+    const owned = obj.k === 'name' ? this.lookup(obj.name)?.owned : null;
     const recv = this.value(obj);
+    if (owned) {
+      owned.receiver++;
+      if (name === 'close') owned.closed = true;
+    }
     const none = () => { if (n.args.length) fail(`${name} takes no arguments`, n); };
     const special = (what) => { if (defer) fail(`defer cannot target ${what}`, n); none(); };
     if (recv.k === 'Task' && name === 'cancel') {
@@ -1220,6 +1252,7 @@ class FnGen {
       return { op: entry.kind ? 'UV' : 'NATIVE', index, params };
     }
     this.op([entry.kind ? 'UV' : 'NATIVE', index], 1 - total, result);
+    this.lastImport = { key, at: this.code.length };
     return result;
   }
 }

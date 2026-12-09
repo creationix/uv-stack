@@ -10,6 +10,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 ### Language and compiler
 
 - **Breaking:** `defer` belongs to its block. Its call runs when control leaves the block it is written in (its end, `break`, `continue`, `return`, a trap or cancellation), in reverse order, before the enclosing blocks' calls. A `defer` inside an `if`, a `match` arm, a `wait` arm or a plain block used to wait for the routine to return; it now runs at the end of that block. A `defer` in a loop is allowed again and runs at the end of each iteration. Arguments are still evaluated where the `defer` stands.
+- **Breaking:** a `let` that owns a handle (a timer, socket, listener, file, child, pipe or signal watch) must close it in its block, usually with `defer name.close()` right after it, unless it hands the handle on: passes it to a routine, returns it, stores it or aliases it. Views of other handles (`io.stdin()`, `io.stdout()`, `io.stderr()`, `file.reader()`, `file.writer()`), `let mut` and `_` bindings are not checked. The examples and UVBox already pass; programs in eight tests that left a timer, child or pipe open did not.
 - The compiler emits deferred calls inline at each exit from a block, plus one landing pad per block for traps and cancellation. Modules grow by about 4%; the UVBox applets and examples went from 16,340 to 16,956 bytes.
 
 ### Bytecode
@@ -20,6 +21,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 - No run-time stack of deferred calls: a trap or cancellation looks up the frame's position in its cleanup ranges, and the collector needs no extra roots for captured arguments, which are ordinary locals.
 - A deferred function that runs long is no longer exempt from preemption, but cancellation still waits for it to finish, and is delivered at the task's next wait.
+- A handle the program can no longer reach is closed by the collector, as `close()` would close it: a socket, file, timer, listener, child or signal watch dropped on an error path no longer stays open until the run ends. A request or read on the handle that is in flight or still reachable keeps it open. Every 64 new handles, or as many as are open if more, trigger a collection, so dropped descriptors are reclaimed before they run out. Once every task has been parked for a quiet second, the VM collects too, so a run kept alive only by a dropped repeating timer stalls instead of hanging. See [handle lifetimes](/docs/handle-lifetimes.md).
 
 ## 0.4 · 2026-12-08
 

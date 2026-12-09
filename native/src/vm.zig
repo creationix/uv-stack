@@ -25,6 +25,12 @@ const turn_dispatches = 256; // task dispatches per loop iteration
 const validation_fuel = 5_000_000; // instructions per refinement validation
 const call_depth = 10_000;
 const gc_step = 4 << 20;
+/// Collect after this many new handles (or as many as are open, if more):
+/// a dropped handle holds a descriptor, which costs far more than its bytes.
+const handle_step = 64;
+/// After this long with every task parked, collect once: a dropped handle
+/// may be the only producer left, and closing it lets the run stall or end.
+const quiet_ms = 1000;
 
 pub const TrapInfo = struct { code: []const u8, message: []const u8 };
 
@@ -62,6 +68,9 @@ pub const Source = struct {
     one_shot: bool = false,
     disposed: bool = false,
     kinds: []KindQ = &.{},
+    /// The handle a request or read source belongs to: while the program can
+    /// reach the source, or native work holds it, the handle stays open.
+    owner: ?*Obj = null,
 
     pub fn of(v: Value) *Source {
         return @fieldParentPtr("obj", v.obj);
@@ -250,6 +259,7 @@ pub const Runtime = struct {
     heap: value.Heap = .{},
     consts: [][]Value = &.{},
     idle: uv.uv_idle_t = undefined,
+    quiet: uv.uv_timer_t = undefined,
     scheduled: bool = false,
     seq: u64 = 0,
     ready: util.Fifo(*Task) = .{},
@@ -276,6 +286,9 @@ pub const Runtime = struct {
     /// The trap being propagated while `error.Trap` unwinds.
     cur: TrapInfo = .{ .code = "", .message = "" },
     gc_threshold: usize = gc_step,
+    /// Handles created since the last collection, and how many trigger the next.
+    handles_new: usize = 0,
+    handle_threshold: usize = handle_step,
     gc_stress: bool = false,
     scratch: [65536]u8 = undefined,
 
@@ -284,6 +297,9 @@ pub const Runtime = struct {
         rt.heap.pooled = !stress;
         _ = uv.uv_idle_init(loop, &rt.idle);
         rt.idle.data = rt;
+        _ = uv.uv_timer_init(loop, &rt.quiet);
+        rt.quiet.data = rt;
+        uv.uv_unref(@ptrCast(&rt.quiet)); // never keeps the loop alive by itself
         // Constants are materialized once; string and byte constants stay pinned.
         rt.consts = util.alloc([]Value, prog.functions.len);
         for (prog.functions, rt.consts) |f, *slots| {
@@ -409,7 +425,7 @@ pub const Runtime = struct {
     }
 
     fn turn(rt: *Runtime) void {
-        if (rt.heap.recent > rt.gc_threshold or rt.gc_stress) rt.collect();
+        if (rt.heap.recent > rt.gc_threshold or rt.handles_new > rt.handle_threshold or rt.gc_stress) rt.collect();
         var budget: usize = turn_dispatches;
         while (budget > 0) : (budget -= 1) {
             const task = rt.ready.shift() orelse break;
@@ -423,7 +439,14 @@ pub const Runtime = struct {
             // Every live task is parked and nothing can publish another event.
             if (rt.failure == null) rt.failure = .{ .code = "StalledRuntime", .message = util.fmt("{d} task(s) are parked and no event source can wake them", .{rt.task_count}) };
             rt.cancelAll();
+        } else if (rt.heap.recent > 0 or rt.handles_new > 0) {
+            // Restarted on every idle turn, so it fires only after a quiet spell.
+            _ = uv.uv_timer_start(&rt.quiet, onQuiet, quiet_ms, 0);
         }
+    }
+    fn onQuiet(t: [*c]uv.uv_timer_t) callconv(.c) void {
+        const rt: *Runtime = @ptrCast(@alignCast(t.*.data));
+        if (!rt.scheduled) rt.collect();
     }
 
     fn dispatch(rt: *Runtime, task: *Task) void {
@@ -560,6 +583,7 @@ pub const Runtime = struct {
         }
         host.closeAll(rt);
         uv.uv_close(@ptrCast(&rt.idle), null);
+        uv.uv_close(@ptrCast(&rt.quiet), null);
     }
 
     // ---------------------------------------------------------- waits
@@ -1128,6 +1152,11 @@ pub const Runtime = struct {
 
     /// Mark-and-sweep over all heap objects. Runs only between dispatches,
     /// when no native code holds an unpinned temporary.
+    ///
+    /// An open handle is not a root: the program keeps it alive by reaching
+    /// it, and native work by pinning a request that names it as owner. One
+    /// that nothing reaches is closed, exactly as `close()` would, and kept
+    /// until libuv has released it. A closed handle stays a root until then.
     pub fn collect(rt: *Runtime) void {
         var gray: util.Vec(*Obj) = .{};
         defer gray.deinit();
@@ -1135,44 +1164,22 @@ pub const Runtime = struct {
         while (t) |task| : (t = task.next) mark(&gray, &task.src.obj);
         if (rt.root) |root| mark(&gray, &root.src.obj);
         var h = rt.handles;
-        while (h) |handle| : (h = handle.next) mark(&gray, &handle.src.obj);
+        while (h) |handle| : (h = handle.next) if (handle.closed) mark(&gray, &handle.src.obj);
         for (rt.stdio) |s| if (s) |handle| mark(&gray, &handle.src.obj);
         var o = rt.heap.head;
         while (o) |obj| : (o = obj.next) if (obj.pins > 0) mark(&gray, obj);
+        drain(&gray);
 
-        while (gray.pop()) |obj| switch (obj.kind) {
-            .blob => {},
-            .array => {
-                const a: *value.Array = @fieldParentPtr("obj", obj);
-                if (a.mask != 0) for (a.items(), 0..) |v, i| if (value.refAt(a.mask, i)) mark(&gray, v.obj);
-            },
-            .variant => {
-                const v: *value.Variant = @fieldParentPtr("obj", obj);
-                for (v.fields(), 0..) |f, i| if (value.refAt(v.mask, i)) mark(&gray, f.obj);
-            },
-            .map => {
-                const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                if (m.key_ref or m.val_ref) for (m.entries.values()) |e| {
-                    if (m.key_ref) mark(&gray, e.key.obj);
-                    if (m.val_ref) mark(&gray, e.val.obj);
-                };
-            },
-            .source => {
-                const src: *Source = @fieldParentPtr("obj", obj);
-                for (src.kinds) |*k| for (k.q.items()) |ev| if (ev.payload) |v| if (!ev.scalar) mark(&gray, v.obj);
-                switch (src.role) {
-                    .plain => {},
-                    .task => {
-                        const task: *Task = @fieldParentPtr("src", src);
-                        // Every live reference a task holds is on its reference
-                        // stack, including the arguments its defers captured.
-                        if (task.awaiting) |awaited| mark(&gray, &awaited.obj);
-                        for (task.stack.r[0..task.stack.rp]) |v| if (v.ref()) |held| mark(&gray, held);
-                    },
-                    .handle => host.Handle.trace(@fieldParentPtr("src", src), &gray),
-                }
-            },
+        // Open handles nothing reached: keep them, and what they hold, for
+        // their close, which runs after the sweep.
+        var unreachable_handles: util.Vec(*host.Handle) = .{};
+        defer unreachable_handles.deinit();
+        h = rt.handles;
+        while (h) |handle| : (h = handle.next) if (!handle.src.obj.marked) {
+            unreachable_handles.push(handle);
+            mark(&gray, &handle.src.obj);
         };
+        drain(&gray);
 
         var live: usize = 0;
         var link: *?*Obj = &rt.heap.head;
@@ -1189,6 +1196,50 @@ pub const Runtime = struct {
         rt.heap.live = live;
         rt.heap.recent = 0;
         rt.gc_threshold = @max(gc_step, live);
+
+        for (unreachable_handles.slice()) |handle| handle.close();
+        var open: usize = 0;
+        h = rt.handles;
+        while (h) |handle| : (h = handle.next) open += @intFromBool(!handle.closed);
+        rt.handles_new = 0;
+        rt.handle_threshold = @max(handle_step, open);
+    }
+
+    fn drain(gray: *util.Vec(*Obj)) void {
+        while (gray.pop()) |obj| switch (obj.kind) {
+            .blob => {},
+            .array => {
+                const a: *value.Array = @fieldParentPtr("obj", obj);
+                if (a.mask != 0) for (a.items(), 0..) |v, i| if (value.refAt(a.mask, i)) mark(gray, v.obj);
+            },
+            .variant => {
+                const v: *value.Variant = @fieldParentPtr("obj", obj);
+                for (v.fields(), 0..) |f, i| if (value.refAt(v.mask, i)) mark(gray, f.obj);
+            },
+            .map => {
+                const m: *value.MapObj = @fieldParentPtr("obj", obj);
+                if (m.key_ref or m.val_ref) for (m.entries.values()) |e| {
+                    if (m.key_ref) mark(gray, e.key.obj);
+                    if (m.val_ref) mark(gray, e.val.obj);
+                };
+            },
+            .source => {
+                const src: *Source = @fieldParentPtr("obj", obj);
+                for (src.kinds) |*k| for (k.q.items()) |ev| if (ev.payload) |v| if (!ev.scalar) mark(gray, v.obj);
+                if (src.owner) |owner| mark(gray, owner);
+                switch (src.role) {
+                    .plain => {},
+                    .task => {
+                        const task: *Task = @fieldParentPtr("src", src);
+                        // Every live reference a task holds is on its reference
+                        // stack, including the arguments its defers captured.
+                        if (task.awaiting) |awaited| mark(gray, &awaited.obj);
+                        for (task.stack.r[0..task.stack.rp]) |v| if (v.ref()) |held| mark(gray, held);
+                    },
+                    .handle => host.Handle.trace(@fieldParentPtr("src", src), gray),
+                }
+            },
+        };
     }
 
     pub fn mark(gray: *util.Vec(*Obj), obj: *Obj) void {
