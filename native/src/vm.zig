@@ -1231,15 +1231,36 @@ pub const Runtime = struct {
                     .plain => {},
                     .task => {
                         const task: *Task = @fieldParentPtr("src", src);
-                        // Every live reference a task holds is on its reference
-                        // stack, including the arguments its defers captured.
                         if (task.awaiting) |awaited| mark(gray, &awaited.obj);
-                        for (task.stack.r[0..task.stack.rp]) |v| if (v.ref()) |held| mark(gray, held);
+                        traceStack(gray, &task.stack);
                     },
                     .handle => host.Handle.trace(@fieldParentPtr("src", src), gray),
                 }
             },
         };
+    }
+
+    /// Every reference a task can still use is on its reference stack: each
+    /// frame's live reference locals, including the arguments its defers
+    /// captured, and all of its operands. A local the body will not read
+    /// again is cleared instead, so what it held can be collected, and a
+    /// liveness mistake reads nil rather than freed memory.
+    fn traceStack(gray: *util.Vec(*Obj), st: *Stack) void {
+        const frames = st.frames.slice();
+        for (frames, 0..) |fr, k| {
+            const f = fr.func;
+            const caller = k + 1 < frames.len;
+            // A caller stands at its call; the innermost frame at the
+            // instruction it runs next, or the wait it is parked on.
+            const live = if (f.live_words == 0) &[_]u64{} else f.liveAt(if (caller) fr.pc - 1 else fr.pc);
+            for (st.r[fr.rbase..][0..f.ref_locals], 0..) |*slot, i| {
+                if ((live[i / 64] >> @intCast(i % 64)) & 1 == 1) {
+                    if (slot.ref()) |held| mark(gray, held);
+                } else slot.* = Value.nil;
+            }
+            const end = if (caller) frames[k + 1].rbase else st.rp;
+            for (st.r[fr.rbase + f.ref_locals .. end]) |v| if (v.ref()) |held| mark(gray, held);
+        }
     }
 
     pub fn mark(gray: *util.Vec(*Obj), obj: *Obj) void {

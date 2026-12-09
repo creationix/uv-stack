@@ -11,6 +11,10 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 - **Breaking:** JSON names an enum's case directly, as serde's externally tagged form does, in place of `{"case":…,"fields":[…]}`. A case without fields is its name as a string, `"None"`; one with one field is a one-member object holding that field, `{"Some":x}`; one with several holds an array of them, `{"Publish":["news","aGk="]}`. The binary encoding and the bytecode are unchanged. The 581 golden vectors were migrated mechanically, keeping every expected result.
 
+### Runtime
+
+- The collector marks only the reference locals a body may still read. The verifier computes, for every instruction, which reference slots some path reads before writing (a trap's path to its cleanup handler included), and a frame contributes only those at its position; its operands are all still marked. A value held only by a local the body is done with, such as a handle passed on or a buffer already written, is collected while the function runs on, and a handle there is closed. Dead slots are cleared as they are skipped. No change to the language or the bytecode.
+
 ### Examples
 
 - The UDP publish/subscribe example's `Command` gains `Ping = 4`, answered by `Reply.Pong = 2`: cases without fields, which the home page playground now shows as the bare string `"Ping"`. Tag 4 was the spec's unknown-tag vector; that is now tag 5.
