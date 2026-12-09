@@ -93,7 +93,7 @@ Each of these is a general catalog operation, usable by any program, not code fo
 | `dns.resolve` | nc |
 | `fs.stat` | tail -f |
 
-The compiler also gained one rule: `defer` inside a loop is an error, because deferred calls run when the routine returns. `cat` and `watch` were holding every file and timer open until then.
+In 0.4 the compiler also gained one rule: `defer` inside a loop is an error, because deferred calls ran when the routine returned, and `cat` and `watch` were holding every file and timer open until then. Since then `defer` belongs to its block, and a `defer` in a loop runs at the end of each iteration.
 
 ## Measurements
 

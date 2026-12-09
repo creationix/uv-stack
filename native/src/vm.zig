@@ -80,10 +80,6 @@ pub const Wait = struct { task: *Task, arms: []Arm };
 
 // -------------------------------------------------------------------- tasks
 
-/// A deferred call: a function or an import, with its captured arguments.
-/// The arguments are in declaration order.
-pub const Defer = struct { import: bool, index: u32, args: []Value };
-
 fn truth(b: bool) Value {
     return .{ .int = @intFromBool(b) };
 }
@@ -94,12 +90,6 @@ pub const Frame = struct {
     /// This frame's first scalar local and first reference local.
     sbase: usize,
     rbase: usize,
-    defers: util.Vec(Defer) = .{},
-
-    fn deinit(f: *Frame) void {
-        for (f.defers.slice()) |d| util.gpa.free(d.args);
-        f.defers.deinit();
-    }
 };
 
 /// A guest call stack: one array of scalars and one of references. Each
@@ -115,6 +105,9 @@ pub const Stack = struct {
     /// (valid while not executing).
     sp: usize = 0,
     rp: usize = 0,
+    /// The failure being unwound, while landing pads run the deferred calls
+    /// it skipped. Cancellation is masked meanwhile.
+    unwinding: ?TrapInfo = null,
 
     /// Both arrays share one allocation: scalars first, references after them.
     fn block(st: *Stack) []Value {
@@ -167,7 +160,6 @@ pub const Stack = struct {
         return st;
     }
     fn deinit(st: *Stack) void {
-        for (st.frames.slice()) |*f| f.deinit();
         st.frames.deinit();
         if (st.block().len > 0) util.gpa.free(st.block());
         st.* = .{};
@@ -246,7 +238,8 @@ pub const Task = struct {
 };
 
 /// How a run of the interpreter ended; `done` carries the function's result.
-const Status = union(enum) { yield, done: Value, park, ready };
+/// `unwind` is internal to `exec`: RESUME, at the end of a landing pad.
+const Status = union(enum) { yield, done: Value, park, ready, unwind };
 
 // ------------------------------------------------------------------ runtime
 
@@ -448,38 +441,70 @@ pub const Runtime = struct {
             },
             .park => {},
             .yield, .ready => rt.makeReady(task),
+            .unwind => unreachable,
         }
     }
     fn resumeTask(rt: *Runtime, task: *Task) Trap!Status {
+        const st = &task.stack;
         if (task.pending) |info| {
             task.pending = null;
-            rt.cur = info;
-            return error.Trap;
+            if (!rt.raise(st, info)) return error.Trap;
+        } else if (task.cancel_requested and !masked(st)) {
+            if (!rt.raise(st, .{ .code = "Cancelled", .message = "task was cancelled" })) return error.Trap;
         }
-        if (task.cancel_requested) return rt.trap("Cancelled", "task was cancelled", .{});
-        return rt.exec(&task.stack, task, quantum);
+        return rt.exec(st, task, quantum);
     }
 
-    /// Run the deferred calls of every remaining frame, then free the stack.
-    /// Their failures are secondary to the failure that is unwinding.
-    fn unwind(rt: *Runtime, stack: *Stack) void {
-        while (stack.frames.pop()) |popped| {
-            var frame = popped;
-            _ = rt.runDefers(&frame, true);
-        }
+    /// Free a stack whose frames are done with: unwinding has already run
+    /// every landing pad, and a validator has none.
+    fn unwind(_: *Runtime, stack: *Stack) void {
         stack.deinit();
     }
-    fn runDefers(rt: *Runtime, frame: *Frame, failing: bool) ?TrapInfo {
-        var first: ?TrapInfo = null;
-        while (frame.defers.pop()) |d| {
-            defer util.gpa.free(d.args);
-            const outcome = if (d.import) corelib.call(rt, &rt.prog.imports[d.index], d.args) else rt.callSync(d.index, d.args, std.math.maxInt(u64));
-            if (outcome) |_| {} else |_| {
-                if (first == null and !failing) first = rt.cur else rt.diagnostics.push(util.fmt("secondary failure in deferred call: {s}: {s}", .{ rt.cur.code, rt.cur.message }));
-            }
+
+    /// A trap or cancellation: unwind to the nearest landing pad. The first
+    /// failure is the stack's; one raised while it unwinds (a deferred call
+    /// that fails) is a secondary diagnostic. False when no frame has a pad
+    /// left: every frame is gone and `rt.cur` is the failure.
+    fn raise(rt: *Runtime, st: *Stack, info: TrapInfo) bool {
+        if (st.unwinding == null) {
+            st.unwinding = info;
+        } else {
+            rt.diagnostics.push(util.fmt("secondary failure in deferred call: {s}: {s}", .{ info.code, info.message }));
         }
-        frame.defers.deinit();
-        return first;
+        return rt.unwindFrames(st);
+    }
+    /// Continue unwinding from where the innermost frame stopped: its pc is
+    /// the instruction that trapped, RESUME, the wait a parked task is at, or
+    /// the next instruction of a preempted one. A caller is stopped at its call.
+    fn unwindFrames(rt: *Runtime, st: *Stack) bool {
+        var innermost = true;
+        while (st.frames.len() > 0) : (innermost = false) {
+            const frame = &st.frames.slice()[st.frames.len() - 1];
+            const at = if (innermost) frame.pc else frame.pc - 1;
+            if (verify.handlerAt(frame.func.cleanups, at)) |handler| {
+                frame.pc = handler;
+                st.sp = frame.sbase + frame.func.scalar_locals;
+                st.rp = frame.rbase + frame.func.ref_locals;
+                return true;
+            }
+            st.sp = frame.sbase;
+            st.rp = frame.rbase;
+            _ = st.frames.pop();
+        }
+        rt.cur = st.unwinding.?;
+        st.unwinding = null;
+        return false;
+    }
+    /// Cancellation waits while a stack unwinds, or while any frame is in a
+    /// masked range, running deferred calls inline.
+    fn masked(st: *Stack) bool {
+        if (st.unwinding != null) return true;
+        const frames = st.frames.slice();
+        for (frames, 0..) |f, i| {
+            const at = if (i == frames.len - 1) f.pc else f.pc - 1;
+            if (verify.inRange(f.func.masked, at)) return true;
+        }
+        return false;
     }
 
     fn finishTask(rt: *Runtime, task: *Task, failed: ?TrapInfo, result: Value) void {
@@ -593,6 +618,9 @@ pub const Runtime = struct {
     /// back; `arms` now belongs to the wait.
     fn waitOn(rt: *Runtime, st: *Stack, task: *Task, arms: []Arm) Trap!Status {
         errdefer task.awaiting = null;
+        // A cancellation that arrived while cleanup ran inline is delivered
+        // here, before the task can park: nothing else would wake it.
+        if (task.cancel_requested) return rt.trap("Cancelled", "task was cancelled", .{});
         if (pick(arms)) |arm| {
             // Even an already-ready wait yields before its target runs.
             const ev = take(arm);
@@ -661,6 +689,20 @@ pub const Runtime = struct {
     /// `sp` and `sl` are the scalar stack and this frame's scalar locals;
     /// `rp` and `rl` are the same for references.
     fn exec(rt: *Runtime, st: *Stack, running: ?*Task, limit: u64) Trap!Status {
+        var fuel = limit;
+        while (true) {
+            const status = rt.run(st, running, &fuel) catch {
+                if (rt.raise(st, rt.cur)) continue;
+                return error.Trap;
+            };
+            switch (status) {
+                .unwind => if (!rt.unwindFrames(st)) return error.Trap,
+                else => return status,
+            }
+        }
+    }
+
+    fn run(rt: *Runtime, st: *Stack, running: ?*Task, fuel: *u64) Trap!Status {
         const prog = rt.prog;
         const tys = prog.tys;
 
@@ -672,9 +714,10 @@ pub const Runtime = struct {
         var sp: [*]Value = st.s.ptr + st.sp; // one past the top scalar
         var rp: [*]Value = st.r.ptr + st.rp; // one past the top reference
         var pc: u32 = frame.pc;
+        // A trap leaves the innermost frame at the instruction that raised it.
+        errdefer frame.pc = pc - 1;
 
-        var fuel = limit;
-        while (fuel > 0) : (fuel -= 1) {
+        while (fuel.* > 0) : (fuel.* -= 1) {
             const ins = code[pc];
             pc += 1;
             switch (ins.op) {
@@ -981,13 +1024,9 @@ pub const Runtime = struct {
                         .retr => (rp - 1)[0],
                         else => Value.unit,
                     };
-                    var finished = st.frames.pop().?;
+                    const finished = st.frames.pop().?;
                     st.sp = finished.sbase;
                     st.rp = finished.rbase;
-                    if (rt.runDefers(&finished, false)) |info| {
-                        rt.cur = info;
-                        return error.Trap;
-                    }
                     if (st.frames.len() == 0) return .{ .done = result };
                     // The result lands where the callee's arguments began.
                     frame = &st.frames.slice()[st.frames.len() - 1];
@@ -1007,17 +1046,11 @@ pub const Runtime = struct {
                     }
                 },
                 .fail => return rt.trap("Fail", "{s}", .{(rp - 1)[0].blob()}),
-                .defer_fn => {
-                    const params = prog.functions[ins.a].params;
-                    const args = util.alloc(Value, params.len);
-                    gatherArgs(args, params, &sp, &rp);
-                    frame.defers.push(.{ .import = false, .index = ins.a, .args = args });
-                },
-                .defer_import => {
-                    const params = prog.imports[ins.a].params;
-                    const args = util.alloc(Value, params.len);
-                    gatherArgs(args, params, &sp, &rp);
-                    frame.defers.push(.{ .import = true, .index = ins.a, .args = args });
+                .@"resume" => {
+                    frame.pc = pc - 1;
+                    st.sp = sp - st.s.ptr;
+                    st.rp = rp - st.r.ptr;
+                    return .unwind;
                 },
                 .cancel => {
                     rp -= 1;
@@ -1057,6 +1090,7 @@ pub const Runtime = struct {
                     }
                     st.sp = sp - st.s.ptr;
                     st.rp = rp - st.r.ptr;
+                    frame.pc = pc - 1; // parked at the wait itself, for unwinding
                     return rt.waitOn(st, task, arms);
                 },
                 .await => {
@@ -1078,6 +1112,7 @@ pub const Runtime = struct {
                     st.sp = sp - st.s.ptr;
                     st.rp = rp - st.r.ptr;
                     task.awaiting = src; // no local holds the request, so the task keeps it alive
+                    frame.pc = pc - 1; // parked at the wait itself, for unwinding
                     return rt.waitOn(st, task, arms);
                 },
                 _ => unreachable, // rejected by the verifier
@@ -1129,13 +1164,10 @@ pub const Runtime = struct {
                     .plain => {},
                     .task => {
                         const task: *Task = @fieldParentPtr("src", src);
-                        // Every live reference a task holds is on its reference stack or captured by a defer.
+                        // Every live reference a task holds is on its reference
+                        // stack, including the arguments its defers captured.
                         if (task.awaiting) |awaited| mark(&gray, &awaited.obj);
                         for (task.stack.r[0..task.stack.rp]) |v| if (v.ref()) |held| mark(&gray, held);
-                        for (task.stack.frames.slice()) |f| for (f.defers.slice()) |d| {
-                            const params = if (d.import) rt.prog.imports[d.index].params else rt.prog.functions[d.index].params;
-                            for (params, d.args) |param, v| if (param.isRef()) mark(&gray, v.obj);
-                        };
                     },
                     .handle => host.Handle.trace(@fieldParentPtr("src", src), &gray),
                 }

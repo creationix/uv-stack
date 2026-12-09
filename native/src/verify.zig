@@ -22,6 +22,8 @@ pub const Function = struct {
     consts: []const module.Const,
     tables: []const []const u32,
     waits: []const []const module.Arm,
+    cleanups: []const module.Cleanup = &.{},
+    masked: []const module.Range = &.{},
     /// Deepest operand stack (scalars plus references), as computed by the verifier.
     max_stack: u32 = 0,
     /// Where each local lives: its index among the locals of its own kind.
@@ -201,7 +203,7 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
         const locals = util.alloc(*const Ty, params.len + extra.len);
         @memcpy(locals[0..params.len], params);
         @memcpy(locals[params.len..], extra);
-        fns[i] = .{ .name = f.name, .mode = f.mode, .params = params, .locals = locals, .result = try typeAt(tys, f.result), .code = f.code, .consts = f.consts, .tables = f.tables, .waits = f.waits };
+        fns[i] = .{ .name = f.name, .mode = f.mode, .params = params, .locals = locals, .result = try typeAt(tys, f.result), .code = f.code, .consts = f.consts, .tables = f.tables, .waits = f.waits, .cleanups = f.cleanups, .masked = f.masked };
         const slots = util.alloc(u32, locals.len);
         for (locals, slots, 0..) |t, *slot, n| {
             const count = if (t.isRef()) &fns[i].ref_locals else &fns[i].scalar_locals;
@@ -273,7 +275,9 @@ fn resolveSlots(f: *Function) void {
 
 /// The verifier's view at one instruction: the types on the scalar stack, the
 /// types on the reference stack, and which locals are definitely initialized.
-const State = struct { s: []const *const Ty, r: []const *const Ty, init: []u64 };
+/// `cleanup` marks code reached by unwinding: a landing pad, which runs the
+/// deferred calls still pending and ends in RESUME.
+const State = struct { s: []const *const Ty, r: []const *const Ty, init: []u64, cleanup: bool };
 
 const Body = struct {
     p: *const Program,
@@ -286,6 +290,7 @@ const Body = struct {
     ss: util.Vec(*const Ty) = .{},
     rs: util.Vec(*const Ty) = .{},
     init: []u64,
+    cleanup: bool = false,
 
     fn err(b: *Body, comptime f: []const u8, args: anytype) Invalid {
         const detail = util.fmt(f, args);
@@ -301,6 +306,7 @@ const Body = struct {
         }
         if (b.states[target]) |*known| {
             if (!std.mem.eql(*const Ty, known.s, s) or !std.mem.eql(*const Ty, known.r, r)) return b.err("operand stacks disagree at join {d}", .{target});
+            if (known.cleanup != b.cleanup) return b.err("cleanup and ordinary code join at {d}", .{target});
             var changed = false;
             for (known.init, b.init) |*have, new| {
                 const merged = have.* & new;
@@ -309,7 +315,7 @@ const Body = struct {
             }
             if (changed) b.work.push(target);
         } else {
-            b.states[target] = .{ .s = util.dupe(*const Ty, s), .r = util.dupe(*const Ty, r), .init = util.dupe(u64, b.init) };
+            b.states[target] = .{ .s = util.dupe(*const Ty, s), .r = util.dupe(*const Ty, r), .init = util.dupe(u64, b.init), .cleanup = b.cleanup };
             b.work.push(target);
             b.max_stack = @max(b.max_stack, s.len + r.len);
         }
@@ -375,6 +381,37 @@ const Body = struct {
     /// suspending frame, and of every frame beneath it, are empty.
     fn suspends(b: *Body) Invalid!void {
         if (b.ss.len() + b.rs.len() != 0) return b.err("the operand stacks must be empty where a task can suspend", .{});
+        if (b.cleanup) return b.err("cleanup code cannot suspend", .{});
+        if (inRange(b.f.masked, b.pc)) return b.err("a masked range cannot suspend", .{});
+    }
+    /// Code that unwinding reaches runs deferred calls and nothing else that
+    /// changes the task: no return, spawn or cancellation.
+    fn ordinary(b: *Body, what: []const u8) Invalid!void {
+        if (b.cleanup) return b.err("{s} is not allowed in cleanup code", .{what});
+    }
+    /// A trap or cancellation here continues at the handler, with both
+    /// operand stacks empty and the locals as they are.
+    fn flowHandler(b: *Body) Invalid!void {
+        const c = handlerAt(b.f.cleanups, b.pc) orelse return;
+        const s_depth = b.ss.len();
+        const r_depth = b.rs.len();
+        const saved = util.dupe(*const Ty, b.ss.slice());
+        const saved_r = util.dupe(*const Ty, b.rs.slice());
+        defer util.gpa.free(saved);
+        defer util.gpa.free(saved_r);
+        const was = b.cleanup;
+        b.ss.clear();
+        b.rs.clear();
+        b.cleanup = true;
+        defer {
+            b.cleanup = was;
+            b.ss.clear();
+            b.ss.pushSlice(saved);
+            b.rs.clear();
+            b.rs.pushSlice(saved_r);
+            std.debug.assert(b.ss.len() == s_depth and b.rs.len() == r_depth);
+        }
+        try b.flow(c);
     }
     fn noPure(b: *Body) Invalid!void {
         if (b.f.mode == 2) return b.err("not allowed in a pure function", .{});
@@ -441,6 +478,7 @@ const Body = struct {
                 try b.next();
             },
             .ret_unit => {
+                try b.ordinary("RET_UNIT");
                 if (b.f.result != &T.unit_t) return b.err("RET_UNIT needs a function that returns Unit", .{});
                 if (b.ss.len() + b.rs.len() != 0) return b.err("RET_UNIT needs empty stacks", .{});
             },
@@ -595,12 +633,14 @@ const Body = struct {
             },
             .spawn => {
                 try b.taskOnly();
+                try b.ordinary("SPAWN");
                 const callee = try b.func(ins.a);
                 if (callee.mode != 1) return b.err("SPAWN target must be a task", .{});
                 try b.popArgs(callee.params);
                 try b.push(try b.declared(store.generic(.task, callee.result, null)));
             },
             .ret, .retr => {
+                try b.ordinary("RET");
                 const result = b.f.result;
                 if (result.isRef() != (ins.op == .retr)) return b.err("the result type is {s}: scalars use RET and references use RETR", .{result.sig});
                 const own = if (result.isRef()) b.rs.slice() else b.ss.slice();
@@ -610,23 +650,14 @@ const Body = struct {
                 try b.noPure();
                 try b.expect(&T.string_t);
             },
-            .defer_fn => {
+            .@"resume" => {
                 try b.noPure();
-                const callee = try b.func(ins.a);
-                if (callee.mode == 1) return b.err("a deferred function cannot be a task", .{});
-                if (callee.result != &T.unit_t) return b.err("a deferred target must return Unit", .{});
-                try b.popArgs(callee.params);
-                try b.next();
-            },
-            .defer_import => {
-                try b.noPure();
-                const m = try b.import(ins.a);
-                if (m.result != &T.unit_t) return b.err("a deferred target must return Unit", .{});
-                try b.popArgs(m.params);
-                try b.next();
+                if (!b.cleanup) return b.err("RESUME is only reachable by unwinding", .{});
+                if (b.ss.len() + b.rs.len() != 0) return b.err("RESUME needs empty operand stacks", .{});
             },
             .cancel => {
                 try b.taskOnly();
+                try b.ordinary("CANCEL");
                 if ((try b.popRef()).kind != .task) return b.err("CANCEL needs a Task", .{});
                 try b.push(&T.unit_t);
             },
@@ -667,12 +698,29 @@ const Body = struct {
     }
 };
 
+pub fn inRange(ranges: []const module.Range, pc: u32) bool {
+    for (ranges) |r| {
+        if (pc < r.start) return false;
+        if (pc < r.end) return true;
+    }
+    return false;
+}
+/// The handler for a trap at `pc`, if a cleanup range covers it.
+pub fn handlerAt(cleanups: []const module.Cleanup, pc: u32) ?u32 {
+    for (cleanups) |c| {
+        if (pc < c.range.start) return null;
+        if (pc < c.range.end) return c.handler;
+    }
+    return null;
+}
+
 fn verifyBody(p: *const Program, f: *Function) Invalid!void {
     const words = f.locals.len / 64 + 1;
     var b: Body = .{ .p = p, .f = f, .states = util.alloc(?State, f.code.len), .init = util.alloc(u64, words) };
     @memset(b.states, null);
     @memset(b.init, 0);
     for (0..f.params.len) |i| b.init[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+    if (f.mode == 2 and f.cleanups.len > 0) return b.err("a pure function cannot have cleanup ranges", .{});
     try b.flow(0);
     while (b.work.pop()) |pc| {
         b.pc = pc;
@@ -682,6 +730,8 @@ fn verifyBody(p: *const Program, f: *Function) Invalid!void {
         b.rs.clear();
         b.rs.pushSlice(s.r);
         @memcpy(b.init, s.init);
+        b.cleanup = s.cleanup;
+        try b.flowHandler();
         try b.step();
     }
     for (b.states, 0..) |s, pc| {

@@ -25,7 +25,7 @@ export function assemble(text) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     if (!sawModule) {
-      if (line !== '.module 0.3') err('a module must begin with ".module 0.3"');
+      if (line !== '.module 0.4') err('a module must begin with ".module 0.4"');
       sawModule = true;
       continue;
     }
@@ -87,7 +87,7 @@ export function assemble(text) {
   for (const { fn, names, lines } of funcs) {
     const localTypes = [...fn.params, ...fn.locals];
     const labels = new Map();
-    const code = [];
+    const code = [], cleanups = [], masked = [];
     const local = (tok) => (/^\d+$/.test(tok) ? +tok : names.get(tok) ?? err(`unknown local ${tok}`));
     const target = (tok) => (/^\d+$/.test(tok) ? +tok : { label: tok, no: lineNo });
     /** Ordinal of an event kind (a case name or a number) in the event set of a local's type. */
@@ -125,6 +125,10 @@ export function assemble(text) {
       const op = toks[0], a = toks.slice(1);
       const need = (n) => { if (a.length !== n) err(`${op} takes ${n} operand(s)`); };
       const num = (tok) => (/^\d+$/.test(tok ?? '') ? +tok : err(`${op}: expected a number, found ${tok}`));
+      // .cleanup START END HANDLER: a trap from START up to END continues at HANDLER.
+      // .masked START END: cancellation waits while those instructions run.
+      if (op === '.cleanup') { need(3); cleanups.push(a.map(target)); continue; }
+      if (op === '.masked') { need(2); masked.push(a.map(target)); continue; }
 
       if (op === 'CONST') {
         need(1);
@@ -161,8 +165,6 @@ export function assemble(text) {
       else if (op === 'AWAIT') { if (a.length < 2) err('AWAIT needs an import and targets'); code.push([op, importIndex(a[0], 1), a.slice(1).map(target)]); }
       else if (op === 'CALL' || op === 'SPAWN') { need(1); code.push([op, fnIndex(a[0])]); }
       else if (op === 'UV' || op === 'NATIVE') { need(1); code.push([op, importIndex(a[0], op === 'UV' ? 1 : 0)]); }
-      else if (op === 'DEFER_FN') { need(1); code.push([op, fnIndex(a[0])]); }
-      else if (op === 'DEFER_IMPORT') { need(1); code.push([op, importIndex(a[0])]); }
       else if (OPS[op]) { need(OPS[op].length - 1); code.push([op, ...a.map(num)]); }
       else err(`unknown instruction ${op}`);
     }
@@ -174,6 +176,9 @@ export function assemble(text) {
       if (at >= code.length) err(`label ${t.label} is at the end of the body`, t.no);
       return at;
     };
+    const resolveEnd = (t) => (typeof t !== 'number' && labels.get(t.label) === code.length ? code.length : resolve(t));
+    fn.cleanups = cleanups.map(([start, end, handler]) => [resolve(start), resolveEnd(end), resolve(handler)]);
+    fn.masked = masked.map(([start, end]) => [resolve(start), resolveEnd(end)]);
     for (const ins of code) {
       if (JUMPS.has(ins[0])) ins[1] = resolve(ins[1]);
       else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2] = ins[2].map(resolve);
@@ -186,7 +191,7 @@ export function assemble(text) {
 
 /** Render a module as assembly that `assemble` accepts. */
 export function disassemble(mod) {
-  const out = ['.module 0.3'];
+  const out = ['.module 0.4'];
   const J = JSON.stringify;
   for (const t of mod.types) {
     let a;
@@ -210,6 +215,7 @@ export function disassemble(mod) {
       else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2].forEach((t) => targets.add(t));
       else if (ins[0] === 'WAIT_EVENT') ins[1].forEach((arm) => targets.add(arm[2]));
     }
+    for (const range of [...(f.cleanups ?? []), ...(f.masked ?? [])]) range.forEach((t) => targets.add(t));
     f.code.forEach((ins, pc) => {
       if (targets.has(pc)) out.push(`L${pc}:`);
       const [op, ...a] = ins;
@@ -222,10 +228,12 @@ export function disassemble(mod) {
       else if (op === 'SWITCH' || op === 'AWAIT') text = `${a[0]} ${a[1].map((t) => `L${t}`).join(' ')}`;
       else if (op === 'CALL' || op === 'SPAWN') text = mod.functions[a[0]]?.name ?? String(a[0]);
       else if (op === 'WAIT_EVENT') text = a[0].map(([slot, kind, t]) => `${names[slot] ?? slot}:${kind}:L${t}`).join(' ');
-      else if (op === 'DEFER_FN') text = mod.functions[a[0]]?.name ?? String(a[0]);
       else text = a.join(' ');
       out.push(`  ${op}${text ? ' ' + text : ''}`);
     });
+    if (targets.has(f.code.length)) out.push(`L${f.code.length}:`);
+    for (const [start, end, handler] of f.cleanups ?? []) out.push(`  .cleanup L${start} L${end} L${handler}`);
+    for (const [start, end] of f.masked ?? []) out.push(`  .masked L${start} L${end}`);
     out.push('.end');
   }
   out.push('', `.entry ${mod.functions[mod.entry]?.name ?? mod.entry}`, '');

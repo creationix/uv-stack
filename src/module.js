@@ -16,7 +16,7 @@
 
 export class FormatError extends Error {}
 
-export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x03];
+export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x04];
 export const MODES = ['fn', 'task', 'pure'];
 export const TAG = {
   RECORD: 0x10, ENUM: 0x11, NEWTYPE: 0x12, OPAQUE: 0x13, OPTION: 0x14, RESULT: 0x15,
@@ -47,7 +47,7 @@ export const OPS = {
   REFINE: [0x38, 'u'], BASE: [0x39, 'u'], ENCODE: [0x3a, 'u'], DECODE: [0x3b, 'u'],
   ENCODE_JSON: [0x3c, 'u'], DECODE_JSON: [0x3d, 'u'],
   // calls, tasks and waits
-  CALL: [0x40, 'u'], SPAWN: [0x41, 'u'], RET: [0x42], FAIL: [0x43], DEFER_FN: [0x44, 'u'], DEFER_IMPORT: [0x45, 'u'],
+  CALL: [0x40, 'u'], SPAWN: [0x41, 'u'], RET: [0x42], FAIL: [0x43], RESUME: [0x44],
   CANCEL: [0x46], UV: [0x47, 'u'], NATIVE: [0x48, 'u'], WAIT_EVENT: [0x49, 'arms'], RETR: [0x4a], AWAIT: [0x4b, 'u', 'vu'],
   // fused forms of common sequences
   TEE: [0x50, 'u'], TEER: [0x51, 'u'], IADDI: [0x52, 'i'], INC: [0x53, 'u', 'i'], RET_UNIT: [0x54],
@@ -116,7 +116,7 @@ export function encodeModule(mod) {
   const functions = section((w) => w.vec(mod.functions, (f) => {
     w.u(str(f.name)); w.byte(f.mode); w.vec(f.params, (p) => w.u(p)); w.u(f.result); w.vec(f.locals, (l) => w.u(l));
   }));
-  const bodies = section((w) => w.vec(mod.functions, (f) => w.vec(f.code, (ins) => {
+  const bodies = section((w) => w.vec(mod.functions, (f) => { w.vec(f.code, (ins) => {
     const op = OPS[ins[0]];
     if (!op) throw new FormatError(`unknown instruction ${ins[0]}`);
     w.byte(op[0]);
@@ -133,7 +133,10 @@ export function encodeModule(mod) {
         case 'arms': w.vec(v, (arm) => { w.u(arm[0]); w.u(arm[1]); w.u(arm[2]); }); break;
       }
     });
-  })));
+  });
+  w.vec(f.cleanups ?? [], (c) => { w.u(c[0]); w.u(c[1]); w.u(c[2]); });
+  w.vec(f.masked ?? [], (r) => { w.u(r[0]); w.u(r[1]); });
+  }));
   const entry = section((w) => w.u(mod.entry));
   const strings = section((w) => w.vec(pool, (s) => w.blob(enc8.encode(s)))); // after all interning
 
@@ -197,7 +200,7 @@ class Reader {
 }
 
 export function decodeModule(bytes) {
-  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.3 module');
+  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.4 module');
   const top = new Reader(bytes, 6, bytes.length);
   const sections = [];
   for (let id = 1; id <= 6; id++) {
@@ -275,12 +278,27 @@ export function decodeModule(bytes) {
       return ins;
     });
     if (code.length === 0) throw new FormatError('a body needs at least one instruction');
-    return code;
+    const cleanups = rb.vec(() => [rb.u(), rb.u(), rb.u()]);
+    const masked = rb.vec(() => [rb.u(), rb.u()]);
+    checkRanges(cleanups, code.length);
+    checkRanges(masked, code.length);
+    // Unwinding only moves forward through a body, so it ends.
+    for (const [, end, handler] of cleanups) if (handler < end || handler >= code.length) throw new FormatError('a cleanup handler must follow its range');
+    return { code, cleanups, masked };
   });
   done(rb, 5);
   if (bodies.length !== functions.length) throw new FormatError('body count differs from function count');
-  functions.forEach((f, i) => { f.code = bodies[i]; });
+  functions.forEach((f, i) => Object.assign(f, bodies[i]));
   const entry = rent.u();
   done(rent, 6);
   return { types, imports, functions, entry };
+}
+
+/** Ranges are nonempty, in order, and do not overlap. */
+function checkRanges(ranges, n) {
+  let after = 0;
+  for (const [start, end] of ranges) {
+    if (start < after || start >= end || end > n) throw new FormatError('cleanup ranges must be nonempty, ordered and disjoint');
+    after = end;
+  }
 }

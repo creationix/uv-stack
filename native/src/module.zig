@@ -69,8 +69,7 @@ pub const Op = enum(u8) {
     spawn = 0x41,
     ret = 0x42,
     fail = 0x43,
-    defer_fn = 0x44,
-    defer_import = 0x45,
+    @"resume" = 0x44,
     cancel = 0x46,
     uv = 0x47,
     native = 0x48,
@@ -151,7 +150,13 @@ pub const Function = struct {
     consts: []const Const = &.{},
     tables: []const []const u32 = &.{},
     waits: []const []const Arm = &.{},
+    cleanups: []const Cleanup = &.{},
+    masked: []const Range = &.{},
 };
+/// Instructions `start` up to but not including `end`.
+pub const Range = struct { start: u32, end: u32 };
+/// A trap or cancellation at an instruction in `range` continues at `handler`.
+pub const Cleanup = struct { range: Range, handler: u32 };
 pub const Module = struct {
     types: []const TypeDef,
     imports: []const Import,
@@ -159,7 +164,7 @@ pub const Module = struct {
     entry: u32,
 };
 
-const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x03 };
+const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x04 };
 
 const Reader = struct {
     buf: []const u8,
@@ -356,7 +361,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
             switch (op) {
                 .unit, .drop, .dup, .swap, .dropr, .dupr, .swapr, .iadd, .isub, .imul, .idiv, .irem, .not => {},
                 .ilt, .igt, .ile, .ige, .blt, .bgt, .ble, .bge => {},
-                .eq_int, .eq_bool, .eq_byte, .eq_bytes, .list_len, .list_at, .list_atr, .ret, .retr, .ret_unit, .fail, .cancel => {},
+                .eq_int, .eq_bool, .eq_byte, .eq_bytes, .list_len, .list_at, .list_atr, .ret, .retr, .ret_unit, .fail, .cancel, .@"resume" => {},
                 .boolean => ins.a = try rb.bit("BOOL operand"),
                 .byte => ins.a = try rb.byte(),
                 .int, .string, .bytes => {
@@ -369,7 +374,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                 },
                 .get, .set, .getr, .setr, .tee, .teer, .jilt, .jigt, .jile, .jige, .jieq, .jine, .jmp, .jtrue, .jfalse, .record, .refine, .base => ins.a = try rb.uint(),
                 .encode, .decode, .encode_json, .decode_json => ins.a = try rb.uint(),
-                .call, .spawn, .defer_fn, .defer_import, .uv, .native => ins.a = try rb.uint(),
+                .call, .spawn, .uv, .native => ins.a = try rb.uint(),
                 .iaddi => {
                     ins.a = @intCast(consts.len());
                     consts.push(.{ .int = try rb.sint() });
@@ -401,6 +406,25 @@ pub fn decode(bytes: []const u8) Invalid!Module {
         f.consts = consts.toOwned();
         f.tables = tables.toOwned();
         f.waits = waits.toOwned();
+        const n: u32 = @intCast(code.len);
+        const cleanups = util.alloc(Cleanup, try rb.count());
+        for (cleanups) |*c| c.* = .{ .range = .{ .start = try rb.uint(), .end = try rb.uint() }, .handler = try rb.uint() };
+        const masked = util.alloc(Range, try rb.count());
+        for (masked) |*r| r.* = .{ .start = try rb.uint(), .end = try rb.uint() };
+        var after: u32 = 0;
+        for (cleanups) |c| {
+            try checkRange(c.range, after, n);
+            // Unwinding only moves forward through a body, so it ends.
+            if (c.handler < c.range.end or c.handler >= n) return invalid("a cleanup handler must follow its range", .{});
+            after = c.range.end;
+        }
+        after = 0;
+        for (masked) |r| {
+            try checkRange(r, after, n);
+            after = r.end;
+        }
+        f.cleanups = cleanups;
+        f.masked = masked;
     }
     try done(rb, 5);
 
@@ -409,6 +433,11 @@ pub fn decode(bytes: []const u8) Invalid!Module {
     const entry = try rent.uint();
     try done(rent, 6);
     return .{ .types = types, .imports = imports, .functions = functions, .entry = entry };
+}
+
+/// Ranges are nonempty, in order, and do not overlap.
+fn checkRange(r: Range, after: u32, n: u32) Invalid!void {
+    if (r.start < after or r.start >= r.end or r.end > n) return invalid("cleanup ranges must be nonempty, ordered and disjoint", .{});
 }
 
 fn done(r: *const Reader, id: usize) Invalid!void {

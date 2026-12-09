@@ -42,7 +42,7 @@ const target = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ 
 /// Compatibility information, embedded so a packer can read it from the
 /// runtime's bytes without running it: the marker, then JSON, then NUL.
 pub const info_marker = "UVSTACK-RUNTIME ";
-pub const info_json = "{\"format\":" ++ std.fmt.comptimePrint("{d}", .{format}) ++ ",\"uvsb\":\"0.3\",\"catalog\":\"" ++ catalog_hash ++ "\",\"target\":\"" ++ target ++ "\"}";
+pub const info_json = "{\"format\":" ++ std.fmt.comptimePrint("{d}", .{format}) ++ ",\"uvsb\":\"0.4\",\"catalog\":\"" ++ catalog_hash ++ "\",\"target\":\"" ++ target ++ "\"}";
 pub export const uvstack_runtime_info: [info_marker.len + info_json.len + 1:0]u8 = (info_marker ++ info_json ++ "\x00").*;
 
 pub const Entry = struct { name: []const u8, module: []const u8 };
