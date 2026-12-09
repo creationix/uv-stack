@@ -345,7 +345,8 @@ Hex groups are octets. For these vectors `Command` has variants `Subscribe(Topic
 | Int | `01` | −1. |
 | Int | `ff ff ff ff ff ff ff ff ff 01` | −9,223,372,036,854,775,808. |
 | Command | `82 00` | InvalidVarint, overlong encoding of tag 2. |
-| Command | `04` | InvalidTag. |
+| Command | `04` | Ping, a case without fields: the tag alone. |
+| Command | `05` | InvalidTag. |
 | Command | `02 00 00` | InvalidValue, empty topic. |
 | Reply | `01 01 ff 00` | InvalidUtf8 in the topic. |
 | Command | `02 01 61 02 ff` | UnexpectedEnd in the byte payload. |
@@ -397,6 +398,7 @@ Check packet size first (`PacketTooLarge`), then UTF-8 over the whole packet (`I
 | Bytes | `"AR=="` | InvalidBase64 due to nonzero pad bits. |
 | `Option<Unit>` | `{ "Some" : null }` | Some(()). Re-encoding writes `{"Some":null}`. |
 | `Option<Unit>` | `"None"` | None. |
+| Command | `"Ping"` | Same Ping as compact hex `04`. |
 | `Option<Unit>` | `{"None":[]}` | JsonShape: a case without fields is a bare string. |
 | Command | `{"Publish":["a.b"]}` | JsonShape: Publish has two fields. |
 | Command | `{"Subscribe":"a","Unsubscribe":"b"}` | JsonShape: a case is one member. |
@@ -647,10 +649,12 @@ fn valid_topic(s: String) -> Bool {
   Subscribe(Topic) = 1
   Publish(Topic, Bytes) = 2
   Unsubscribe(Topic) = 3
+  Ping = 4
 }
 
 @wire enum Reply {
   Message(Topic, Bytes) = 1
+  Pong = 2
 }
 
 task main() -> Unit {
@@ -687,6 +691,13 @@ task main() -> Unit {
           }
         }
       }
+      Ok(Ping) => {
+        let send = socket.send(packet.from, Reply.Pong.encode())
+        wait {
+          send.Done => {}
+          send.Error(err) => { log(err) }
+        }
+      }
       Ok(Publish(topic, body)) => {
         match members.get(topic) {
           None => {}
@@ -707,7 +718,7 @@ task main() -> Unit {
 }
 ```
 
-One task owns the membership map. It processes packets in delivery order, encoding each outgoing message once and sharing the immutable bytes across send requests. While a send is pending, the receive adapter applies its documented queue and overflow policy. The topic predicate runs on both construction and decoding. A malformed or truncated packet cannot change membership.
+A `Ping` from any client is answered with a `Pong`. One task owns the membership map. It processes packets in delivery order, encoding each outgoing message once and sharing the immutable bytes across send requests. While a send is pending, the receive adapter applies its documented queue and overflow policy. The topic predicate runs on both construction and decoding. A malformed or truncated packet cannot change membership.
 
 ### Reading a wait at each level
 

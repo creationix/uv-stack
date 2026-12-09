@@ -11,6 +11,10 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 - **Breaking:** JSON names an enum's case directly, as serde's externally tagged form does, in place of `{"case":…,"fields":[…]}`. A case without fields is its name as a string, `"None"`; one with one field is a one-member object holding that field, `{"Some":x}`; one with several holds an array of them, `{"Publish":["news","aGk="]}`. The binary encoding and the bytecode are unchanged. The 581 golden vectors were migrated mechanically, keeping every expected result.
 
+### Examples
+
+- The UDP publish/subscribe example's `Command` gains `Ping = 4`, answered by `Reply.Pong = 2`: cases without fields, which the home page playground now shows as the bare string `"Ping"`. Tag 4 was the spec's unknown-tag vector; that is now tag 5.
+
 ## 0.5 · 2026-12-08
 
 Cleanup belongs to blocks, and handles can no longer leak for the life of a run. [Handle lifetimes](/docs/handle-lifetimes.md) explains the handle changes. **Modules are UVSB 0.4:** a 0.5 runtime rejects UVSB 0.3 modules, so rebuild them from source.

@@ -281,6 +281,7 @@ section { padding: 4.5rem 0; }
   Subscribe(Topic) = 1
   Publish(Topic, Bytes) = 2
   Unsubscribe(Topic) = 3
+  Ping = 4
 }</code></pre>
       <div class="bench">
         <div>
@@ -290,6 +291,7 @@ section { padding: 4.5rem 0; }
               <label><input type="radio" name="case" value="Subscribe">Subscribe</label>
               <label><input type="radio" name="case" value="Publish" checked>Publish</label>
               <label><input type="radio" name="case" value="Unsubscribe">Unsubscribe</label>
+              <label><input type="radio" name="case" value="Ping">Ping</label>
             </fieldset>
             <div class="fields">
               <label>topic: Topic<input type="text" name="topic" value="news" spellcheck="false" autocomplete="off"></label>
@@ -306,7 +308,7 @@ section { padding: 4.5rem 0; }
           <div class="presets">
             <button type="button" data-hex="02 03 61 2e 62 03 00 ff 41">PUB a.b</button>
             <button type="button" data-hex="82 00">overlong tag</button>
-            <button type="button" data-hex="04">unknown tag</button>
+            <button type="button" data-hex="05">unknown tag</button>
             <button type="button" data-hex="02 00 00">empty topic</button>
             <button type="button" data-hex="01 01 ff">bad UTF-8</button>
             <button type="button" data-hex="02 01 61 02 ff">cut short</button>

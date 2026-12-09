@@ -19,8 +19,8 @@ fn valid_topic(s: String) -> Bool {
   return true
 }
 @wire newtype Topic(String) where valid_topic
-@wire enum Command { Subscribe(Topic) = 1; Publish(Topic, Bytes) = 2; Unsubscribe(Topic) = 3 }
-@wire enum Reply { Message(Topic, Bytes) = 1 }
+@wire enum Command { Subscribe(Topic) = 1; Publish(Topic, Bytes) = 2; Unsubscribe(Topic) = 3; Ping = 4 }
+@wire enum Reply { Message(Topic, Bytes) = 1; Pong = 2 }
 @wire record Pair { name: String; size: Int }
 fn shapes(a: List<Unit>, b: Option<Unit>, c: (Int, Int), d: List<Result<(Pair, Option<Unit>), Byte>>,
           e: Option<Int>, f: List<Int>, g: ${DEEP(64)}, h: List<Bool>, i: List<Command>) -> Unit {}
@@ -43,10 +43,12 @@ test('specification vectors: binary', () => {
   const PUBLISH = 'ok 0203612e620300ff41 {"Publish":["a.b","AP9B"]}';
   assert.equal(codec('app.Command', 'binary', hex('02 03 61 2e 62 03 00 ff 41')), PUBLISH);
   assert.equal(codec('app.Reply', 'binary', hex('01 03 61 2e 62 03 00 ff 41')), 'ok 0103612e620300ff41 {"Message":["a.b","AP9B"]}');
+  assert.equal(codec('app.Command', 'binary', hex('04')), 'ok 04 "Ping"');
+  assert.equal(codec('app.Reply', 'binary', hex('02')), 'ok 02 "Pong"');
   assert.equal(codec('Int', 'binary', hex('01')), 'ok 01 "-1"');
   assert.equal(codec('Int', 'binary', hex('ff ff ff ff ff ff ff ff ff 01')), 'ok ffffffffffffffffff01 "-9223372036854775808"');
   const errors = [
-    ['app.Command', '82 00', 'InvalidVarint'], ['app.Command', '04', 'InvalidTag'], ['app.Command', '02 00 00', 'InvalidValue'],
+    ['app.Command', '82 00', 'InvalidVarint'], ['app.Command', '05', 'InvalidTag'], ['app.Command', '02 00 00', 'InvalidValue'],
     ['app.Reply', '01 01 ff 00', 'InvalidUtf8'], ['app.Command', '02 01 61 02 ff', 'UnexpectedEnd'],
     ['List<Unit>', '80 80 40', 'LimitExceeded'], ['app.Command', '01 01 61 00', 'TrailingBytes'],
   ];
@@ -64,6 +66,8 @@ test('specification vectors: JSON', () => {
   assert.equal(codec('Bytes', 'json', text('"AR=="')), 'err InvalidBase64');
   assert.equal(codec('Option<Unit>', 'json', text('{ "Some" : null }')), 'ok 01 {"Some":null}');
   assert.equal(codec('Option<Unit>', 'json', text('"None"')), 'ok 00 "None"');
+  assert.equal(codec('app.Command', 'json', text('"Ping"')), 'ok 04 "Ping"');
+  assert.equal(codec('app.Command', 'json', text('{"Ping":null}')), 'err JsonShape');
   assert.equal(codec('app.Command', 'json', text('{"Subscribe":""}')), 'err InvalidValue');
   assert.equal(codec('app.Command', 'json', text('{"Subscribe":"a","\\u0053ubscribe":"b"}')), 'err InvalidJson');
   // the case's form follows its field count, and a case is one member

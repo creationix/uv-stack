@@ -4,7 +4,7 @@
 ["Int","binary","01","ok 01 \"-1\""],
 ["Int","binary","ffffffffffffffffff01","ok ffffffffffffffffff01 \"-9223372036854775808\""],
 ["app.Command","binary","8200","err InvalidVarint"],
-["app.Command","binary","04","err InvalidTag"],
+["app.Command","binary","05","err InvalidTag"],
 ["app.Command","binary","020000","err InvalidValue"],
 ["app.Reply","binary","0101ff00","err InvalidUtf8"],
 ["app.Command","binary","02016102ff","err UnexpectedEnd"],
