@@ -3,3 +3,4 @@ node_modules/
 native/.zig-cache/
 native/zig-out/
 native/zig-pkg/
+agent.mjs

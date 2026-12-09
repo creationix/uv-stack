@@ -4,13 +4,15 @@ A statically typed language and stack bytecode for event-driven programs on a li
 suspends on a table of specific **(source identity, event kind)** pairs, and its next instruction
 depends on which pair receives an event.
 
-```text
+```uvs
 let chunk = wait {
   read.Data(bytes) => bytes
   read.Eof         => break
   read.Error(err)  => { log(err); return }
 }
 ```
+
+The website, with examples and a devlog, is <https://uv-stack.revision.site/>.
 
 This repository implements the [UVStack 0.3 specification](docs/UVStack-0.3.md) in two halves that meet
 at the UVSB binary module format:

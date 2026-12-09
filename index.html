@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UVStack: a language and bytecode for event-driven programs</title>
+<meta name="description" content="UVStack is a statically typed language and a verified stack bytecode for event-driven programs on a libuv loop. A task waits on exactly the events it names, and each one arrives with its own typed payload.">
+<meta property="og:title" content="UVStack">
+<meta property="og:description" content="A statically typed language and verified bytecode for event-driven programs on a libuv loop.">
+<script type="module" src="/site/highlight.js"></script>
+<style>
+.hero { padding: 5rem 0 4.5rem; }
+.hero .wrap { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 4rem; align-items: center; }
+.hero h1 { font-size: clamp(2.5rem, 5.2vw, 3.9rem); margin-bottom: 1.4rem; }
+.hero h1 em { font-style: italic; color: var(--accent); }
+.hero .lede { margin-bottom: 2rem; max-width: 34rem; }
+.hero .status { margin-top: 1.5rem; max-width: 34rem; padding: 0.75rem 1rem; border-left: 3px solid var(--gold); background: var(--wash); border-radius: 0 8px 8px 0; font: 0.88rem/1.5 var(--sans); color: var(--ink-2); }
+.hero .status b { color: var(--ink); }
+
+.listing { margin: 0; border: 1px solid var(--rule); border-radius: 14px; background: var(--sheet); box-shadow: 0 1px 0 var(--rule), 0 24px 60px -30px rgb(10 60 50 / 0.35); overflow: hidden; }
+.listing header { display: flex; justify-content: space-between; gap: 1rem; align-items: baseline; padding: 0.7rem 1.2rem; border-bottom: 1px solid var(--rule); font: 500 0.78rem/1.3 var(--sans); color: var(--muted); }
+.listing header b { color: var(--ink-2); font-weight: 600; font-family: var(--mono); }
+.listing pre { border: 0; border-radius: 0; margin: 0; font-size: 0.8rem; }
+.tablist { display: flex; gap: 0.25rem; padding: 0.5rem 0.6rem 0; border-bottom: 1px solid var(--rule); overflow-x: auto; background: var(--wash); }
+.tablist button { font: 500 0.82rem/1 var(--sans); color: var(--muted); background: none; border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; padding: 0.6rem 0.85rem; cursor: pointer; white-space: nowrap; margin-bottom: -1px; }
+.tablist button:hover { color: var(--ink); }
+.tablist button[aria-selected="true"] { color: var(--accent); background: var(--sheet); border-color: var(--rule); font-weight: 600; }
+
+section { padding: 4.5rem 0; }
+section > .wrap > h2 { font-size: clamp(1.9rem, 3.4vw, 2.5rem); margin: 0 0 0.8rem; }
+section > .wrap > .lede { max-width: 42rem; margin-bottom: 3rem; }
+.band { background: var(--wash); border-block: 1px solid var(--rule); }
+.band pre { background: var(--sheet); }
+
+.principles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3.5rem 4rem; }
+.principle h3 { margin: 0 0 0.5rem; font-size: 1.35rem; }
+.principle p { color: var(--ink-2); margin-bottom: 1.1rem; }
+.principle pre { margin: 0; }
+
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3rem; align-items: start; }
+.split ul { padding-left: 1.2rem; color: var(--ink-2); }
+.split li { margin: 0.4rem 0; }
+
+.pipeline { display: flex; flex-wrap: wrap; align-items: stretch; gap: 0.5rem; margin: 0 0 3rem; font: 0.88rem/1.35 var(--sans); }
+.pipeline div { flex: 1 1 9rem; padding: 0.9rem 1rem; border: 1px solid var(--rule); border-radius: 10px; background: var(--sheet); }
+.pipeline div b { display: block; color: var(--ink); margin-bottom: 0.25rem; }
+.pipeline div span { color: var(--muted); }
+.pipeline div.runs { border-color: var(--accent); }
+.pipeline i { align-self: center; color: var(--muted); font-style: normal; }
+
+.figures { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1.5rem; margin-top: 3rem; font-family: var(--sans); }
+.figures b { display: block; font: 600 2.2rem/1 var(--serif); font-variant-numeric: lining-nums; color: var(--accent); margin-bottom: 0.4rem; }
+.figures span { font-size: 0.85rem; color: var(--muted); line-height: 1.35; display: block; }
+
+.posts { list-style: none; padding: 0; margin: 0; border-top: 1px solid var(--rule); }
+.posts li { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: 1.5rem; padding: 1.1rem 0; border-bottom: 1px solid var(--rule); }
+.posts time { font: 0.85rem/1.9 var(--sans); color: var(--muted); font-variant-numeric: tabular-nums lining-nums; }
+.posts a { font-weight: 600; text-decoration: none; color: var(--ink); }
+.posts a:hover { color: var(--accent); }
+.posts p { margin: 0.2rem 0 0; color: var(--ink-2); font-size: 0.95rem; }
+
+@media (max-width: 960px) {
+  .hero .wrap, .principles, .split { grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }
+  .hero { padding-top: 3rem; }
+  .figures { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pipeline i { display: none; }
+}
+@media (max-width: 560px) {
+  .posts li { grid-template-columns: minmax(0, 1fr); gap: 0.2rem; }
+}
+</style>
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/site/mark.svg" alt="">UVStack</a>
+    <nav class="site-nav">
+      <a href="/examples/">Examples</a>
+      <a href="/docs/UVStack-0.3.md">Specification</a>
+      <a href="/devlog/">Devlog</a>
+      <a class="wide-only" href="https://github.com/creationix/uv-stack">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<section class="hero">
+  <div class="wrap">
+    <div>
+      <p class="kicker">A language and bytecode for event-driven programs</p>
+      <h1>Wait for <em>exactly</em> the event you mean.</h1>
+      <p class="lede">UVStack is a statically typed language that compiles to a verified stack bytecode and runs on a libuv loop. A task names the events it waits for, from specific sources, and each one arrives with its own typed payload.</p>
+      <div class="actions">
+        <a class="button primary" href="#start">Get started</a>
+        <a class="button" href="/examples/">Examples</a>
+        <a class="button" href="/docs/UVStack-0.3.md">Specification</a>
+      </div>
+      <p class="status"><b>A design draft, at version 0.3.</b> The language and the bytecode still change between versions. The <a href="/devlog/">devlog</a> records each change and the reason for it. The VM builds and runs on Linux and macOS.</p>
+    </div>
+    <figure class="listing tabs">
+      <div class="tablist" role="tablist" aria-label="Examples">
+        <button role="tab" aria-selected="true" aria-controls="ex-echo">Echo server</button>
+        <button role="tab" aria-selected="false" aria-controls="ex-timers">Timers</button>
+        <button role="tab" aria-selected="false" aria-controls="ex-wire">Protocols</button>
+        <button role="tab" aria-selected="false" aria-controls="ex-asm">Bytecode</button>
+      </div>
+
+      <div class="panel" id="ex-echo" role="tabpanel">
+        <header><b>tcp-echo.uvs</b><span>one task per connection</span></header>
+<pre><code class="language-uvs">task echo(peer: TcpStream) -> Unit {
+  defer peer.close()
+  loop {
+    let read = peer.read()
+    let bytes = wait {
+      read.Data(chunk) => chunk
+      read.Eof => break
+      read.Error(err) => { log(err); return }
+    }
+    let write = peer.write(bytes)
+    wait {
+      write.Done => {}
+      write.Error(err) => { log(err); return }
+    }
+  }
+}</code></pre>
+      </div>
+
+      <div class="panel" id="ex-timers" role="tabpanel" hidden>
+        <header><b>timers.uvs</b><span>race an interval against a deadline</span></header>
+<pre><code class="language-uvs">task main() -> Unit {
+  let interval = timer.start(100, 100)
+  let deadline = timer.start(550, 0)
+  defer interval.close()
+  defer deadline.close()
+
+  let mut ticks = 0
+  loop {
+    let expired = wait {
+      interval.Tick => false
+      deadline.Tick => true
+    }
+    if expired { break }
+    ticks = ticks + 1
+    print("tick \(ticks)")
+  }
+  print("deadline after \(ticks) ticks")
+}</code></pre>
+      </div>
+
+      <div class="panel" id="ex-wire" role="tabpanel" hidden>
+        <header><b>udp-pubsub.uvs</b><span>a protocol from one declaration</span></header>
+<pre><code class="language-uvs">fn valid_topic(s: String) -> Bool {
+  if s.is_empty() { return false }
+  for b in s.bytes().to_list() {
+    if !byte.is_ascii_alnum(b) &amp;&amp; !b"._-".contains(b) { return false }
+  }
+  return true
+}
+
+@wire newtype Topic(String) where valid_topic
+
+@wire enum Command {
+  Subscribe(Topic) = 1
+  Publish(Topic, Bytes) = 2
+  Unsubscribe(Topic) = 3
+}
+
+// Command.decode(packet.bytes) -> Result&lt;Command, DecodeError&gt;
+// Publish(topic, body).encode() -> 02 04 6e 65 77 73 02 68 69</code></pre>
+      </div>
+
+      <div class="panel" id="ex-asm" role="tabpanel" hidden>
+        <header><b>uvstack dis timers.uvs</b><span>the Timers wait, as verified bytecode</span></header>
+<pre><code class="language-uva">.func task main [] -> 0 locals [["l0",6],["l1",6],["l2",3],["l3",1]]
+  INT 100
+  INT 100
+  UV 0                  # timer.start
+  SETR l0
+  ...
+L14:
+  WAIT_EVENT l0:0:L15 l1:0:L17
+L15:
+  BOOL 0                # interval.Tick => false
+  JMP L18
+L17:
+  BOOL 1                # deadline.Tick => true
+L18:
+  TEE l3
+  JTRUE L28
+  INC l2 1
+  ...</code></pre>
+      </div>
+    </figure>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <p class="kicker">The idea</p>
+    <h2>Waiting is part of the language</h2>
+    <p class="lede">Most runtimes put events behind callbacks or promises, so the VM never knows what a program is waiting for. In UVStack, <code>wait</code> is an expression, and the VM sees the whole table of events a task is parked on.</p>
+    <div class="principles">
+      <div class="principle">
+        <h3>Each event has a source</h3>
+        <p>A wait arm names a source and an event kind: <code>read.Data</code>, not just "data". Two writes to one socket complete separately, and an operation can complete before anyone waits for it. Its event stays queued until a wait takes it.</p>
+<pre><code class="language-uvs">let write = peer.write(bytes)
+wait {
+  write.Done => {}
+  write.Error(err) => { log(err); return }
+}</code></pre>
+      </div>
+      <div class="principle">
+        <h3>Each arm is typed</h3>
+        <p>Every arm binds the payload of its own event. A wait produces a value, and an arm that leaves with <code>break</code>, <code>return</code> or <code>continue</code> doesn't have to produce one. Here <code>chunk</code> is <code>Bytes</code>, checked before the program runs.</p>
+<pre><code class="language-uvs">let chunk = wait {
+  read.Data(bytes) => bytes
+  read.Eof         => break
+  read.Error(err)  => { log(err); return }
+}</code></pre>
+      </div>
+      <div class="principle">
+        <h3>A <code>fn</code> never suspends</h3>
+        <p>Only a <code>task</code> can wait, spawn or cancel. A <code>fn</code> runs to completion, so you can tell from its declaration whether a call can suspend. <code>spawn</code> starts a new coroutine and returns a handle of type <code>Task&lt;R&gt;</code>, which can itself be waited on.</p>
+<pre><code class="language-uvs">let job = spawn count(path)
+wait {
+  job.Done(lines) => print("\(lines) lines")
+  job.Error(err) => log(err)
+}</code></pre>
+      </div>
+      <div class="principle">
+        <h3>Backpressure is explicit</h3>
+        <p>A read lets in one chunk. The next chunk needs another <code>read()</code>, so a slow writer stops the reader without extra code. <code>defer</code> runs cleanup on return, on failure and on cancellation, and a write buffer stays alive until libuv is finished with it.</p>
+<pre><code class="language-uvs">defer peer.close()
+loop {
+  let read = peer.read()    // credit for one chunk
+  ...
+}</code></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <p class="kicker">Protocols</p>
+    <h2>One declaration defines a type, a codec and a validator</h2>
+    <p class="lede">Mark an enum, record or newtype <code>@wire</code> and it gets canonical binary and JSON encodings, explicit tags, and decoders that check refinements. A <code>newtype ... where</code> validator is a pure function, and the verifier proves that it is pure.</p>
+    <div class="split">
+<pre><code class="language-uvs">@wire newtype Topic(String) where valid_topic
+
+@wire enum Command {
+  Subscribe(Topic) = 1
+  Publish(Topic, Bytes) = 2
+  Unsubscribe(Topic) = 3
+}
+
+match Command.decode(packet.bytes) {
+  Err(_) => continue
+  Ok(Publish(topic, body)) => { ... }
+  ...
+}</code></pre>
+      <div>
+        <table>
+          <thead><tr><th>Operation</th><th>Payload for <code>Publish("news", b"hi")</code></th></tr></thead>
+          <tbody>
+            <tr><td><code>encode()</code></td><td><code>02 04 6e 65 77 73 02 68 69</code></td></tr>
+            <tr><td><code>encode_json()</code></td><td><code>{"case":"Publish","fields":["news","aGk="]}</code></td></tr>
+          </tbody>
+        </table>
+        <ul>
+          <li>Both decoders rebuild the same typed value and run the validator.</li>
+          <li>Each endpoint picks the codec when it defines its protocol.</li>
+          <li>The test suite has 581 golden vectors covering every <code>DecodeError</code>.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <p class="kicker">Bytecode</p>
+    <h2>Verified before it runs</h2>
+    <p class="lede">The compiler and the VM share no code. They meet at UVSB, a binary module format with its own specification. The VM rejects anything the verifier can't prove well typed, so a VM can load modules from other compilers too.</p>
+    <div class="pipeline">
+      <div><b>.uvs source</b><span>or .uva assembly</span></div><i>→</i>
+      <div><b>Compiler</b><span>JavaScript, no dependencies; type and effect checks</span></div><i>→</i>
+      <div><b>.uvsb module</b><span>typed stack bytecode</span></div><i>→</i>
+      <div><b>Verifier</b><span>forward dataflow, exact operand types</span></div><i>→</i>
+      <div class="runs"><b>uvstack-vm</b><span>Zig, directly on libuv</span></div>
+    </div>
+    <div class="split">
+      <ul>
+        <li><b>Two operand stacks.</b> Scalars on one, references on the other, both in untagged 8-byte slots. The collector scans only the reference stack and needs no stack maps.</li>
+        <li><b>Empty stacks at every suspension.</b> A parked task is its locals plus a resume point per frame, a shape that heap frames, state machines or a JIT can all use.</li>
+        <li><b>Nothing is forged.</b> No instruction can create a host handle, cast a value to a refinement or unwrap a case without testing its tag.</li>
+        <li><b>Fair by construction.</b> Tasks run for a bounded number of instructions at a time, and a wait that is already satisfied still yields to the ready queue.</li>
+      </ul>
+<pre><code class="language-uva">.module 0.3
+.import [0,"core.print",[4],0,0]
+.func task main [] -> 0 locals []
+  CONST "hello"
+  NATIVE core.print
+  RET
+.end
+.entry main</code></pre>
+    </div>
+    <div class="figures">
+      <div><b>−32%</b><span>arithmetic loop time, 0.2 to 0.3</span></div>
+      <div><b>−34%</b><span>list operations time, 0.2 to 0.3</span></div>
+      <div><b>577</b><span>instructions across the examples and benchmarks, down from 756</span></div>
+      <div><b>8 bytes</b><span>per value, untagged</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="start">
+  <div class="wrap">
+    <p class="kicker">Get started</p>
+    <h2>Build it and run an example</h2>
+    <p class="lede">You need Node.js 20 or later and Zig 0.17. <code>zig build</code> fetches libuv and compiles it from source.</p>
+    <div class="split">
+<pre><code>git clone https://github.com/creationix/uv-stack
+cd uv-stack
+npm run build:native     # the VM, ReleaseSafe
+npm test                 # the whole suite, on the VM
+
+node bin/uvstack.js run examples/timers.uvs
+node bin/uvstack.js run examples/tcp-echo.uvs
+# then, in another terminal: nc 127.0.0.1 1337</code></pre>
+<pre><code>uvstack run &lt;file&gt; [args...]      run .uvs, .uva or .uvsb
+uvstack build &lt;file&gt; [-o out]     compile to a verified module
+uvstack dis &lt;file&gt;                print a module as assembly
+uvstack check &lt;file&gt;              compile or decode, then verify
+
+uvstack-vm &lt;module.uvsb&gt; [args]   the VM itself, no Node involved</code></pre>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <p class="kicker">Devlog</p>
+    <h2>What changed, and why</h2>
+    <p class="lede">Each version of the language and the bytecode, what was measured, and what comes next.</p>
+    <ul class="posts">
+      <li><time datetime="2026-12-08">8 Dec 2026</time><div><a href="/devlog/next.md">What comes after 0.3</a><p>An outside review, checked against the code: resource lifetime, block-scoped defer, and one catalog.</p></div></li>
+      <li><time datetime="2026-11-25">25 Nov 2026</time><div><a href="/devlog/0.3.md">0.3: two stacks and an AWAIT</a><p>Scalars and references on separate stacks, empty stacks at every suspension, and fused instructions chosen by counting.</p></div></li>
+      <li><time datetime="2026-11-25">25 Nov 2026</time><div><a href="/devlog/0.2.md">0.2: less indirection</a><p>Enum fields go straight onto the stack, wait arms name locals, and every opcode has one handler.</p></div></li>
+      <li><time datetime="2026-11-25">25 Nov 2026</time><div><a href="/devlog/native.md">The VM moves to Zig</a><p>A native VM on libuv, the JavaScript runtime removed, and the first round of measured speedups.</p></div></li>
+    </ul>
+    <p style="margin-top:1.5rem"><a href="/devlog/">All posts →</a></p>
+  </div>
+</section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <span>UVStack · a language and bytecode for event-driven programs</span>
+    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.3.md">Specification</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/devlog/">Devlog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
+  </div>
+</footer>
+
+<script>
+// The example tabs: one panel shown at a time, with the arrow keys moving between tabs
+for (const tabs of document.querySelectorAll('.tabs')) {
+  const buttons = [...tabs.querySelectorAll('[role=tab]')]
+  const select = (button) => {
+    for (const b of buttons) {
+      b.setAttribute('aria-selected', String(b === button))
+      b.tabIndex = b === button ? 0 : -1
+      document.getElementById(b.getAttribute('aria-controls')).hidden = b !== button
+    }
+  }
+  for (const [i, b] of buttons.entries()) {
+    b.addEventListener('click', () => select(b))
+    b.addEventListener('keydown', (e) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key]
+      if (!step) return
+      const next = buttons[(i + step + buttons.length) % buttons.length]
+      select(next)
+      next.focus()
+    })
+  }
+  select(buttons[0])
+}
+</script>
+</body>
+</html>

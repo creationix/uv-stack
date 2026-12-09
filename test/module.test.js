@@ -344,7 +344,7 @@ test('verifier rejects invalid modules before execution', () => {
 test('every example verifies and survives an assembly round trip', async () => {
   const fs = await import('node:fs');
   const dir = new URL('../examples/', import.meta.url);
-  for (const name of fs.readdirSync(dir)) {
+  for (const name of fs.readdirSync(dir).filter((n) => /\.uv[sa]$/.test(n))) {
     const text = fs.readFileSync(new URL(name, dir), 'utf8');
     const bytes = encodeModule(name.endsWith('.uva') ? assemble(text) : compile(text));
     checkBytes(bytes);

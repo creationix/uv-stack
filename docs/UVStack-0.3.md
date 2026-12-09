@@ -4,7 +4,7 @@
 
 UVStack is a statically typed language for writing event-driven programs on a libuv loop. A task suspends on a table of specific **(source identity, event kind)** pairs. Its next instruction depends on which pair receives an event. The portable target is a stack machine with typed locals. The protocol for sending an algebraic data type (ADT) over a socket is defined independently of the executable module format.
 
-```text
+```uvs
 let chunk = wait {
   read.Data(bytes) => bytes
   read.Eof         => break
@@ -383,7 +383,7 @@ The following canonical text form can express every required section of a UVSB m
 
 For example, this complete module prints one line. In its import declaration the values are import kind, stable key, parameter type IDs, result type ID and purity flag. String has ID 4 and Unit has ID 0.
 
-```text
+```uva
 .module 0.3
 .import [0,"core.print",[4],0,0]
 .func task main [] -> 0 locals []
@@ -545,7 +545,7 @@ Each program below is a separate source module. Their `main` tasks are independe
 
 ### TCP echo
 
-```text
+```uvs
 task main() -> Unit {
   let listener = tcp.listen("127.0.0.1", 1337, 128)
   defer listener.close()
@@ -593,7 +593,7 @@ The listener retains ownership of each queued connection until an accept arm rec
 
 The server keys subscriptions by topic and sending endpoint. Repeated Subscribe packets from the same endpoint are idempotent. A Publish forwards the original payload bytes to each endpoint in the topic's membership snapshot, including the sender if subscribed. A send failure affects only that destination. UDP delivery remains best effort.
 
-```text
+```uvs
 fn valid_topic(s: String) -> Bool {
   if s.is_empty() { return false }
   for b in s.bytes().to_list() {
@@ -674,7 +674,7 @@ One task owns the membership map. It processes packets in delivery order, encodi
 
 In a task with locals `interval` and `deadline`, both of type `Timer`, this expression produces a `Bool`.
 
-```text
+```uvs
 let expired = wait {
   interval.Tick => false
   deadline.Tick => true
@@ -683,7 +683,7 @@ let expired = wait {
 
 The assembler version names the locals. `Tick` has no fields, so both targets enter with nothing to discard and push their result.
 
-```text
+```uva
 WAIT_EVENT [
   interval Tick -> tick
   deadline Tick -> expired_tick
@@ -699,7 +699,7 @@ save:
 
 The table is one instruction, which can also be written on one line. A wait runs with empty operand stacks. Either target enters with nothing on them, the join point receives one `Bool`, and assigning the result leaves them empty again.
 
-```text
+```uva
 WAIT_EVENT interval:Tick:tick deadline:Tick:expired_tick
 ```
 

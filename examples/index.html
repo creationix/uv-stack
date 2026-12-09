@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Examples · UVStack</title>
+<meta name="description" content="Complete UVStack programs: a TCP echo server, UDP publish/subscribe, timers, cat, and a module written in assembly.">
+<style>
+.intro { padding: 4rem 0 2rem; }
+.example { padding: 2.5rem 0; border-top: 1px solid var(--rule); }
+.example h2 { margin: 0 0 0.5rem; font-size: 1.6rem; }
+.example h2 code { font-size: 0.8em; }
+.example p { color: var(--ink-2); }
+.example .run { font: 0.85rem/1.5 var(--sans); color: var(--muted); margin-bottom: 1rem; }
+.example pre { font-size: 0.82rem; }
+.example pre code:empty::before { content: "Loading…"; color: var(--muted); }
+</style>
+</head>
+<body data-path="/examples/">
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/site/mark.svg" alt="">UVStack</a>
+    <nav class="site-nav">
+      <a href="/examples/" aria-current="page">Examples</a>
+      <a href="/docs/UVStack-0.3.md">Specification</a>
+      <a href="/devlog/">Devlog</a>
+      <a class="wide-only" href="https://github.com/creationix/uv-stack">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main class="narrow" style="width:min(50rem, 100% - 3rem)">
+  <div class="intro">
+    <p class="kicker">Examples</p>
+    <h1>Complete programs</h1>
+    <p class="lede">Each of these is a file in the repository's <code>examples/</code> directory, shown here as it is, and the test suite compiles and verifies each one. The echo and publish/subscribe servers are the worked programs from the specification.</p>
+  </div>
+
+  <article class="example" id="tcp-echo">
+    <h2><code>tcp-echo.uvs</code></h2>
+    <p>A TCP echo server. The listener's task accepts connections and spawns one <code>echo</code> task for each. Each peer reads a chunk, writes it back and waits for the write to complete before it asks for the next chunk. At EOF it half-closes its side. Its deferred <code>close</code> also runs on errors and on cancellation.</p>
+    <p class="run"><code>uvstack run examples/tcp-echo.uvs</code>, then <code>nc 127.0.0.1 1337</code></p>
+    <pre><code class="language-uvs" data-src="tcp-echo.uvs"></code></pre>
+  </article>
+
+  <article class="example" id="udp-pubsub">
+    <h2><code>udp-pubsub.uvs</code></h2>
+    <p>A UDP publish/subscribe server. The protocol is three <code>@wire</code> declarations. Topic names are a refinement of <code>String</code> checked by a pure validator, so a packet with a bad topic fails to decode. Members are kept in a <code>Map</code> of <code>Set</code>s of endpoints.</p>
+    <p class="run"><code>uvstack run examples/udp-pubsub.uvs</code>: listens on 127.0.0.1:9000</p>
+    <pre><code class="language-uvs" data-src="udp-pubsub.uvs"></code></pre>
+  </article>
+
+  <article class="example" id="timers">
+    <h2><code>timers.uvs</code></h2>
+    <p>One wait on two sources. The interval and the deadline are separate timers, and the arm that fires decides the value of <code>expired</code>.</p>
+    <p class="run"><code>uvstack run examples/timers.uvs</code></p>
+    <pre><code class="language-uvs" data-src="timers.uvs"></code></pre>
+  </article>
+
+  <article class="example" id="cat">
+    <h2><code>cat.uvs</code></h2>
+    <p>Copies each file named on the command line to standard output. Calling the <code>copy</code> task directly runs it in the same coroutine, so the files are copied in order, and each write finishes before the next read starts.</p>
+    <p class="run"><code>uvstack run examples/cat.uvs README.md</code></p>
+    <pre><code class="language-uvs" data-src="cat.uvs"></code></pre>
+  </article>
+
+  <article class="example" id="hello">
+    <h2><code>hello.uva</code></h2>
+    <p>The smallest complete module, written in the text assembly. <code>uvstack build</code> turns it into the same UVSB binary that the compiler produces, and <code>uvstack dis</code> turns any module back into this form.</p>
+    <p class="run"><code>uvstack run examples/hello.uva</code></p>
+    <pre><code class="language-uva" data-src="hello.uva"></code></pre>
+  </article>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <span>UVStack · a language and bytecode for event-driven programs</span>
+    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.3.md">Specification</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/devlog/">Devlog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
+  </div>
+</footer>
+
+<script type="module">
+// Each listing is the example file itself, fetched and then highlighted, so it is never a copy.
+import { highlight } from '/site/highlight.js'
+await Promise.all([...document.querySelectorAll('code[data-src]')].map(async (code) => {
+  const response = await fetch(code.dataset.src)
+  code.textContent = response.ok ? (await response.text()).trimEnd() : `Couldn't load ${code.dataset.src}: see it on GitHub.`
+}))
+highlight()
+</script>
+</body>
+</html>
