@@ -33,7 +33,7 @@ Anything else keeps a handle alive only by being reachable: from a task's stack,
 
 1. `collect` marks only closed handles that libuv hasn't released yet, which native callbacks still use. The `rt.handles` list stays, as the registry that `close` and release use.
 2. A request or read source made by an operation on a handle names the handle as its **owner**, and marking the source marks the owner. An in-flight request is pinned, so its handle stays open. A request or read the program can still reach keeps it open too. That covers native work without counting it: a pending read on a pipe whose handle was dropped still completes.
-3. A parked wait needs nothing new. A wait arm always names a bound source, so its sources are in the task's locals, which the collector already marks.
+3. A parked wait needs nothing new. A wait arm always names a bound source, so its sources are in the task's locals, which the collector already marks. Since then the collector marks only the locals a body may still read, so a handle held only by a local the body is done with is closed too.
 4. The open handles left unmarked, and what they hold, are kept through the sweep and then closed.
 5. A dropped descriptor costs far more than its bytes on the heap, so heap growth alone would collect too late. Every 64 new handles, or as many as are open if that's more, also trigger a collection.
 6. Tests in `test/io.test.js`:

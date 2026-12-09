@@ -314,6 +314,30 @@ task main() -> Unit {
   assert.equal(timer.stdout, 'released\n', timer.stderr);
 });
 
+test('a local the body will not read again does not keep its handle open', () => {
+  // t is handed to keep() and never read after that, though main runs on:
+  // the collector no longer counts its slot, so the timer is closed and its
+  // released source reports it before the deadline.
+  const r = runShell(`
+fn keep(t: Timer) -> Unit {}
+task main() -> Unit {
+  let t = timer.start(5, 5)
+  let gone = t.released()
+  keep(t)
+  let pause = timer.start(20, 0)
+  defer pause.close()
+  wait { pause.Tick => {} }
+  let deadline = timer.start(2000, 0)
+  defer deadline.close()
+  wait {
+    gone.Done => print("released")
+    gone.Error(err) => log(err)
+    deadline.Tick => print("still open")
+  }
+}`, { env: { UVSTACK_GC_STRESS: '1' } });
+  assert.equal(r.stdout, 'released\n', r.stderr);
+});
+
 test('a request or read in flight keeps its handle open', { skip: process.platform === 'win32' }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-handles-'));
   const file = path.join(dir, 'out.txt');

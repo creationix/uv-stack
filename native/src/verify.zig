@@ -35,6 +35,16 @@ pub const Function = struct {
     ref_params: u32 = 0,
     scalar_locals: u32 = 0,
     ref_locals: u32 = 0,
+    /// Which reference slots may still be read before each instruction: a
+    /// bitset of `live_words` words per instruction. The collector marks only
+    /// these, so a reference a body is done with stops keeping its value alive.
+    live: []const u64 = &.{},
+    live_words: u32 = 0,
+
+    /// The live reference slots before instruction `pc`.
+    pub fn liveAt(f: *const Function, pc: u32) []const u64 {
+        return f.live[pc * f.live_words ..][0..f.live_words];
+    }
 };
 pub const Import = struct {
     op: cat.NativeOp,
@@ -291,6 +301,10 @@ const Body = struct {
     rs: util.Vec(*const Ty) = .{},
     init: []u64,
     cleanup: bool = false,
+    /// Each instruction's successors on normal paths, recorded as they are
+    /// checked; a trap's edge to its handler is found from the cleanup ranges.
+    succ: []util.Vec(u32),
+    recording: bool = false,
 
     fn err(b: *Body, comptime f: []const u8, args: anytype) Invalid {
         const detail = util.fmt(f, args);
@@ -303,6 +317,10 @@ const Body = struct {
         if (target >= b.states.len) {
             if (target == b.states.len) return b.err("control reaches the end of the body", .{});
             return b.err("branch target {d} is outside the body", .{target});
+        }
+        if (b.recording) {
+            const out = &b.succ[b.pc];
+            if (std.mem.indexOfScalar(u32, out.slice(), target) == null) out.push(target);
         }
         if (b.states[target]) |*known| {
             if (!std.mem.eql(*const Ty, known.s, s) or !std.mem.eql(*const Ty, known.r, r)) return b.err("operand stacks disagree at join {d}", .{target});
@@ -403,7 +421,9 @@ const Body = struct {
         b.ss.clear();
         b.rs.clear();
         b.cleanup = true;
+        b.recording = false;
         defer {
+            b.recording = true;
             b.cleanup = was;
             b.ss.clear();
             b.ss.pushSlice(saved);
@@ -716,12 +736,18 @@ pub fn handlerAt(cleanups: []const module.Cleanup, pc: u32) ?u32 {
 
 fn verifyBody(p: *const Program, f: *Function) Invalid!void {
     const words = f.locals.len / 64 + 1;
-    var b: Body = .{ .p = p, .f = f, .states = util.alloc(?State, f.code.len), .init = util.alloc(u64, words) };
+    var b: Body = .{ .p = p, .f = f, .states = util.alloc(?State, f.code.len), .init = util.alloc(u64, words), .succ = util.alloc(util.Vec(u32), f.code.len) };
+    for (b.succ) |*v| v.* = .{};
+    defer {
+        for (b.succ) |*v| v.deinit();
+        util.gpa.free(b.succ);
+    }
     @memset(b.states, null);
     @memset(b.init, 0);
     for (0..f.params.len) |i| b.init[i / 64] |= @as(u64, 1) << @intCast(i % 64);
     if (f.mode == 2 and f.cleanups.len > 0) return b.err("a pure function cannot have cleanup ranges", .{});
     try b.flow(0);
+    b.recording = true;
     while (b.work.pop()) |pc| {
         b.pc = pc;
         const s = b.states[pc].?;
@@ -741,4 +767,61 @@ fn verifyBody(p: *const Program, f: *Function) Invalid!void {
         }
     }
     f.max_stack = @intCast(b.max_stack + 1);
+    liveness(f, b.succ);
+}
+
+/// Backward dataflow over reference slots: a slot is live before an
+/// instruction that reads it, and before any instruction from which a path
+/// reaches a read without an intervening write. A trap's edge to its
+/// handler counts too, without the trapping instruction's write, since the
+/// instruction never completed. Instructions still name locals by
+/// declaration index here; the bits are reference slots.
+fn liveness(f: *Function, succ: []const util.Vec(u32)) void {
+    const words: usize = (f.ref_locals + 63) / 64;
+    if (words == 0) return;
+    const n = f.code.len;
+    const live = util.alloc(u64, n * words);
+    @memset(live, 0);
+    const out = util.alloc(u64, words);
+    defer util.gpa.free(out);
+    const bit = struct {
+        fn set(set_: []u64, slot: u32) void {
+            set_[slot / 64] |= @as(u64, 1) << @intCast(slot % 64);
+        }
+        fn clear(set_: []u64, slot: u32) void {
+            set_[slot / 64] &= ~(@as(u64, 1) << @intCast(slot % 64));
+        }
+    };
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var pc = n;
+        while (pc > 0) {
+            pc -= 1;
+            @memset(out, 0);
+            for (succ[pc].slice()) |s| for (out, live[s * words ..][0..words]) |*o, l| {
+                o.* |= l;
+            };
+            const ins = f.code[pc];
+            switch (ins.op) {
+                .setr, .teer => bit.clear(out, f.slots[ins.a]),
+                else => {},
+            }
+            if (handlerAt(f.cleanups, @intCast(pc))) |h| for (out, live[h * words ..][0..words]) |*o, l| {
+                o.* |= l;
+            };
+            switch (ins.op) {
+                .getr => bit.set(out, f.slots[ins.a]),
+                .wait_event => for (f.waits[ins.a]) |arm| bit.set(out, f.slots[arm.local]),
+                else => {},
+            }
+            const have = live[pc * words ..][0..words];
+            if (!std.mem.eql(u64, have, out)) {
+                @memcpy(have, out);
+                changed = true;
+            }
+        }
+    }
+    f.live = live;
+    f.live_words = @intCast(words);
 }

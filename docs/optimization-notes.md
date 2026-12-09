@@ -148,7 +148,8 @@ The fused instructions and the peephole pass gave `loop` the rest.
   with `SOME`, `NONE`, `JNONE` and a `TRY` for `?`.
 * **A list iteration instruction.** A `for` header is still four instructions and its step two.
 * **Dead stores.** `TEER x` where `x` is never read again is common after a wait arm binds a field
-  only to use it once. Removing it needs liveness, which the peephole pass does not have.
+  only to use it once. Removing it needs liveness. The verifier now computes reference-slot liveness
+  for the collector; the compiler could use the same analysis to drop the store.
 * **Fixed-width instructions on disk**, so that a loader verifies in place and decodes nothing.
 
 **A ready wait may continue within its quantum** (small, semantic).
