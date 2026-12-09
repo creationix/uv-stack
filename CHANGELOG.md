@@ -20,6 +20,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 - No run-time stack of deferred calls: a trap or cancellation looks up the frame's position in its cleanup ranges, and the collector needs no extra roots for captured arguments, which are ordinary locals.
 - A deferred function that runs long is no longer exempt from preemption, but cancellation still waits for it to finish, and is delivered at the task's next wait.
+- A handle the program can no longer reach is closed by the collector, as `close()` would close it: a socket, file, timer, listener, child or signal watch dropped on an error path no longer stays open until the run ends. A request or read on the handle that is in flight or still reachable keeps it open. Every 64 new handles, or as many as are open if more, trigger a collection, so dropped descriptors are reclaimed before they run out. See [handle lifetimes](/docs/handle-lifetimes.md).
 
 ## 0.4 · 2026-12-08
 

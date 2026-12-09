@@ -8,7 +8,8 @@ import path from 'node:path';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import { once } from 'node:events';
-import { runSource, start, until, sleep, hex } from './helpers.js';
+import { spawnSync } from 'node:child_process';
+import { runSource, start, until, sleep, hex, tempFile, build, VM_PATH } from './helpers.js';
 
 const example = (name) => fs.readFileSync(new URL(`../examples/${name}.uvs`, import.meta.url), 'utf8');
 const swap = (text, from, to) => { assert.ok(text.includes(from), `example no longer contains ${from}`); return text.replace(from, to); };
@@ -258,4 +259,113 @@ task main() -> Unit {
   pause.close()
 }`);
   assert.deepEqual(out, ['re-armed after 3 ticks']);
+});
+
+// ---- handles nothing reaches
+
+/** Run a program to completion with extra environment, through `sh` so a limit can be set first. */
+function runShell(source, { env = {}, limit = '' } = {}) {
+  const file = tempFile(build(source));
+  const r = spawnSync('sh', ['-c', `${limit} exec "$0" "$1"`, VM_PATH, file], { encoding: 'utf8', env: { ...process.env, ...env }, timeout: 20000 });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, timedOut: r.error?.code === 'ETIMEDOUT' };
+}
+
+test('a handle nothing reaches is closed by the collector', { skip: process.platform === 'win32' }, () => {
+  // 2000 files opened and dropped, under a limit of 128 descriptors: each
+  // collection closes those already dropped.
+  const r = runShell(`
+task main() -> Unit {
+  let mut i = 0
+  loop {
+    if i == 2000 { break }
+    let opening = fs.open("/dev/null", Read)
+    wait {
+      opening.Opened(file) => {}
+      opening.Error(err) => { print("\\(err.code) after \\(i)"); exit(1) }
+    }
+    i = i + 1
+  }
+  print("opened \\(i)")
+}`, { limit: 'ulimit -n 128;' });
+  assert.equal(r.stdout, 'opened 2000\n', r.stderr);
+
+  // A repeating timer dropped without close: its released source reports the
+  // close, which would otherwise never come.
+  const timer = runShell(`
+task main() -> Unit {
+  let gone = timer.start(5, 5).released()
+  let pause = timer.start(30, 0)
+  defer pause.close()
+  wait { pause.Tick => {} }
+  wait {
+    gone.Done => print("released")
+    gone.Error(err) => log(err)
+  }
+}`, { env: { UVSTACK_GC_STRESS: '1' } });
+  assert.equal(timer.timedOut, false, 'the dropped timer was never closed');
+  assert.equal(timer.stdout, 'released\n', timer.stderr);
+});
+
+test('a request or read in flight keeps its handle open', { skip: process.platform === 'win32' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-handles-'));
+  const file = path.join(dir, 'out.txt');
+  // The file is reachable only through the write request, and then only
+  // through the read source.
+  const r = runShell(`
+task open(path: String, mode: OpenMode) -> File {
+  let opening = fs.open(path, mode)
+  wait {
+    opening.Opened(file) => file
+    opening.Error(err) => { log(err); exit(1) }
+  }
+}
+task main() -> Unit {
+  let writing = open("${file}", CreateTruncate).write_all(b"hello\\n")
+  wait {
+    writing.Written(n) => print("wrote \\(n)")
+    writing.Error(err) => log(err)
+  }
+  let reading = open("${file}", Read).reader().read()
+  wait {
+    reading.Data(bytes) => print("read \\(bytes.len())")
+    reading.Eof => print("eof")
+    reading.Error(err) => log(err)
+  }
+}`, { env: { UVSTACK_GC_STRESS: '1' } });
+  assert.equal(r.stdout, 'wrote 6\nread 6\n', r.stderr);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'hello\n');
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  // A read pending on a child's pipe while another task drives collections.
+  // The child's handle is dropped and closed, and the process keeps running;
+  // the pipe is reachable only through its read source.
+  const pipe = runShell(`
+task output() -> ReadStream {
+  let child = process.spawn("/bin/sh", ["-c", "sleep 0.3; echo hi"])
+  child.stdout()
+}
+task ticker() -> Unit {
+  let t = timer.start(10, 10)
+  defer t.close()
+  let mut n = 0
+  loop {
+    wait { t.Tick => {} }
+    n = n + 1
+    if n == 50 { break }
+  }
+}
+task main() -> Unit {
+  let reading = output().read()
+  let ticks = spawn ticker()
+  wait {
+    reading.Data(bytes) => print("read \\(bytes.len())")
+    reading.Eof => print("eof")
+    reading.Error(err) => log(err)
+  }
+  wait {
+    ticks.Done => {}
+    ticks.Error(err) => log(err)
+  }
+}`, { env: { UVSTACK_GC_STRESS: '1' } });
+  assert.equal(pipe.stdout, 'read 3\n', pipe.stderr);
 });

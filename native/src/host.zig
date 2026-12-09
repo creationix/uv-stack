@@ -91,6 +91,18 @@ fn request(rt: *Runtime, kinds: usize) *Source {
     rt.hold();
     return src;
 }
+/// A request on handle `h`: while it is reachable or in flight, `h` stays open.
+fn requestOn(h: *Handle, kinds: usize) *Source {
+    const src = request(h.rt, kinds);
+    src.owner = &h.src.obj;
+    return src;
+}
+/// A handle's stable read source, which keeps the handle open while reachable.
+fn readsOf(h: *Handle) *Source {
+    const src = h.rt.newSource(3, false);
+    src.owner = &h.src.obj;
+    return src;
+}
 /// Publish a request's outcome and drop the in-flight references.
 fn settle(rt: *Runtime, src: *Source, kind: u32, payload: ?Value) void {
     rt.publish(src, kind, payload);
@@ -229,6 +241,7 @@ pub const Handle = struct {
         h.* = .{ .src = .{ .role = .handle }, .rt = rt, .impl = undefined };
         h.src.setKinds(kinds);
         rt.heap.track(&h.src.obj, @sizeOf(Handle));
+        rt.handles_new += 1;
         h.next = rt.handles;
         if (rt.handles) |head| head.prev = h;
         rt.handles = h;
@@ -394,7 +407,7 @@ pub const Handle = struct {
         const h = new(rt, 0);
         h.impl = .{ .stream = .{ .s = s } };
         s.data = h;
-        if (readable) h.impl.stream.reads = rt.newSource(3, false);
+        if (readable) h.impl.stream.reads = readsOf(h);
         return h;
     }
     fn streamRead(h: *Handle) Trap!Value {
@@ -451,12 +464,12 @@ pub const Handle = struct {
         try h.use();
         const rt = h.rt;
         if (h.impl == .file) {
-            const src = request(rt, 2);
+            const src = requestOn(h, 2);
             h.submit(.stream_write, src, bytes.obj, 0);
             return src.val();
         }
         const w = util.create(WriteReq);
-        w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = request(rt, 2), .blob = bytes.obj };
+        w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = requestOn(h, 2), .blob = bytes.obj };
         pin(bytes.obj); // the buffer stays live until the write completes
         w.req.data = w;
         var buf = bufOf(bytes.blob());
@@ -478,12 +491,12 @@ pub const Handle = struct {
         const rt = h.rt;
         if (h.impl == .file) {
             // A file has no half-close: done once the writes before it are.
-            const src = request(rt, 2);
+            const src = requestOn(h, 2);
             h.submit(.stream_shutdown, src, null, 0);
             return src.val();
         }
         const w = util.create(WriteReq);
-        w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = request(rt, 2), .blob = null };
+        w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = requestOn(h, 2), .blob = null };
         w.shutdown.data = w;
         const src = w.src;
         const rc = uv.uv_shutdown(&w.shutdown, h.impl.stream.s, onShutdown);
@@ -569,7 +582,7 @@ pub const Handle = struct {
         var addr: SockAddr = undefined;
         try toSockaddr(rt, to, &addr);
         const s = util.create(SendReq);
-        s.* = .{ .req = undefined, .rt = rt, .src = request(rt, 2), .blob = bytes.obj };
+        s.* = .{ .req = undefined, .rt = rt, .src = requestOn(h, 2), .blob = bytes.obj };
         pin(bytes.obj);
         s.req.data = s;
         var buf = bufOf(bytes.blob());
@@ -795,7 +808,7 @@ pub const Handle = struct {
         if (c.input_ended) return rt.trap("InputEnded", "process.end_input was already called for this child", .{});
         c.input_ended = true;
         const w = util.create(WriteReq);
-        w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = request(rt, 2), .blob = bytes.obj, .child = h };
+        w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = requestOn(h, 2), .blob = bytes.obj, .child = h };
         pin(bytes.obj);
         w.req.data = w;
         w.shutdown.data = w;
@@ -999,14 +1012,14 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             try h.use();
             const n = try range(rt, a[1].int, fs_read_max, "read length");
             if (n == 0) return invalid(rt, "read length must be positive", .{});
-            const src = request(rt, 3);
+            const src = requestOn(h, 3);
             h.submit(.read, src, null, n);
             return src.val();
         },
         .fs_write_all => {
             const h = Handle.of(a[0]);
             try h.use();
-            const src = request(rt, 2);
+            const src = requestOn(h, 2);
             h.submit(.write, src, a[1].obj, 0);
             return src.val();
         },
@@ -1016,7 +1029,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             h.closed = true; // consume access; the close is observed on its own request
             h.close_held = true;
             rt.hold();
-            const src = request(rt, 2);
+            const src = requestOn(h, 2);
             h.submit(.close_request, src, null, 0);
             return src.val();
         },
@@ -1027,7 +1040,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             // the file's other operations.
             const h = Handle.of(a[0]);
             try h.use();
-            if (imp.op == .fs_reader and h.impl.file.reads == null) h.impl.file.reads = rt.newSource(3, false);
+            if (imp.op == .fs_reader and h.impl.file.reads == null) h.impl.file.reads = readsOf(h);
             return h.val();
         },
 
@@ -1074,7 +1087,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
         .fs_stat => {
             const h = Handle.of(a[0]);
             try h.use();
-            const src = request(rt, 2);
+            const src = requestOn(h, 2);
             h.submit(.stat, src, null, 0);
             return src.val();
         },
@@ -1140,7 +1153,7 @@ fn openStdio(rt: *Runtime, fd: c_int) Trap!*Handle {
         else => {},
     }
     const h = Handle.newFile(rt, copy);
-    if (readable) h.impl.file.reads = rt.newSource(3, false);
+    if (readable) h.impl.file.reads = readsOf(h);
     return h;
 }
 

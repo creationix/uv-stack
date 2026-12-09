@@ -1,6 +1,6 @@
 # Design note: handle lifetimes
 
-**Status: proposal.** Nothing here is built yet.
+**Status:** step 1 is built (unreleased); steps 2 and 3 are proposals.
 
 A program leaks a handle when it opens a timer, socket, file, child, listener or signal watch and never closes it. In a long-running server, one error path that misses a `close` leaks a file descriptor every time it's taken. This note fixes that in three steps, simplest first, and stops after any step that turns out to be enough. Steps 1 and 2 are small. Step 3 is listed so it isn't forgotten, not because it's planned.
 
@@ -8,9 +8,9 @@ A program leaks a handle when it opens a timer, socket, file, child, listener or
 
 - **Block-scoped `defer`** (UVSB 0.4). `defer x.close()` right after the open closes `x` on every exit from its block, including traps and cancellation. Most of the leak bugs that matter, an error path that skips a `close`, are gone when code is written this way.
 - **Use after close is a trap.** Every operation on a closed handle traps with `ClosedHandle`. It's caught at run time, not compile time, but it's never silent.
-- **Unreachable handles live forever.** The collector treats every open handle as a root (`rt.handles` in `vm.zig`'s `collect`). A handle the program can no longer reach stays open until the run ends. An unreachable repeating timer, listener or signal watch also counts as a producer, so the run never stalls and never exits.
+- **Unreachable handles lived forever** until step 1. The collector treated every open handle as a root, so a handle the program could no longer reach stayed open until the run ended. An unreachable repeating timer, listener or signal watch also counted as a producer, so the run never stalled.
 
-## Step 1: the collector closes unreachable handles
+## Step 1: the collector closes unreachable handles (built)
 
 This is the fix the [review of 0.3](/blog/next.md) asked for, and the specification already promises it: dropping the last reference to a resource releases it. It's a change to the runtime only. Nothing changes in the language or the bytecode.
 
@@ -29,17 +29,20 @@ Anything else keeps a handle alive only by being reachable: from a task's stack,
 - a signal watch ends, and the signal's default action returns;
 - a child's handle closes, and the process keeps running, as it does after an explicit `close`.
 
-**The work:**
+**How it's built:**
 
-1. `collect` stops marking every handle in `rt.handles`. The list stays, as the registry `close` and release use.
-2. A handle counts its in-flight native operations, and the collector marks it while that count is nonzero. Write buffers are already pinned for the same reason.
-3. A parked wait's arms mark the sources they wait on. Today the collector doesn't trace them, because every handle is a root. An `Arm` gets a pointer to its source next to its queue.
-4. After sweeping, the collector closes each open handle it didn't mark.
-5. Tests:
-   - a timer, listener and signal watch dropped without `close` are closed by the next collection;
-   - a task parked on an inline `timer.start(…).Tick` still wakes;
-   - a write in flight on a dropped stream completes;
-   - collector stress passes.
+1. `collect` marks only closed handles that libuv hasn't released yet, which native callbacks still use. The `rt.handles` list stays, as the registry that `close` and release use.
+2. A request or read source made by an operation on a handle names the handle as its **owner**, and marking the source marks the owner. An in-flight request is pinned, so its handle stays open. A request or read the program can still reach keeps it open too. That covers native work without counting it: a pending read on a pipe whose handle was dropped still completes.
+3. A parked wait needs nothing new. A wait arm always names a bound source, so its sources are in the task's locals, which the collector already marks.
+4. The open handles left unmarked, and what they hold, are kept through the sweep and then closed.
+5. A dropped descriptor costs far more than its bytes on the heap, so heap growth alone would collect too late. Every 64 new handles, or as many as are open if that's more, also trigger a collection.
+6. Tests in `test/io.test.js`:
+   - 2000 files opened and dropped under a limit of 128 descriptors (without step 1, `EMFILE` after 119);
+   - a dropped repeating timer reports its release;
+   - a write and a read through dropped files complete;
+   - a read pending on a dropped child's pipe completes while another task forces collections (without owner links, `ClosedSource`).
+
+   The full suite also passes under collector stress.
 
 **Open question.** A program whose only remaining producers are unreachable won't notice until something allocates and triggers a collection. Running one collection before the loop decides it's idle would let stall detection see these producers go. That's cheap, but it isn't needed for the leak fix.
 
