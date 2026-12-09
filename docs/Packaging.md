@@ -16,7 +16,7 @@ uvstack unpack uvbox                                      # list what is inside
 `npm run build:runtimes` builds one runtime per Linux target into `dist/runtimes/`, each with a compatibility manifest:
 
 ```json
-{ "format": 1, "uvsb": "0.3", "catalog": "b2bdd0a9…", "target": "x86_64-linux-musl", "bytes": 971008, "sha256": "5cf5bf44…" }
+{ "format": 1, "uvsb": "0.3", "catalog": "b2bdd0a9…", "target": "x86_64-linux-musl", "bytes": 971136, "sha256": "08134007…" }
 ```
 
 They are ReleaseSafe, stripped, and statically linked against musl, with no ELF interpreter and no shared libraries, so they run on any Linux kernel of the right architecture, even in an empty container. The build is reproducible: the same sources and Zig version give the same bytes.

@@ -132,6 +132,16 @@ test('sleep: SIGTERM ends it with 128 + 15 and runs cleanup', async () => {
   assert.ok(Date.now() - started < 2000);
 });
 
+test('a signal ignored at startup stays ignored', async () => {
+  // As after `trap '' TERM` or in a background job of a non-interactive shell.
+  const { spawn } = await import('node:child_process');
+  const child = spawn('/bin/sh', ['-c', `trap '' TERM INT; exec "$0" sleep 1`, box]);
+  await sleep(200);
+  child.kill('SIGTERM');
+  child.kill('SIGINT');
+  assert.equal(await new Promise((r) => child.on('close', r)), 0);
+});
+
 test('cat: files in order, stdin, binary data, missing files, early close', () => {
   const bin = path.join(dir, 'bin');
   const data = new Uint8Array(1 << 20).map((_, i) => (i * 7919) & 0xff); // NULs and non-UTF-8 included

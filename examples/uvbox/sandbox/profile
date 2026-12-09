@@ -1,0 +1,3 @@
+export PATH=/opt/uvbox:/bin:/sbin:/usr/bin:/usr/sbin
+export PS1='uvbox:\w\$ '
+cat /etc/motd

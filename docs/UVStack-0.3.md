@@ -272,7 +272,7 @@ A program runs until its root task finishes, or until `exit` is called. The proc
 | 0 | the root task finished and no task failed unobserved |
 | 70 | a runtime fault: a trap that reached the root, an unobserved task failure, or a stall |
 | 126 | the module (or a packed archive) could not be loaded or verified |
-| 128 + N | SIGINT or SIGTERM (number N) stopped the program: every task was cancelled and cleanup ran. A second such signal ends the process at once |
+| 128 + N | SIGINT or SIGTERM (number N) stopped the program: every task was cancelled and cleanup ran. A second such signal ends the process at once. A signal that was ignored when the program started (`trap '' TERM`, or SIGINT in a shell's background job) stays ignored |
 | 2 | the runtime's own usage error |
 
 A program chooses its own statuses for usage errors (conventionally 2) and failed operations (conventionally 1). `program_name()` is the module's file name without its extension, or in a packed executable the applet that was selected (see [Packaging](Packaging.md)). `args()` never includes the runtime, the module path or a dispatcher's subcommand.

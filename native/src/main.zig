@@ -199,7 +199,11 @@ fn cli(loop: *uv.uv_loop_t, args: []const [:0]const u8) u8 {
     var argv = args;
     var mode: Mode = .run;
     if (argv.len > 0 and std.mem.eql(u8, argv[0], "--version")) {
-        host.writeLine(1, archive.info_json);
+        // Print the exported bytes themselves, so no linker drops them: a
+        // packer finds the runtime's compatibility information there.
+        var info: [*:0]const u8 = &archive.uvstack_runtime_info;
+        std.mem.doNotOptimizeAway(&info);
+        host.writeLine(1, std.mem.span(info)[archive.info_marker.len..]);
         return 0;
     }
     if (argv.len > 0 and std.mem.eql(u8, argv[0], "--check")) {
@@ -250,9 +254,15 @@ fn run(loop: *uv.uv_loop_t, bytes: []const u8, name: []const u8, argv: []const [
     rt.program_name = name;
     if (mode == .codec) return codec(rt, &store, guest_args);
 
-    // SIGINT and SIGTERM cancel every task so deferred cleanup runs.
+    // SIGINT and SIGTERM cancel every task so deferred cleanup runs, unless
+    // the process started with the signal ignored (`trap '' TERM`, a
+    // background job of a non-interactive shell): then it stays ignored, as
+    // POSIX programs leave it. A guest's own signal.watch still sees it.
     var signals: [2]uv.uv_signal_t = undefined;
     for (&signals, [_]c_int{ uv.SIGINT, uv.SIGTERM }) |*s, signum| {
+        const previous = signal(signum, 1); // SIG_IGN, to read the disposition
+        if (previous == 1) continue;
+        _ = signal(signum, previous);
         _ = uv.uv_signal_init(loop, s);
         s.data = rt;
         _ = uv.uv_signal_start(s, onSignal, signum);

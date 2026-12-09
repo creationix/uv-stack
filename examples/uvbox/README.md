@@ -20,6 +20,18 @@ examples/uvbox/out/uvbox --list
 
 [build.mjs](build.mjs) compiles the applets listed in [manifest.json](manifest.json) and packs them with the runtime; `--links` adds a symlink per applet. Every applet also runs unpacked: `uvstack run examples/uvbox/applets/cat.uvs README.md`.
 
+## Try it in a container
+
+[sandbox/](sandbox/) is a BusyBox image with UVBox's applets first on PATH and a login message listing what to try:
+
+```sh
+node examples/uvbox/build.mjs --runtime dist/runtimes/uvstack-vm-x86_64-linux-musl -o examples/uvbox/sandbox/uvbox
+docker build -t uvbox-sandbox examples/uvbox/sandbox
+docker run --rm -it uvbox-sandbox
+```
+
+In BusyBox's shell `echo`, `true`, `false` and `pwd` are builtins, so `uvbox echo` runs UVBox's; `type cat` shows which one a name runs.
+
 ## Your own toolbox
 
 Packing needs only a prebuilt runtime and the JavaScript toolchain: no Zig, C compiler or linker. Write a program:
@@ -60,10 +72,10 @@ Statuses: 0 success, 1 an operation failed, 2 usage error, unless noted. A write
 | `head [-c N \| -n N] [FILE]` | default `-n 10`; N may be 0 | stops reading as soon as N is reached |
 | `tail [-n N] [-f [-s SECONDS]] [FILE]` | default `-n 10`, `-s 1` | `-f` needs a file and polls; on truncation it says so and rereads the file by name from the start |
 | `timeout [-s SIG] [-k SECONDS] SECONDS CMD [ARG...]` | integer seconds; 0 disables | the child's own status; 124 at the deadline (137 if it had to be killed); 128+N if the child died of signal N; 125 usage; 126 cannot run; 127 not found. SIGINT/SIGTERM are passed to the child. Only the direct child is managed, not its descendants |
-| `nc HOST PORT`, `nc -l PORT` | host names or numeric addresses; listen on all IPv4 addresses for one connection | input EOF half-closes the connection; when the peer closes its side, nc exits. Bounded: one chunk in flight per direction |
+| `nc HOST PORT`, `nc -l PORT` | host names or numeric addresses; listen on all IPv4 addresses for one connection | input EOF half-closes the connection; when the peer closes its side, nc exits. Bounded: one chunk in flight per direction. Some servers (example.com's, for one) drop a client that half-closes before they answer: keep input open, as in `(printf …; sleep 2) \| nc …` |
 | `watch [-n SECONDS] CMD [ARG...]` | default 2 s | runs never overlap; the interval counts from each exit; CMD runs without a shell; stopped, it sends the current run SIGTERM |
 
-Not implemented, and rejected rather than ignored: `echo -e`, `wc -w`/`-m`, `tail -c`/`-F`, `head` with several files, `nc -u`/`-z`/`-k`, `timeout` duration suffixes, `watch -d`/`-t`. Process-group management in `timeout` is out of scope.
+Not implemented, and rejected rather than ignored: `wc -w`/`-m`, `tail -c`/`-F`, `head` with several files, `nc -u`/`-z`/`-k`, `timeout` duration suffixes, `watch -d`/`-t`. `echo` prints `-e` and backslashes as they are, as POSIX `echo` does. Process-group management in `timeout` is out of scope.
 
 ## What the applets needed from the runtime
 
@@ -89,8 +101,8 @@ x86_64 Linux (Ubuntu, Ryzen), runtime built ReleaseSafe and stripped, against th
 
 | | UVBox | BusyBox |
 |---|---|---|
-| Runtime, empty | 971,008 bytes (aarch64: 820,672) | |
-| 15-applet toolbox | 985,417 bytes | 2,190,672 bytes (≈400 applets) |
+| Runtime, empty | 971,136 bytes (aarch64: 820,672) | |
+| 15-applet toolbox | 985,545 bytes | 2,190,672 bytes (≈400 applets) |
 | Applet modules | `true` 36 B, `echo` 471 B, `cat` 883 B, `wc` 1,113 B, `nc` 1,514 B, `timeout` 1,619 B, `tail` 2,118 B | |
 | Start, run and exit (`true`) | 0.6 ms | 0.3 ms |
 | `cat` 1 GiB file to /dev/null | 0.52 s, 5.7 MiB peak RSS | 0.02 s (sendfile), 1.3 MiB |

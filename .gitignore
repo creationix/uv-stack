@@ -6,3 +6,4 @@ native/zig-pkg/
 agent.mjs
 examples/uvbox/out/
 dist/
+examples/uvbox/sandbox/uvbox
