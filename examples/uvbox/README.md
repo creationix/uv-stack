@@ -20,6 +20,51 @@ ln -s uvbox cat
 
 The commands above describe the intended interface, not currently implemented behavior. Each applet should also run independently with the ordinary UVStack toolchain, e.g. `uvstack run examples/uvbox/applets/cat.uvs README.md`.
 
+## First-class goal: build your own toolbox
+
+UVBox is not just a fixed collection of applets. It must also demonstrate that **any user can create a custom static executable by writing UVStack source, choosing existing applets, and packaging them with a prebuilt runtime — without installing Zig, a C compiler, libuv headers, or any native linker.** The bundled applets are ordinary guest programs, not privileged or hard-coded commands.
+
+A developer might make a tiny personal toolbox with only the commands they need, add an application-specific utility, or distribute one standalone program. Building this custom toolbox must use the same public toolchain as building the reference UVBox distribution.
+
+For example, a user creates a file named hello.uvs:
+
+```rust
+task main() -> Unit {
+  print("Hello from my own toolbox!")
+}
+```
+
+Then, with the prebuilt runtime and the source compiler/packager available (proposed syntax):
+
+```sh
+uvstack pack --runtime uvstack-vm-x86_64-linux-musl \
+  --applet cat=examples/uvbox/applets/cat.uvs \
+  --applet hello=hello.uvs \
+  -o mybox
+
+./mybox --list
+./mybox hello
+./mybox cat hello.uvs
+ln -s mybox hello
+./hello
+```
+
+No changes to the native runtime or its dispatcher should be necessary to add, rename, remove, or replace an applet using the existing host ABI. Support user-authored manifests (or equivalent CLI inputs) so selection and composition are reproducible. Adding an entirely new native capability may still require a new runtime build; do not imply arbitrary native extension support without recompilation.
+
+### Distribution and browser-based construction
+
+Publish or produce reproducible, stripped, **unpacked** runtime artifacts for each supported Linux target, along with a small compatibility manifest (target, UVSB version, archive format version, host catalog version or fingerprint, and content digest). The packager should reject known incompatible combinations and the target runtime must always verify and link the selected module before execution.
+
+Keep compilation and archive construction independent of Node's filesystem, subprocess APIs, and native toolchain. Export a platform-neutral JavaScript API accepting source text or module bytes, applet names, runtime bytes, and packaging options, returning executable bytes as a Uint8Array. The CLI should be a thin I/O and validation wrapper around it. A browser should be able to use the same implementation, not a second packager.
+
+An eventual browser experience is especially compelling: select a Linux architecture, pick bundled applets, edit or add your own UVStack source, and download a single executable, all without a backend compile service. Include a minimal browser-only proof of concept as a deliverable once the CLI works (an ordinary static HTML page is sufficient; no elaborate website or editor required). It should load a matching prebuilt runtime, compile at least one custom applet locally, package it alongside a selected bundled applet, and let the user save the result. Linux execution permission can be set after download with chmod +x. Browser compilation need not execute the Linux program.
+
+The existing JavaScript compiler is already largely platform-neutral, but check the complete browser import graph for Node-specific dependencies. For example, the 0.3 compiler uses Buffer for a byte-literal pattern key in compile.js. Replace such small dependencies with portable equivalents, without introducing a large polyfill bundle.
+
+The native verifier currently runs in the executable, not in browser JavaScript. Keep CLI-side native verification where it is available; the portable packager must enforce archive/format compatibility and compile-time diagnostics, but must not claim to perform full native verification unless it actually does. Browser-produced modules remain subject to mandatory native verification/linking on launch. A portable/Wasm verifier can be considered later if immediate verification in the browser proves valuable.
+
+The reference toolbox and user-created toolboxes should share one archive format and one runtime. Do not introduce per-applet native registration, native code generation, or a server-side build dependency as a shortcut.
+
 ## Scope and principles
 
 - Write applet behavior in UVStack source. Zig supplies small, reusable host operations, bytecode loading, and dispatch; it must not secretly implement each command. Do not shell out to the system's equivalent utility to implement an applet. Process-oriented applets may naturally launch user-supplied commands.
@@ -180,6 +225,7 @@ The project is done when the selected applets actually work, not when the archiv
 
 - **Independent modules:** compile, verify, and run each applet both through the unpacked VM and the packed binary. Compare output bytes, stderr, and exit status.
 - **Multicall:** exercise explicit subcommands, symlinks, hardlinks, arbitrary invocation directories, names containing spaces in paths, argument preservation, unknown applets, and --list. Also test a standalone single-module executable.
+- **Custom toolbox:** using only a prebuilt runtime and the public JS toolchain, compile an original user applet, combine it with one existing applet, run both from the resulting binary, and verify that removed applets are absent. Test from an environment with no native toolchain. Repeat with the browser-only proof of concept, then execute the downloaded artifact on compatible Linux. The portable pack API should produce the same archive bytes for the same inputs in Node and a browser.
 - **Packaging:** determinism, malformed/truncated archive rejection, module verification, architecture compatibility, and a minimal Linux environment with no installed toolchain or shared-library dependencies. Verify the packaged executable works when moved or renamed.
 - **I/O:** empty input, NUL bytes, non-UTF-8 file contents, large streams (larger than pipe buffers), slow readers, downstream early close, missing files, and usage errors. Distinguish raw bytes from UTF-8 strings; document limitations for non-UTF-8 OS paths and arguments if the current String model cannot express them.
 - **Concurrency:** run a local loopback server for nc with delayed responses and half-closes; cover slow consumers and both directions. Test timeout before and after the deadline, child exit near the deadline, normal failure status, ignored initial termination, and child reaping. Put outer deadlines on integration tests so regressions fail rather than hanging CI.
@@ -194,6 +240,7 @@ Publish a short table of actual stripped runtime size, full toolbox size, repres
 2. Add multicall archive dispatch, manifest support, and the smallest applets (true, false, echo, sleep). Resolve exit-status and argument semantics at this stage.
 3. Complete stdio and incremental I/O primitives, then implement cat, tee, wc -c, head -c, and the remaining simple path applets.
 4. Implement timeout and nc as the signature examples; add tail and watch once their host APIs are ready. Document explicitly any options or applets deferred from the proposal.
-5. Make the build reproducible, integrate CI, measure actual size/startup/memory, and turn this README into a concise getting-started guide plus applet reference.
+5. Make the compiler and packager platform-neutral, provide reusable prebuilt runtime artifacts and custom manifest support, and demonstrate a custom toolbox built without Zig or C. Add the minimal browser-only builder and exercise the resulting binary on Linux.
+6. Make the build reproducible, integrate CI, measure actual size/startup/memory, and turn this README into a concise getting-started guide plus applet reference.
 
-The deliverable is **one useful, self-contained Linux binary and a small corpus of idiomatic UVStack programs**. If a proposed applet starts requiring disproportionately complex runtime or compatibility work, narrow or defer it. The applets should drive UVStack toward a better event-driven runtime, not drive it toward a reimplementation of every Unix tool.
+The deliverable is **one useful, self-contained Linux binary, a small corpus of idiomatic UVStack programs, and a general-purpose, browser-capable way for anyone to build their own toolbox from a prebuilt runtime**. If a proposed applet starts requiring disproportionately complex runtime or compatibility work, narrow or defer it. The applets should drive UVStack toward a better event-driven runtime, not drive it toward a reimplementation of every Unix tool.
