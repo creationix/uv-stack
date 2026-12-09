@@ -72,7 +72,7 @@ The new test hands a repeating timer to a function and never reads the local aga
 
 ## Where the plan was wrong
 
-- **Liveness went in the verifier, not the compiler.** The plan put it in the compiler, together with slot reuse. But the VM checks every module it loads rather than trusting the compiler, so the verifier is where liveness belongs. Bytecode doesn't change, assembly written by hand gets it too, and a module built by 0.5 benefits unchanged. The compiler still emits the dead `TEER l1` above. Dropping that store and reusing slots are left in the [optimization notes](/docs/optimization-notes.md).
+- **Liveness went in the verifier, not the compiler.** The plan put it in the compiler, together with slot reuse. But the VM checks every module it loads rather than trusting the compiler, so the verifier is where liveness belongs. Bytecode doesn't change, assembly written by hand gets it too, and a module built by 0.5 benefits unchanged. The compiler still emits the dead `TEER l1` above. Dropping that store and reusing slots are left in the [optimization notes](/docs/optimization-notes.md). (Update, later the same day: the compiler now does both. See the [changelog](/CHANGELOG.md).)
 - **Not every running handle is a root.** The plan counted a live listener and a running timer as roots. Then a dropped repeating timer could never be collected, so they aren't roots, and the quiet-second collection exists for idle programs instead.
 - **"Together" turned out to be one release apart.** Block-scoped `defer` changed the language and the bytecode. Liveness changed neither, so it could wait for 0.6.
 

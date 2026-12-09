@@ -317,18 +317,19 @@ task main() -> Unit {
 test('a local the body will not read again does not keep its handle open', () => {
   // t is handed to keep() and never read after that, though main runs on:
   // the collector no longer counts its slot, so the timer is closed and its
-  // released source reports it before the deadline.
+  // released source reports it before the deadline. The other timers are
+  // opened first, so that no later local can share t's slot and overwrite it.
   const r = runShell(`
 fn keep(t: Timer) -> Unit {}
 task main() -> Unit {
+  let pause = timer.start(20, 0)
+  defer pause.close()
+  let deadline = timer.start(2000, 0)
+  defer deadline.close()
   let t = timer.start(5, 5)
   let gone = t.released()
   keep(t)
-  let pause = timer.start(20, 0)
-  defer pause.close()
   wait { pause.Tick => {} }
-  let deadline = timer.start(2000, 0)
-  defer deadline.close()
   wait {
     gone.Done => print("released")
     gone.Error(err) => log(err)

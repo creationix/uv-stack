@@ -5,6 +5,12 @@ description: Every version of the UVStack language, bytecode and VM. Breaking ch
 
 Each version of the specification, the UVSB bytecode and the tools that implement them. **Breaking** marks a change that makes existing modules or source stop working: a VM rejects a module whose version it doesn't implement. The [blog](/blog/) explains the reasoning behind the bigger changes.
 
+## Unreleased
+
+### Compiler
+
+- The compiler works out which locals each instruction may still read, as the verifier does for the collector, including a trap's path to its cleanup handler. A store nothing reads again is removed, such as a wait arm's binding of a field that is used once from the stack, and locals of the same type that are never live together share a slot. Over the examples and the UVBox applets, modules shrink from 17,120 to 16,806 bytes and 2,955 to 2,863 instructions, and the locals they declare from 330 to 209. A parked task's frames are smaller by as much: the echo task's goes from 7 slots to 3. Run times are unchanged within measurement noise. No change to the language or the bytecode.
+
 ## 0.6 · 2026-12-09
 
 Shorter JSON, and values a function is done with no longer outlive their last use. **The bytecode is unchanged:** modules are still UVSB 0.4, and 0.5 modules run as before. JSON packets from 0.5 do not decode: see Wire types.
