@@ -3,70 +3,153 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>UVStack: a language and bytecode for event-driven programs</title>
+<title>UVStack: programs that know what they're waiting for</title>
 <meta name="description" content="UVStack is a statically typed language and a verified stack bytecode for event-driven programs on a libuv loop. A task waits on exactly the events it names, and each one arrives with its own typed payload.">
 <meta property="og:title" content="UVStack">
 <meta property="og:description" content="A statically typed language and verified bytecode for event-driven programs on a libuv loop.">
-<script type="module" src="/site/highlight.js"></script>
+<script type="module" src="/site/trace.js"></script>
+<script type="module" src="/site/playground.js"></script>
 <style>
-.hero { padding: 5rem 0 4.5rem; }
-.hero .wrap { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 4rem; align-items: center; }
-.hero h1 { font-size: clamp(2.5rem, 5.2vw, 3.9rem); margin-bottom: 1.4rem; }
-.hero h1 em { font-style: italic; color: var(--accent); }
-.hero .lede { margin-bottom: 2rem; max-width: 34rem; }
-.hero .status { margin-top: 1.5rem; max-width: 34rem; padding: 0.75rem 1rem; border-left: 3px solid var(--gold); background: var(--wash); border-radius: 0 8px 8px 0; font: 0.88rem/1.5 var(--sans); color: var(--ink-2); }
-.hero .status b { color: var(--ink); }
-
-.listing { margin: 0; border: 1px solid var(--rule); border-radius: 14px; background: var(--sheet); box-shadow: 0 1px 0 var(--rule), 0 24px 60px -30px rgb(10 60 50 / 0.35); overflow: hidden; }
-.listing header { display: flex; justify-content: space-between; gap: 1rem; align-items: baseline; padding: 0.7rem 1.2rem; border-bottom: 1px solid var(--rule); font: 500 0.78rem/1.3 var(--sans); color: var(--muted); }
-.listing header b { color: var(--ink-2); font-weight: 600; font-family: var(--mono); }
-.listing pre { border: 0; border-radius: 0; margin: 0; font-size: 0.8rem; }
-.tablist { display: flex; gap: 0.25rem; padding: 0.5rem 0.6rem 0; border-bottom: 1px solid var(--rule); overflow-x: auto; background: var(--wash); }
-.tablist button { font: 500 0.82rem/1 var(--sans); color: var(--muted); background: none; border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; padding: 0.6rem 0.85rem; cursor: pointer; white-space: nowrap; margin-bottom: -1px; }
-.tablist button:hover { color: var(--ink); }
-.tablist button[aria-selected="true"] { color: var(--accent); background: var(--sheet); border-color: var(--rule); font-weight: 600; }
-
 section { padding: 4.5rem 0; }
-section > .wrap > h2 { font-size: clamp(1.9rem, 3.4vw, 2.5rem); margin: 0 0 0.8rem; }
-section > .wrap > .lede { max-width: 42rem; margin-bottom: 3rem; }
-.band { background: var(--wash); border-block: 1px solid var(--rule); }
-.band pre { background: var(--sheet); }
+.head { display: grid; grid-template-columns: 9rem minmax(0, 1fr); gap: 1.5rem; margin-bottom: 2.5rem; }
+.head .no { font: 600 0.75rem/2.6 var(--mono); color: var(--muted); letter-spacing: 0.08em; border-top: 2px solid var(--ink); padding-top: 0.3rem; }
+.head h2 { margin: 0 0 0.6rem; font-size: clamp(1.5rem, 3vw, 2.1rem); }
+.head p { max-width: 44rem; color: var(--ink-2); margin: 0; font-size: 1.05rem; }
 
-.principles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3.5rem 4rem; }
-.principle h3 { margin: 0 0 0.5rem; font-size: 1.35rem; }
-.principle p { color: var(--ink-2); margin-bottom: 1.1rem; }
-.principle pre { margin: 0; }
+/* Hero */
+.hero { padding: 4rem 0 3rem; }
+.hero .top { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 3rem; align-items: end; margin-bottom: 2.5rem; }
+.hero h1 { margin: 0; }
+.hero h1 em { font-style: normal; color: var(--ch1); }
+.hero .lede { margin: 0 0 1.4rem; }
+.hero .status { margin: 1.2rem 0 0; font: 0.78rem/1.5 var(--mono); color: var(--muted); }
+.hero .status b { color: var(--ch2); font-weight: 600; }
 
-.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3rem; align-items: start; }
-.split ul { padding-left: 1.2rem; color: var(--ink-2); }
-.split li { margin: 0.4rem 0; }
+/* The scope: code on the left, the trace on the right */
+.scope { margin: 0; border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel); overflow: hidden; box-shadow: 0 30px 60px -40px rgb(0 20 40 / 0.5); }
+.scope > header { display: flex; align-items: center; gap: 1rem; padding: 0.55rem 0.9rem; border-bottom: 1px solid var(--line); font: 0.75rem/1 var(--mono); color: var(--muted); background: var(--inset); }
+.scope > header b { color: var(--ink); font-weight: 600; }
+.scope .state { margin-left: auto; color: var(--ink-2); }
+.scope .state::before { content: "● "; color: var(--ch4); }
+.scope .replay { font: 600 0.72rem/1 var(--mono); padding: 0.35rem 0.6rem; border: 1px solid var(--line-2); border-radius: 3px; background: var(--panel); color: var(--ink-2); cursor: pointer; }
+.scope .replay:hover { color: var(--accent); border-color: var(--accent); }
+.scope .body { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); }
+.scope pre { margin: 0; border: 0; border-right: 1px solid var(--line); border-radius: 0; font-size: 0.78rem; line-height: 1.55; }
+.scope .right { display: flex; flex-direction: column; min-width: 0; }
+.scope svg { display: block; width: 100%; padding: 0.9rem 0.9rem 0.2rem; font-family: var(--mono); }
+.scope svg .grid { stroke: var(--line); stroke-dasharray: 2 3; }
+.scope svg .axis { fill: var(--muted); font-size: 9.5px; }
+.scope svg .lane { fill: var(--ink-2); font-size: 11px; font-weight: 600; }
+.scope svg .lane.ch1 { fill: var(--ch1); } .scope svg .lane.ch2 { fill: var(--ch2); }
+.scope svg .wire { stroke: var(--ch); stroke-width: 1.5; opacity: 0.45; }
+.scope svg .closed { stroke: var(--ch); stroke-width: 2; fill: none; }
+.scope svg .pulse { stroke: var(--ch); stroke-width: 2.5; fill: var(--ch); }
+.scope svg .run { fill: var(--ch, var(--ink)); }
+.scope svg .run.ch0 { fill: var(--ink-2); }
+.scope svg .parked { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 3 3; }
+.scope svg .future { fill: var(--panel); opacity: 0.78; }
+.scope svg .head { stroke: var(--ch4); stroke-width: 1.5; }
+.scope .legend { display: flex; flex-wrap: wrap; gap: 1.1rem; padding: 0 1.1rem 0.6rem; font: 0.7rem/1.4 var(--mono); color: var(--muted); }
+.scope .legend i { display: inline-block; width: 14px; height: 8px; margin-right: 0.35rem; vertical-align: middle; background: var(--ink-2); }
+.scope .legend i.dash { height: 0; border-top: 1.5px dashed var(--muted); background: none; }
+.scope .console { flex: 1; min-height: 9.2rem; margin: 0 0.9rem 0.9rem; padding: 0.6rem 0.8rem; background: var(--inset); border-radius: 4px; font: 0.76rem/1.6 var(--mono); color: var(--ink); }
+.scope .console::before { content: "stdout"; display: block; font-size: 0.65rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 0.2rem; }
+.scope .console .at { color: var(--muted); white-space: pre; }
+.scope .console .ch1 .at { color: var(--ch1); } .scope .console .ch2 .at { color: var(--ch2); }
 
-.pipeline { display: flex; flex-wrap: wrap; align-items: stretch; gap: 0.5rem; margin: 0 0 3rem; font: 0.88rem/1.35 var(--sans); }
-.pipeline div { flex: 1 1 9rem; padding: 0.9rem 1rem; border: 1px solid var(--rule); border-radius: 10px; background: var(--sheet); }
-.pipeline div b { display: block; color: var(--ink); margin-bottom: 0.25rem; }
-.pipeline div span { color: var(--muted); }
-.pipeline div.runs { border-color: var(--accent); }
-.pipeline i { align-self: center; color: var(--muted); font-style: normal; }
+/* 01: annotated code */
+.annotated { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2.5rem; align-items: start; }
+.annotated pre { margin: 0; }
+.notes { list-style: none; padding: 0; margin: 0; counter-reset: note; }
+.notes li { position: relative; padding: 0 0 1.4rem 2.6rem; counter-increment: note; }
+.notes li::before { content: counter(note, decimal-leading-zero); position: absolute; left: 0; top: 0.1rem; font: 600 0.72rem/1 var(--mono); color: var(--muted); border: 1px solid var(--line-2); padding: 0.3rem 0.35rem; border-radius: 3px; }
+.notes h3 { margin: 0 0 0.3rem; font-size: 1rem; }
+.notes p { margin: 0; color: var(--ink-2); }
 
-.figures { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1.5rem; margin-top: 3rem; font-family: var(--sans); }
-.figures b { display: block; font: 600 2.2rem/1 var(--serif); font-variant-numeric: lining-nums; color: var(--accent); margin-bottom: 0.4rem; }
-.figures span { font-size: 0.85rem; color: var(--muted); line-height: 1.35; display: block; }
+/* 02: the codec playground */
+.codec { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr); gap: 2rem; align-items: start; }
+.codec pre { margin: 0; }
+.bench { border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel); }
+.bench > div { padding: 1.1rem 1.2rem; border-bottom: 1px solid var(--line); }
+.bench > div:last-child { border-bottom: 0; }
+.bench .tag { display: block; margin-bottom: 0.7rem; }
+.bench form { display: grid; gap: 0.8rem; }
+.bench fieldset { border: 0; padding: 0; margin: 0; display: flex; gap: 0.4rem; flex-wrap: wrap; }
+.bench fieldset label { font: 600 0.78rem/1 var(--mono); padding: 0.45rem 0.65rem; border: 1px solid var(--line-2); border-radius: 3px; cursor: pointer; color: var(--ink-2); }
+.bench fieldset label:has(input:checked) { border-color: var(--ink); background: var(--ink); color: var(--ground); }
+.bench fieldset label:has(input:focus-visible) { outline: 2px solid var(--ch1); outline-offset: 2px; }
+.bench fieldset input { position: absolute; opacity: 0; pointer-events: none; }
+.bench .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 0.8rem; }
+.bench .fields label { display: grid; gap: 0.3rem; font: 0.72rem/1 var(--mono); color: var(--muted); }
+.bench .fields label.off { opacity: 0.4; }
+.bench input[type=text] { font: 0.88rem/1.2 var(--mono); padding: 0.5rem 0.6rem; border: 1px solid var(--line-2); border-radius: 3px; background: var(--inset); color: var(--ink); width: 100%; }
+.bench input[type=text]:focus { outline: 2px solid var(--ch1); outline-offset: -1px; }
+.packet { display: flex; flex-wrap: wrap; gap: 0.3rem; min-height: 3.4rem; }
+.seg { display: grid; gap: 0.25rem; padding: 0.35rem 0.5rem; border-radius: 3px; border-top: 3px solid var(--c); background: color-mix(in srgb, var(--c) 10%, transparent); }
+.seg b { font: 600 0.85rem/1.2 var(--mono); color: var(--ink); }
+.seg small { font: 0.65rem/1 var(--mono); color: var(--muted); }
+.seg.p-tag { --c: var(--ch3); } .seg.p-len { --c: var(--muted); } .seg.p-topic { --c: var(--ch1); } .seg.p-body { --c: var(--ch2); }
+.refused { margin: 0; font-size: 0.9rem; color: var(--ch3); }
+.json { margin: 0; font: 0.82rem/1.5 var(--mono); color: var(--s-string); overflow-wrap: anywhere; }
+.decode output { display: block; margin-top: 0.7rem; font: 600 0.85rem/1.4 var(--mono); overflow-wrap: anywhere; }
+.decode output.ok { color: var(--ch4); } .decode output.err { color: var(--ch3); }
+.presets { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.8rem; }
+.presets button { font: 0.7rem/1 var(--mono); padding: 0.35rem 0.5rem; border: 1px solid var(--line); border-radius: 3px; background: none; color: var(--ink-2); cursor: pointer; }
+.presets button:hover { border-color: var(--ch1); color: var(--ch1); }
 
-.posts { list-style: none; padding: 0; margin: 0; border-top: 1px solid var(--rule); }
-.posts li { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: 1.5rem; padding: 1.1rem 0; border-bottom: 1px solid var(--rule); }
-.posts time { font: 0.85rem/1.9 var(--sans); color: var(--muted); font-variant-numeric: tabular-nums lining-nums; }
-.posts a { font-weight: 600; text-decoration: none; color: var(--ink); }
+/* 03: lowering */
+.lowering { display: grid; grid-template-columns: minmax(0, 1fr) 2.5rem minmax(0, 1fr); align-items: center; }
+.lowering pre { margin: 0; }
+.lowering .arrow { text-align: center; font: 1.2rem/1 var(--mono); color: var(--muted); }
+.chain { display: flex; flex-wrap: wrap; margin: 2.5rem 0; font: 0.78rem/1.4 var(--mono); }
+.chain div { flex: 1 1 8rem; padding: 0.8rem 0.9rem; border: 1px solid var(--line-2); margin-right: -1px; background: var(--panel); position: relative; }
+.chain div b { display: block; color: var(--ink); margin-bottom: 0.2rem; }
+.chain div span { color: var(--muted); }
+.chain div.vm { border-color: var(--ch4); z-index: 1; }
+.facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.4rem 2.5rem; margin: 0; padding: 0; list-style: none; }
+.facts h3 { margin: 0 0 0.3rem; font-size: 0.95rem; }
+.facts p { margin: 0; color: var(--ink-2); font-size: 0.95rem; }
+.readout { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 2.5rem; border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel); }
+.readout div { padding: 1rem 1.2rem; border-right: 1px solid var(--line); }
+.readout div:last-child { border-right: 0; }
+.readout b { display: block; font: 650 1.8rem/1 var(--mono); letter-spacing: -0.04em; color: var(--ch4); margin-bottom: 0.4rem; }
+.readout span { font: 0.75rem/1.4 var(--mono); color: var(--muted); }
+
+/* 04, 05 */
+.terminal { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.5rem; }
+.terminal pre { margin: 0; background: #0b0e13; color: #d5dde6; border-color: #232c38; }
+.terminal pre .p { color: #3dd6f5; user-select: none; }
+.terminal pre .c { color: #66727f; }
+.news { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2.5rem; }
+.news h3 { margin: 0 0 1rem; display: flex; justify-content: space-between; align-items: baseline; font-size: 1.1rem; }
+.news h3 a { font: 500 0.78rem/1 var(--mono); }
+.release { border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel); padding: 1.2rem 1.3rem; }
+.release .tag { color: var(--ch2); }
+.release ul { margin: 0.8rem 0 0; padding-left: 1.1rem; color: var(--ink-2); font-size: 0.95rem; }
+.release li { margin: 0.3rem 0; }
+.release li b { color: var(--ch3); }
+.posts { list-style: none; margin: 0; padding: 0; }
+.posts li { padding: 0.8rem 0; border-top: 1px dashed var(--line-2); }
+.posts li:first-child { border-top: 0; padding-top: 0; }
+.posts a { font: 650 0.98rem/1.35 var(--mono); color: var(--ink); text-decoration: none; letter-spacing: -0.01em; }
 .posts a:hover { color: var(--accent); }
-.posts p { margin: 0.2rem 0 0; color: var(--ink-2); font-size: 0.95rem; }
+.posts time { display: block; font: 0.72rem/1.6 var(--mono); color: var(--muted); }
+.posts p { margin: 0.2rem 0 0; color: var(--ink-2); font-size: 0.92rem; }
 
-@media (max-width: 960px) {
-  .hero .wrap, .principles, .split { grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }
-  .hero { padding-top: 3rem; }
-  .figures { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .pipeline i { display: none; }
+@media (max-width: 980px) {
+  .hero .top, .scope .body, .annotated, .codec, .terminal, .news { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+  .scope .body { gap: 0; }
+  .scope pre { border-right: 0; border-bottom: 1px solid var(--line); }
+  .head { grid-template-columns: minmax(0, 1fr); gap: 0.5rem; }
+  .lowering { grid-template-columns: minmax(0, 1fr); gap: 0.5rem; }
+  .lowering .arrow { transform: rotate(90deg); }
+  .readout { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .readout div:nth-child(2) { border-right: 0; }
+  .readout div:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
 }
-@media (max-width: 560px) {
-  .posts li { grid-template-columns: minmax(0, 1fr); gap: 0.2rem; }
+@media (max-width: 600px) {
+  .facts, .bench .fields { grid-template-columns: minmax(0, 1fr); }
+  .scope > header span:not(.state) { display: none; }
 }
 </style>
 </head>
@@ -74,11 +157,12 @@ section > .wrap > .lede { max-width: 42rem; margin-bottom: 3rem; }
 
 <header class="site-header">
   <div class="wrap">
-    <a class="brand" href="/"><img src="/site/mark.svg" alt="">UVStack</a>
+    <a class="brand" href="/"><img src="/site/mark.svg" alt="">uvstack</a>
     <nav class="site-nav">
       <a href="/examples/">Examples</a>
-      <a href="/docs/UVStack-0.3.md">Specification</a>
-      <a href="/devlog/">Devlog</a>
+      <a href="/docs/UVStack-0.3.md">Spec</a>
+      <a href="/CHANGELOG.md">Changelog</a>
+      <a href="/blog/">Blog</a>
       <a class="wide-only" href="https://github.com/creationix/uv-stack">GitHub</a>
     </nav>
   </div>
@@ -87,48 +171,25 @@ section > .wrap > .lede { max-width: 42rem; margin-bottom: 3rem; }
 <main>
 <section class="hero">
   <div class="wrap">
-    <div>
-      <p class="kicker">A language and bytecode for event-driven programs</p>
-      <h1>Wait for <em>exactly</em> the event you mean.</h1>
-      <p class="lede">UVStack is a statically typed language that compiles to a verified stack bytecode and runs on a libuv loop. A task names the events it waits for, from specific sources, and each one arrives with its own typed payload.</p>
-      <div class="actions">
-        <a class="button primary" href="#start">Get started</a>
-        <a class="button" href="/examples/">Examples</a>
-        <a class="button" href="/docs/UVStack-0.3.md">Specification</a>
+    <div class="top">
+      <div>
+        <p class="kicker">A language and bytecode for event loops</p>
+        <h1>Programs that know what they're <em>waiting&nbsp;for</em>.</h1>
       </div>
-      <p class="status"><b>A design draft, at version 0.3.</b> The language and the bytecode still change between versions. The <a href="/devlog/">devlog</a> records each change and the reason for it. The VM builds and runs on Linux and macOS.</p>
+      <div>
+        <p class="lede">UVStack is a statically typed language that compiles to verified stack bytecode and runs on libuv. A task names the exact events it waits for, and each event arrives with its own typed payload.</p>
+        <div class="actions">
+          <a class="button primary" href="#run">Run it</a>
+          <a class="button" href="/examples/">Examples</a>
+          <a class="button" href="/docs/UVStack-0.3.md">Read the spec</a>
+        </div>
+      </div>
     </div>
-    <figure class="listing tabs">
-      <div class="tablist" role="tablist" aria-label="Examples">
-        <button role="tab" aria-selected="true" aria-controls="ex-echo">Echo server</button>
-        <button role="tab" aria-selected="false" aria-controls="ex-timers">Timers</button>
-        <button role="tab" aria-selected="false" aria-controls="ex-wire">Protocols</button>
-        <button role="tab" aria-selected="false" aria-controls="ex-asm">Bytecode</button>
-      </div>
 
-      <div class="panel" id="ex-echo" role="tabpanel">
-        <header><b>tcp-echo.uvs</b><span>one task per connection</span></header>
-<pre><code class="language-uvs">task echo(peer: TcpStream) -> Unit {
-  defer peer.close()
-  loop {
-    let read = peer.read()
-    let bytes = wait {
-      read.Data(chunk) => chunk
-      read.Eof => break
-      read.Error(err) => { log(err); return }
-    }
-    let write = peer.write(bytes)
-    wait {
-      write.Done => {}
-      write.Error(err) => { log(err); return }
-    }
-  }
-}</code></pre>
-      </div>
-
-      <div class="panel" id="ex-timers" role="tabpanel" hidden>
-        <header><b>timers.uvs</b><span>race an interval against a deadline</span></header>
-<pre><code class="language-uvs">task main() -> Unit {
+    <figure class="scope">
+      <header><b>examples/timers.uvs</b><span>trace, played back at 1/10 speed</span><span class="state">running</span><button class="replay" type="button">Replay</button></header>
+      <div class="body">
+<pre><code class="language-uvs" data-lines data-channels="interval:1 deadline:2">task main() -> Unit {
   let interval = timer.start(100, 100)
   let deadline = timer.start(550, 0)
   defer interval.close()
@@ -146,14 +207,70 @@ section > .wrap > .lede { max-width: 42rem; margin-bottom: 3rem; }
   }
   print("deadline after \(ticks) ticks")
 }</code></pre>
+        <div class="right">
+          <svg role="img" aria-label="Timing diagram: the interval timer fires every 100ms, the deadline fires at 550ms, and the task runs briefly after each event and is parked in between"></svg>
+          <div class="legend"><span><i></i>running</span><span><i class="dash"></i>parked on its wait</span><span>× closed by <code>defer</code></span></div>
+          <div class="console" aria-live="off"></div>
+        </div>
       </div>
+    </figure>
+    <p class="status"><b>v0.3 · design draft.</b> The language and bytecode still change between versions; the <a href="/CHANGELOG.md">changelog</a> lists what broke. The VM runs on Linux and macOS.</p>
+  </div>
+</section>
 
-      <div class="panel" id="ex-wire" role="tabpanel" hidden>
-        <header><b>udp-pubsub.uvs</b><span>a protocol from one declaration</span></header>
+<section id="wait">
+  <div class="wrap">
+    <div class="head">
+      <span class="no">01 / WAIT</span>
+      <div>
+        <h2>Sources, not callbacks</h2>
+        <p>Most runtimes hide events behind callbacks or promises, so all the runtime knows is that something will run later. In UVStack, <code>wait</code> is an expression, and the VM can see every event a parked task is waiting for.</p>
+      </div>
+    </div>
+    <div class="annotated">
+<pre><code class="language-uvs" data-channels="read:1 write:2">task echo(peer: TcpStream) -> Unit {
+  defer peer.close()
+  loop {
+    let read = peer.read()
+    let bytes = wait {
+      read.Data(chunk) => chunk
+      read.Eof => break
+      read.Error(err) => { log(err); return }
+    }
+    let write = peer.write(bytes)
+    wait {
+      write.Done => {}
+      write.Error(err) => { log(err); return }
+    }
+  }
+}</code></pre>
+      <ol class="notes">
+        <li><h3>Each event belongs to a source</h3><p>An arm names a source and an event kind: <code><span class="ch ch1">read</span>.Data</code>, not just "data". Each <span class="src ch2">write</span> has its own completion. An operation that finishes before anyone waits keeps its event queued until a wait takes it.</p></li>
+        <li><h3>Each arm is typed</h3><p>An arm binds the payload of its own event, and the whole <code>wait</code> is an expression. Arms that leave with <code>break</code> or <code>return</code> don't produce a value, so <code>bytes</code> is <code>Bytes</code>. This is checked before the program runs.</p></li>
+        <li><h3>Backpressure is explicit</h3><p>A read lets in exactly one chunk. The next chunk needs another <code>read()</code>, so a slow peer slows this loop down without any extra code.</p></li>
+        <li><h3>Cleanup is guaranteed</h3><p><code>defer</code> runs on return, on failure and on cancellation. A buffer stays alive until libuv has finished with it, even if the task has already dropped it.</p></li>
+        <li><h3>A <code>fn</code> never suspends</h3><p>Only a <code>task</code> can wait, spawn or cancel, so a declaration tells you whether calling it can suspend. <code>spawn</code> returns a <code>Task&lt;R&gt;</code>, which is itself a source with <code>Done</code> and <code>Error</code> events.</p></li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<section id="wire">
+  <div class="wrap">
+    <div class="head">
+      <span class="no">02 / WIRE</span>
+      <div>
+        <h2>One declaration defines the type, the protocol and the validator</h2>
+        <p>Mark a type <code>@wire</code> and it gets canonical binary and JSON encodings with explicit tags. Its decoders run the type's refinement check, and the verifier proves that check is pure. Try it: this playground uses the same encoding as the VM, and passes all 50 of the VM's golden test vectors for <code>Command</code>.</p>
+      </div>
+    </div>
+    <div class="codec">
 <pre><code class="language-uvs">fn valid_topic(s: String) -> Bool {
   if s.is_empty() { return false }
   for b in s.bytes().to_list() {
-    if !byte.is_ascii_alnum(b) &amp;&amp; !b"._-".contains(b) { return false }
+    if !byte.is_ascii_alnum(b) &amp;&amp; !b"._-".contains(b) {
+      return false
+    }
   }
   return true
 }
@@ -164,227 +281,164 @@ section > .wrap > .lede { max-width: 42rem; margin-bottom: 3rem; }
   Subscribe(Topic) = 1
   Publish(Topic, Bytes) = 2
   Unsubscribe(Topic) = 3
-}
-
-// Command.decode(packet.bytes) -> Result&lt;Command, DecodeError&gt;
-// Publish(topic, body).encode() -> 02 04 6e 65 77 73 02 68 69</code></pre>
+}</code></pre>
+      <div class="bench">
+        <div>
+          <span class="tag">Build a Command</span>
+          <form>
+            <fieldset>
+              <label><input type="radio" name="case" value="Subscribe">Subscribe</label>
+              <label><input type="radio" name="case" value="Publish" checked>Publish</label>
+              <label><input type="radio" name="case" value="Unsubscribe">Unsubscribe</label>
+            </fieldset>
+            <div class="fields">
+              <label>topic: Topic<input type="text" name="topic" value="news" spellcheck="false" autocomplete="off"></label>
+              <label>body: Bytes (as UTF-8)<input type="text" name="body" value="hi" spellcheck="false" autocomplete="off"></label>
+            </div>
+          </form>
+        </div>
+        <div><span class="tag">.encode()</span><div class="packet"></div></div>
+        <div><span class="tag">.encode_json()</span><p class="json"></p></div>
+        <div class="decode">
+          <span class="tag">Command.decode(packet)</span>
+          <input type="text" aria-label="Packet in hex" spellcheck="false" autocomplete="off">
+          <output></output>
+          <div class="presets">
+            <button type="button" data-hex="02 03 61 2e 62 03 00 ff 41">PUB a.b</button>
+            <button type="button" data-hex="82 00">overlong tag</button>
+            <button type="button" data-hex="04">unknown tag</button>
+            <button type="button" data-hex="02 00 00">empty topic</button>
+            <button type="button" data-hex="01 01 ff">bad UTF-8</button>
+            <button type="button" data-hex="02 01 61 02 ff">cut short</button>
+            <button type="button" data-hex="01 01 61 00">trailing byte</button>
+          </div>
+        </div>
       </div>
-
-      <div class="panel" id="ex-asm" role="tabpanel" hidden>
-        <header><b>uvstack dis timers.uvs</b><span>the Timers wait, as verified bytecode</span></header>
-<pre><code class="language-uva">.func task main [] -> 0 locals [["l0",6],["l1",6],["l2",3],["l3",1]]
-  INT 100
-  INT 100
-  UV 0                  # timer.start
-  SETR l0
-  ...
-L14:
-  WAIT_EVENT l0:0:L15 l1:0:L17
-L15:
-  BOOL 0                # interval.Tick => false
-  JMP L18
-L17:
-  BOOL 1                # deadline.Tick => true
-L18:
-  TEE l3
-  JTRUE L28
-  INC l2 1
-  ...</code></pre>
-      </div>
-    </figure>
+    </div>
   </div>
 </section>
 
-<section class="band">
+<section id="bytecode">
   <div class="wrap">
-    <p class="kicker">The idea</p>
-    <h2>Waiting is part of the language</h2>
-    <p class="lede">Most runtimes put events behind callbacks or promises, so the VM never knows what a program is waiting for. In UVStack, <code>wait</code> is an expression, and the VM sees the whole table of events a task is parked on.</p>
-    <div class="principles">
-      <div class="principle">
-        <h3>Each event has a source</h3>
-        <p>A wait arm names a source and an event kind: <code>read.Data</code>, not just "data". Two writes to one socket complete separately, and an operation can complete before anyone waits for it. Its event stays queued until a wait takes it.</p>
-<pre><code class="language-uvs">let write = peer.write(bytes)
-wait {
-  write.Done => {}
-  write.Error(err) => { log(err); return }
-}</code></pre>
+    <div class="head">
+      <span class="no">03 / BYTECODE</span>
+      <div>
+        <h2>The wait is one instruction, and it's verified</h2>
+        <p>The compiler and the VM share no code. They meet at UVSB, a binary module format with its own specification. A <code>wait</code> becomes a single <code>WAIT_EVENT</code> whose arms each name a local, an event kind and a jump target. The verifier checks every arm before anything runs.</p>
       </div>
-      <div class="principle">
-        <h3>Each arm is typed</h3>
-        <p>Every arm binds the payload of its own event. A wait produces a value, and an arm that leaves with <code>break</code>, <code>return</code> or <code>continue</code> doesn't have to produce one. Here <code>chunk</code> is <code>Bytes</code>, checked before the program runs.</p>
-<pre><code class="language-uvs">let chunk = wait {
-  read.Data(bytes) => bytes
-  read.Eof         => break
-  read.Error(err)  => { log(err); return }
+    </div>
+    <div class="lowering">
+<pre><code class="language-uvs" data-channels="interval:1 deadline:2">let expired = wait {
+  interval.Tick => false
+  deadline.Tick => true
 }</code></pre>
+      <span class="arrow" aria-hidden="true">→</span>
+<pre><code class="language-uva" data-channels="l0:1 l1:2">  WAIT_EVENT l0:0:L15 l1:0:L17
+L15:
+  BOOL 0         # interval.Tick
+  JMP L18
+L17:
+  BOOL 1         # deadline.Tick
+L18:
+  TEE l3         # expired</code></pre>
+    </div>
+    <div class="chain">
+      <div><b>.uvs / .uva</b><span>source or assembly</span></div>
+      <div><b>compiler</b><span>JavaScript, no dependencies</span></div>
+      <div><b>.uvsb</b><span>typed stack bytecode</span></div>
+      <div><b>verifier</b><span>forward dataflow, exact types</span></div>
+      <div class="vm"><b>uvstack-vm</b><span>Zig, on libuv</span></div>
+    </div>
+    <ul class="facts">
+      <li><h3>Two operand stacks</h3><p>Scalars go on one stack and references on the other, each in an untagged 8-byte slot. The collector scans only the reference stack, so it needs no stack maps.</p></li>
+      <li><h3>Empty stacks at every suspension</h3><p>A parked task is just its locals plus a resume point for each frame. Heap frames, state machines and a JIT can all use that shape.</p></li>
+      <li><h3>Nothing can be forged</h3><p>No instruction can create a host handle, cast a value into a refined type, or take a case's fields without first checking its tag.</p></li>
+      <li><h3>Fair scheduling</h3><p>A task runs for a bounded number of instructions at a time. Even when its event is already queued, a wait goes back to the ready queue first.</p></li>
+    </ul>
+    <div class="readout">
+      <div><b>−32%</b><span>arithmetic loop time, 0.2 → 0.3</span></div>
+      <div><b>−34%</b><span>list operations time, 0.2 → 0.3</span></div>
+      <div><b>577</b><span>instructions across examples and benchmarks, from 756</span></div>
+      <div><b>8 B</b><span>per value on either stack, untagged</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="run">
+  <div class="wrap">
+    <div class="head">
+      <span class="no">04 / RUN</span>
+      <div>
+        <h2>Build the VM and run an example</h2>
+        <p>You need Node.js 20 or later and Zig 0.17. <code>zig build</code> fetches libuv and compiles it from source.</p>
       </div>
-      <div class="principle">
-        <h3>A <code>fn</code> never suspends</h3>
-        <p>Only a <code>task</code> can wait, spawn or cancel. A <code>fn</code> runs to completion, so you can tell from its declaration whether a call can suspend. <code>spawn</code> starts a new coroutine and returns a handle of type <code>Task&lt;R&gt;</code>, which can itself be waited on.</p>
-<pre><code class="language-uvs">let job = spawn count(path)
-wait {
-  job.Done(lines) => print("\(lines) lines")
-  job.Error(err) => log(err)
-}</code></pre>
-      </div>
-      <div class="principle">
-        <h3>Backpressure is explicit</h3>
-        <p>A read lets in one chunk. The next chunk needs another <code>read()</code>, so a slow writer stops the reader without extra code. <code>defer</code> runs cleanup on return, on failure and on cancellation, and a write buffer stays alive until libuv is finished with it.</p>
-<pre><code class="language-uvs">defer peer.close()
-loop {
-  let read = peer.read()    // credit for one chunk
-  ...
-}</code></pre>
-      </div>
+    </div>
+    <div class="terminal">
+<pre><code><span class="p">$ </span>git clone https://github.com/creationix/uv-stack
+<span class="p">$ </span>cd uv-stack
+<span class="p">$ </span>npm run build:native   <span class="c"># the VM, ReleaseSafe</span>
+<span class="p">$ </span>npm test               <span class="c"># the whole suite, on the VM</span>
+
+<span class="p">$ </span>node bin/uvstack.js run examples/timers.uvs
+tick 1
+tick 2
+tick 3
+tick 4
+tick 5
+deadline after 5 ticks</code></pre>
+<pre><code><span class="c"># the toolchain</span>
+uvstack run   &lt;file&gt; [args]   <span class="c"># .uvs, .uva or .uvsb</span>
+uvstack build &lt;file&gt; [-o out] <span class="c"># compile to a verified module</span>
+uvstack dis   &lt;file&gt;          <span class="c"># a module as assembly</span>
+uvstack check &lt;file&gt;          <span class="c"># compile or decode, then verify</span>
+
+<span class="c"># the VM alone, no Node involved</span>
+uvstack-vm &lt;module.uvsb&gt; [args]
+uvstack-vm --check &lt;module.uvsb&gt;</code></pre>
     </div>
   </div>
 </section>
 
 <section>
   <div class="wrap">
-    <p class="kicker">Protocols</p>
-    <h2>One declaration defines a type, a codec and a validator</h2>
-    <p class="lede">Mark an enum, record or newtype <code>@wire</code> and it gets canonical binary and JSON encodings, explicit tags, and decoders that check refinements. A <code>newtype ... where</code> validator is a pure function, and the verifier proves that it is pure.</p>
-    <div class="split">
-<pre><code class="language-uvs">@wire newtype Topic(String) where valid_topic
-
-@wire enum Command {
-  Subscribe(Topic) = 1
-  Publish(Topic, Bytes) = 2
-  Unsubscribe(Topic) = 3
-}
-
-match Command.decode(packet.bytes) {
-  Err(_) => continue
-  Ok(Publish(topic, body)) => { ... }
-  ...
-}</code></pre>
+    <div class="head">
+      <span class="no">05 / LOG</span>
       <div>
-        <table>
-          <thead><tr><th>Operation</th><th>Payload for <code>Publish("news", b"hi")</code></th></tr></thead>
-          <tbody>
-            <tr><td><code>encode()</code></td><td><code>02 04 6e 65 77 73 02 68 69</code></td></tr>
-            <tr><td><code>encode_json()</code></td><td><code>{"case":"Publish","fields":["news","aGk="]}</code></td></tr>
-          </tbody>
-        </table>
-        <ul>
-          <li>Both decoders rebuild the same typed value and run the validator.</li>
-          <li>Each endpoint picks the codec when it defines its protocol.</li>
-          <li>The test suite has 581 golden vectors covering every <code>DecodeError</code>.</li>
+        <h2>What changed, and why</h2>
+        <p>The changelog lists what changed in each version, with breaking changes marked. The blog explains the reasoning behind them.</p>
+      </div>
+    </div>
+    <div class="news">
+      <div>
+        <h3>Changelog <a href="/CHANGELOG.md">all versions →</a></h3>
+        <div class="release">
+          <span class="tag">0.3 · 2026-11-25</span>
+          <ul>
+            <li><b>Breaking:</b> scalars and references on separate operand stacks, so every move instruction has an <code>R</code> form.</li>
+            <li><b>Breaking:</b> operand stacks must be empty at <code>WAIT_EVENT</code>, <code>AWAIT</code> and a call to a task.</li>
+            <li><code>AWAIT</code>: submit an operation and branch on its event in one instruction.</li>
+            <li>Fused instructions and a peephole pass in the compiler.</li>
+          </ul>
+        </div>
+      </div>
+      <div>
+        <h3>Blog <a href="/blog/">all posts →</a></h3>
+        <ul class="posts">
+          <li><time datetime="2026-12-08">2026-12-08</time><a href="/blog/next.md">What comes after 0.3</a><p>An outside review, checked against the code: handles that never become garbage, block-scoped defer, and one catalog.</p></li>
+          <li><time datetime="2026-11-25">2026-11-25</time><a href="/blog/two-stacks.md">Two stacks and an AWAIT</a><p>Why scalars and references now live apart, and what that changed for the collector.</p></li>
+          <li><time datetime="2026-11-25">2026-11-25</time><a href="/blog/zig.md">Moving the VM to Zig</a><p>A native VM on libuv, the JavaScript runtime removed, and the first measured speedups.</p></li>
         </ul>
       </div>
     </div>
-  </div>
-</section>
-
-<section class="band">
-  <div class="wrap">
-    <p class="kicker">Bytecode</p>
-    <h2>Verified before it runs</h2>
-    <p class="lede">The compiler and the VM share no code. They meet at UVSB, a binary module format with its own specification. The VM rejects anything the verifier can't prove well typed, so a VM can load modules from other compilers too.</p>
-    <div class="pipeline">
-      <div><b>.uvs source</b><span>or .uva assembly</span></div><i>→</i>
-      <div><b>Compiler</b><span>JavaScript, no dependencies; type and effect checks</span></div><i>→</i>
-      <div><b>.uvsb module</b><span>typed stack bytecode</span></div><i>→</i>
-      <div><b>Verifier</b><span>forward dataflow, exact operand types</span></div><i>→</i>
-      <div class="runs"><b>uvstack-vm</b><span>Zig, directly on libuv</span></div>
-    </div>
-    <div class="split">
-      <ul>
-        <li><b>Two operand stacks.</b> Scalars on one, references on the other, both in untagged 8-byte slots. The collector scans only the reference stack and needs no stack maps.</li>
-        <li><b>Empty stacks at every suspension.</b> A parked task is its locals plus a resume point per frame, a shape that heap frames, state machines or a JIT can all use.</li>
-        <li><b>Nothing is forged.</b> No instruction can create a host handle, cast a value to a refinement or unwrap a case without testing its tag.</li>
-        <li><b>Fair by construction.</b> Tasks run for a bounded number of instructions at a time, and a wait that is already satisfied still yields to the ready queue.</li>
-      </ul>
-<pre><code class="language-uva">.module 0.3
-.import [0,"core.print",[4],0,0]
-.func task main [] -> 0 locals []
-  CONST "hello"
-  NATIVE core.print
-  RET
-.end
-.entry main</code></pre>
-    </div>
-    <div class="figures">
-      <div><b>−32%</b><span>arithmetic loop time, 0.2 to 0.3</span></div>
-      <div><b>−34%</b><span>list operations time, 0.2 to 0.3</span></div>
-      <div><b>577</b><span>instructions across the examples and benchmarks, down from 756</span></div>
-      <div><b>8 bytes</b><span>per value, untagged</span></div>
-    </div>
-  </div>
-</section>
-
-<section id="start">
-  <div class="wrap">
-    <p class="kicker">Get started</p>
-    <h2>Build it and run an example</h2>
-    <p class="lede">You need Node.js 20 or later and Zig 0.17. <code>zig build</code> fetches libuv and compiles it from source.</p>
-    <div class="split">
-<pre><code>git clone https://github.com/creationix/uv-stack
-cd uv-stack
-npm run build:native     # the VM, ReleaseSafe
-npm test                 # the whole suite, on the VM
-
-node bin/uvstack.js run examples/timers.uvs
-node bin/uvstack.js run examples/tcp-echo.uvs
-# then, in another terminal: nc 127.0.0.1 1337</code></pre>
-<pre><code>uvstack run &lt;file&gt; [args...]      run .uvs, .uva or .uvsb
-uvstack build &lt;file&gt; [-o out]     compile to a verified module
-uvstack dis &lt;file&gt;                print a module as assembly
-uvstack check &lt;file&gt;              compile or decode, then verify
-
-uvstack-vm &lt;module.uvsb&gt; [args]   the VM itself, no Node involved</code></pre>
-    </div>
-  </div>
-</section>
-
-<section class="band">
-  <div class="wrap">
-    <p class="kicker">Devlog</p>
-    <h2>What changed, and why</h2>
-    <p class="lede">Each version of the language and the bytecode, what was measured, and what comes next.</p>
-    <ul class="posts">
-      <li><time datetime="2026-12-08">8 Dec 2026</time><div><a href="/devlog/next.md">What comes after 0.3</a><p>An outside review, checked against the code: resource lifetime, block-scoped defer, and one catalog.</p></div></li>
-      <li><time datetime="2026-11-25">25 Nov 2026</time><div><a href="/devlog/0.3.md">0.3: two stacks and an AWAIT</a><p>Scalars and references on separate stacks, empty stacks at every suspension, and fused instructions chosen by counting.</p></div></li>
-      <li><time datetime="2026-11-25">25 Nov 2026</time><div><a href="/devlog/0.2.md">0.2: less indirection</a><p>Enum fields go straight onto the stack, wait arms name locals, and every opcode has one handler.</p></div></li>
-      <li><time datetime="2026-11-25">25 Nov 2026</time><div><a href="/devlog/native.md">The VM moves to Zig</a><p>A native VM on libuv, the JavaScript runtime removed, and the first round of measured speedups.</p></div></li>
-    </ul>
-    <p style="margin-top:1.5rem"><a href="/devlog/">All posts →</a></p>
   </div>
 </section>
 </main>
 
 <footer class="site-footer">
   <div class="wrap">
-    <span>UVStack · a language and bytecode for event-driven programs</span>
-    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.3.md">Specification</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/devlog/">Devlog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
+    <span>uvstack · a language and bytecode for event loops</span>
+    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.3.md">Spec</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/CHANGELOG.md">Changelog</a><a href="/blog/">Blog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
   </div>
 </footer>
-
-<script>
-// The example tabs: one panel shown at a time, with the arrow keys moving between tabs
-for (const tabs of document.querySelectorAll('.tabs')) {
-  const buttons = [...tabs.querySelectorAll('[role=tab]')]
-  const select = (button) => {
-    for (const b of buttons) {
-      b.setAttribute('aria-selected', String(b === button))
-      b.tabIndex = b === button ? 0 : -1
-      document.getElementById(b.getAttribute('aria-controls')).hidden = b !== button
-    }
-  }
-  for (const [i, b] of buttons.entries()) {
-    b.addEventListener('click', () => select(b))
-    b.addEventListener('keydown', (e) => {
-      const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key]
-      if (!step) return
-      const next = buttons[(i + step + buttons.length) % buttons.length]
-      select(next)
-      next.focus()
-    })
-  }
-  select(buttons[0])
-}
-</script>
 </body>
 </html>

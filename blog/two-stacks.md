@@ -1,9 +1,9 @@
 ---
-kind: Release
-date: 25 November 2026
+kind: Deep dive
+date: 2026-11-25
 description: Scalars and references on separate stacks, empty stacks at every suspension, AWAIT, and fused instructions chosen by counting compiler output.
 ---
-# UVSB 0.3: two stacks and an AWAIT
+# Two stacks and an AWAIT
 
 0.3 is the current version of the [specification](/docs/UVStack-0.3.md). It changes how values are laid out, gives suspension one fixed shape, and makes the commonest sequences single instructions.
 
@@ -60,3 +60,5 @@ Across the examples and the original benchmarks, static instruction count went f
 | `requests` | 2865 ms | 2808 ms | none |
 
 `events` and `requests` didn't move because their time goes to the scheduler and to libuv's thread pool, not to dispatch.
+
+Every change in this version, with the breaking ones marked, is in the [changelog](/CHANGELOG.md).

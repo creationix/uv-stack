@@ -1,6 +1,6 @@
 ---
 kind: Plan
-date: 8 December 2026
+date: 2026-12-08
 description: An outside review of 0.3, checked against the code. What holds up, what doesn't, and the order the work goes in.
 ---
 # What comes after 0.3

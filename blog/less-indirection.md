@@ -1,9 +1,9 @@
 ---
-kind: Release
-date: 25 November 2026
+kind: Deep dive
+date: 2026-11-25
 description: Enum fields go straight onto the stack, wait arms name locals, and every opcode has one handler with no branch on its operand's type.
 ---
-# UVSB 0.2: less indirection
+# Less indirection: the bytecode of 0.2
 
 The VM work showed where the bytecode itself made the interpreter do extra work. Version 0.2 changes the format, and follows one rule: remove indirection, and prefer one more opcode to an opcode with a mode. Every opcode now has one handler, with no branch on the type of its operand.
 
@@ -41,3 +41,5 @@ Over the worked programs, `cat.uvs` and two benchmarks, the static instruction c
 | `events` | 109 ms | 96 ms |
 
 0.1 modules are rejected by the version check. The specification, compiler, assembler, VM and tests all moved together.
+
+Every change in this version, with the breaking ones marked, is in the [changelog](/CHANGELOG.md).

@@ -12,7 +12,7 @@ let chunk = wait {
 }
 ```
 
-The website, with examples and a devlog, is <https://uv-stack.revision.site/>.
+The website, with examples, the [changelog](CHANGELOG.md) and a blog, is <https://uv-stack.revision.site/>.
 
 This repository implements the [UVStack 0.3 specification](docs/UVStack-0.3.md) in two halves that meet
 at the UVSB binary module format:

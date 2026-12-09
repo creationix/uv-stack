@@ -134,10 +134,17 @@ Each is one page of Markdown. Read it before the work it's about, not all of the
 ## How revision works in this project
 
 - The site is the repository as it is: `index.html` is the home page, `examples/index.html` shows the files in `examples/`
-  (it fetches and highlights them, so they are never copied), `docs/*.md` are Markdown pages, and `devlog/` is the devlog.
+  (it fetches and highlights them, so they are never copied), `docs/*.md` and `CHANGELOG.md` are Markdown pages, and `blog/` is the blog.
 - The pages share the root `_head.html` (icon, theme, `site/site.css`, the service worker), and the Markdown pages `_layout.html`.
 - `site/highlight.js` colours `language-uvs` (UVStack source) and `language-uva` (assembly) code blocks.
 - `test/site.test.js` compiles every complete program (one with `task main`) in the site's pages, so a snippet can't drift from the language.
-- A devlog post is a Markdown file in `devlog/` with `kind`, `date` and `description` in its front matter, plus an entry in `devlog/index.html`.
+- A change worth noting goes under "Unreleased" in `CHANGELOG.md`, by area, with **Breaking:** first on any line that breaks modules or source.
+  A release turns "Unreleased" into `## <version> · <date>` and updates the latest-release box on the home page.
+- A blog post is a Markdown file in `blog/` with `kind` (Story, Deep dive or Plan), an ISO `date` and a `description` in its front matter,
+  plus an entry in `blog/index.html` and, if it's among the newest three, on the home page.
+- The look is a timing diagram: monospace headings, a grid, and one colour per event source (`.ch1`…`.ch4`). A code block's
+  `data-channels="name:1 …"` colours those sources; keep a source's colour the same in its code, trace and bytecode.
+- `site/trace.js` is the home page's animated trace of `examples/timers.uvs`; its schedule mirrors that program, so change both together.
+  `site/codec.js` is the playground's codec, checked against the golden vectors.
 - Main is what's deployed: after a merge to main on GitHub, `git push revision main`.
 - What isn't the site (the compiler, the VM, the tests) keeps its own build; the "no build step" rule is for what's served.

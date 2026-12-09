@@ -1,9 +1,9 @@
 ---
-kind: Release
-date: 24 November 2026
+kind: Story
+date: 2026-11-24
 description: A specification, and a first implementation of all of it in plain JavaScript: compiler, assembler, verifier, VM and codecs.
 ---
-# UVStack 0.1: a specification that runs
+# A specification that runs
 
 UVStack began as a specification: a statically typed language for event-driven programs, a stack bytecode for it, and a protocol for sending its algebraic data types over a socket. Version 0.1 is the first implementation of the whole of it, in plain JavaScript on Node.js, with no dependencies.
 

@@ -1,9 +1,9 @@
 ---
-kind: Implementation
-date: 25 November 2026
+kind: Story
+date: 2026-11-25
 description: A native VM in Zig, directly on libuv. The JavaScript runtime is removed, and the first measured speedups go in.
 ---
-# The VM moves to Zig
+# Moving the VM to Zig
 
 The 0.1 VM ran on Node's libuv loop, which meant every UVStack program paid for a JavaScript engine it didn't use. Within a day the interpreter moved to `native/` as `uvstack-vm`: Zig 0.17, running directly on libuv, which `zig build` compiles from source.
 

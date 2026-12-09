@@ -6,77 +6,111 @@
 <title>Examples · UVStack</title>
 <meta name="description" content="Complete UVStack programs: a TCP echo server, UDP publish/subscribe, timers, cat, and a module written in assembly.">
 <style>
-.intro { padding: 4rem 0 2rem; }
-.example { padding: 2.5rem 0; border-top: 1px solid var(--rule); }
-.example h2 { margin: 0 0 0.5rem; font-size: 1.6rem; }
-.example h2 code { font-size: 0.8em; }
-.example p { color: var(--ink-2); }
-.example .run { font: 0.85rem/1.5 var(--sans); color: var(--muted); margin-bottom: 1rem; }
-.example pre { font-size: 0.82rem; }
+.layout { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 3rem; width: min(var(--wide), 100% - 3rem); margin: 0 auto; }
+.layout nav.files { position: sticky; top: 4.5rem; align-self: start; padding-top: 4rem; font: 0.82rem/1.4 var(--mono); }
+.files ol { list-style: none; margin: 0; padding: 0; }
+.files a { display: block; padding: 0.35rem 0 0.35rem 0.8rem; border-left: 2px solid var(--line); color: var(--ink-2); text-decoration: none; }
+.files a:hover { color: var(--ink); border-left-color: var(--accent); }
+.intro { padding: 4rem 0 1.5rem; }
+.example { margin: 0 0 3rem; border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel); overflow: hidden; scroll-margin-top: 4.5rem; }
+.example > header { padding: 1.3rem 1.4rem 1.1rem; border-bottom: 1px solid var(--line); }
+.example h2 { margin: 0 0 0.5rem; font-size: 1.15rem; }
+.example p { color: var(--ink-2); margin: 0 0 0.8rem; max-width: 46rem; }
+.example .meta { display: flex; flex-wrap: wrap; gap: 0.4rem 1.2rem; align-items: center; font: 0.75rem/1.6 var(--mono); color: var(--muted); }
+.example .meta .src { font-size: 0.75rem; }
+.example pre { margin: 0; border: 0; border-radius: 0; font-size: 0.8rem; background: var(--panel); }
 .example pre code:empty::before { content: "Loading…"; color: var(--muted); }
+@media (max-width: 860px) {
+  .layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .layout nav.files { display: none; }
+}
 </style>
 </head>
 <body data-path="/examples/">
 
 <header class="site-header">
   <div class="wrap">
-    <a class="brand" href="/"><img src="/site/mark.svg" alt="">UVStack</a>
+    <a class="brand" href="/"><img src="/site/mark.svg" alt="">uvstack</a>
     <nav class="site-nav">
       <a href="/examples/" aria-current="page">Examples</a>
-      <a href="/docs/UVStack-0.3.md">Specification</a>
-      <a href="/devlog/">Devlog</a>
+      <a href="/docs/UVStack-0.3.md">Spec</a>
+      <a href="/CHANGELOG.md">Changelog</a>
+      <a href="/blog/">Blog</a>
       <a class="wide-only" href="https://github.com/creationix/uv-stack">GitHub</a>
     </nav>
   </div>
 </header>
 
-<main class="narrow" style="width:min(50rem, 100% - 3rem)">
-  <div class="intro">
-    <p class="kicker">Examples</p>
-    <h1>Complete programs</h1>
-    <p class="lede">Each of these is a file in the repository's <code>examples/</code> directory, shown here as it is, and the test suite compiles and verifies each one. The echo and publish/subscribe servers are the worked programs from the specification.</p>
-  </div>
+<div class="layout">
+  <nav class="files" aria-label="Example files">
+    <p class="kicker">examples/</p>
+    <ol>
+      <li><a href="#tcp-echo">tcp-echo.uvs</a></li>
+      <li><a href="#udp-pubsub">udp-pubsub.uvs</a></li>
+      <li><a href="#timers">timers.uvs</a></li>
+      <li><a href="#cat">cat.uvs</a></li>
+      <li><a href="#hello">hello.uva</a></li>
+    </ol>
+  </nav>
 
-  <article class="example" id="tcp-echo">
-    <h2><code>tcp-echo.uvs</code></h2>
-    <p>A TCP echo server. The listener's task accepts connections and spawns one <code>echo</code> task for each. Each peer reads a chunk, writes it back and waits for the write to complete before it asks for the next chunk. At EOF it half-closes its side. Its deferred <code>close</code> also runs on errors and on cancellation.</p>
-    <p class="run"><code>uvstack run examples/tcp-echo.uvs</code>, then <code>nc 127.0.0.1 1337</code></p>
-    <pre><code class="language-uvs" data-src="tcp-echo.uvs"></code></pre>
-  </article>
+  <main>
+    <div class="intro">
+      <p class="kicker">Examples</p>
+      <h1>Complete programs</h1>
+      <p class="lede">Each of these is shown exactly as it appears in the repository's <code>examples/</code> directory, and the test suite compiles and verifies each one. The echo and publish/subscribe servers are the worked programs from the specification. Each source a program waits on gets its own colour.</p>
+    </div>
 
-  <article class="example" id="udp-pubsub">
-    <h2><code>udp-pubsub.uvs</code></h2>
-    <p>A UDP publish/subscribe server. The protocol is three <code>@wire</code> declarations. Topic names are a refinement of <code>String</code> checked by a pure validator, so a packet with a bad topic fails to decode. Members are kept in a <code>Map</code> of <code>Set</code>s of endpoints.</p>
-    <p class="run"><code>uvstack run examples/udp-pubsub.uvs</code>: listens on 127.0.0.1:9000</p>
-    <pre><code class="language-uvs" data-src="udp-pubsub.uvs"></code></pre>
-  </article>
+    <article class="example" id="tcp-echo">
+      <header>
+        <h2>tcp-echo.uvs</h2>
+        <p>A TCP echo server. The main task accepts connections and spawns one <code>echo</code> task for each. Each peer reads a chunk, writes it back, and waits for the write to finish before asking for the next chunk. At EOF it half-closes its side. Its deferred <code>close</code> also runs on errors and on cancellation.</p>
+        <div class="meta"><span>waits on <span class="src ch1">listener</span> <span class="src ch2">read</span> <span class="src ch3">write</span> <span class="src ch4">shutdown</span></span><span>$ uvstack run examples/tcp-echo.uvs, then nc 127.0.0.1 1337</span></div>
+      </header>
+      <pre><code class="language-uvs" data-src="tcp-echo.uvs" data-channels="listener:1 read:2 write:3 shutdown:4"></code></pre>
+    </article>
 
-  <article class="example" id="timers">
-    <h2><code>timers.uvs</code></h2>
-    <p>One wait on two sources. The interval and the deadline are separate timers, and the arm that fires decides the value of <code>expired</code>.</p>
-    <p class="run"><code>uvstack run examples/timers.uvs</code></p>
-    <pre><code class="language-uvs" data-src="timers.uvs"></code></pre>
-  </article>
+    <article class="example" id="udp-pubsub">
+      <header>
+        <h2>udp-pubsub.uvs</h2>
+        <p>A UDP publish/subscribe server. The protocol is three <code>@wire</code> declarations. Topic names are a refined <code>String</code> checked by a pure validator, so a packet with an invalid topic fails to decode. Subscribers are stored in a <code>Map</code> from each topic to a <code>Set</code> of endpoints. You can try the codec on the <a href="/#wire">home page</a>.</p>
+        <div class="meta"><span>waits on <span class="src ch1">socket</span> <span class="src ch2">send</span></span><span>$ uvstack run examples/udp-pubsub.uvs, listens on 127.0.0.1:9000</span></div>
+      </header>
+      <pre><code class="language-uvs" data-src="udp-pubsub.uvs" data-channels="socket:1 send:2"></code></pre>
+    </article>
 
-  <article class="example" id="cat">
-    <h2><code>cat.uvs</code></h2>
-    <p>Copies each file named on the command line to standard output. Calling the <code>copy</code> task directly runs it in the same coroutine, so the files are copied in order, and each write finishes before the next read starts.</p>
-    <p class="run"><code>uvstack run examples/cat.uvs README.md</code></p>
-    <pre><code class="language-uvs" data-src="cat.uvs"></code></pre>
-  </article>
+    <article class="example" id="timers">
+      <header>
+        <h2>timers.uvs</h2>
+        <p>One wait on two sources. The interval and the deadline are separate timers, and whichever arm fires decides the value of <code>expired</code>. The <a href="/">home page</a> shows a trace of this program running.</p>
+        <div class="meta"><span>waits on <span class="src ch1">interval</span> <span class="src ch2">deadline</span></span><span>$ uvstack run examples/timers.uvs</span></div>
+      </header>
+      <pre><code class="language-uvs" data-src="timers.uvs" data-channels="interval:1 deadline:2"></code></pre>
+    </article>
 
-  <article class="example" id="hello">
-    <h2><code>hello.uva</code></h2>
-    <p>The smallest complete module, written in the text assembly. <code>uvstack build</code> turns it into the same UVSB binary that the compiler produces, and <code>uvstack dis</code> turns any module back into this form.</p>
-    <p class="run"><code>uvstack run examples/hello.uva</code></p>
-    <pre><code class="language-uva" data-src="hello.uva"></code></pre>
-  </article>
-</main>
+    <article class="example" id="cat">
+      <header>
+        <h2>cat.uvs</h2>
+        <p>Copies each file named on the command line to standard output. <code>main</code> calls the <code>copy</code> task directly, which runs it in the same coroutine, so the files are copied in order and each write finishes before the next read starts.</p>
+        <div class="meta"><span>waits on <span class="src ch1">opening</span> <span class="src ch2">reading</span> <span class="src ch3">writing</span></span><span>$ uvstack run examples/cat.uvs README.md</span></div>
+      </header>
+      <pre><code class="language-uvs" data-src="cat.uvs" data-channels="opening:1 reading:2 writing:3"></code></pre>
+    </article>
+
+    <article class="example" id="hello">
+      <header>
+        <h2>hello.uva</h2>
+        <p>The smallest complete module, written in text assembly. <code>uvstack build</code> turns it into the same UVSB binary the compiler produces, and <code>uvstack dis</code> turns any module back into this form.</p>
+        <div class="meta"><span>$ uvstack run examples/hello.uva</span></div>
+      </header>
+      <pre><code class="language-uva" data-src="hello.uva"></code></pre>
+    </article>
+  </main>
+</div>
 
 <footer class="site-footer">
   <div class="wrap">
-    <span>UVStack · a language and bytecode for event-driven programs</span>
-    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.3.md">Specification</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/devlog/">Devlog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
+    <span>uvstack · a language and bytecode for event loops</span>
+    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.3.md">Spec</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/CHANGELOG.md">Changelog</a><a href="/blog/">Blog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
   </div>
 </footer>
 
