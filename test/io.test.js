@@ -216,7 +216,9 @@ test('a consumed exit arm may stay in the table while a pipe drains', { skip: pr
   const out = await runSource(`
 task main() -> Unit {
   let child = process.spawn("sh", ["-c", "(sleep 0.2; echo late >&2) & exit 3"])
+  defer child.close()
   let pipe = child.stderr()
+  defer pipe.close()
   let mut open = true
   loop {
     if !open { break }
@@ -341,8 +343,7 @@ task main() -> Unit {
   // the pipe is reachable only through its read source.
   const pipe = runShell(`
 task output() -> ReadStream {
-  let child = process.spawn("/bin/sh", ["-c", "sleep 0.3; echo hi"])
-  child.stdout()
+  process.spawn("/bin/sh", ["-c", "sleep 0.3; echo hi"]).stdout()
 }
 task ticker() -> Unit {
   let t = timer.start(10, 10)

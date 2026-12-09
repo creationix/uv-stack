@@ -1,6 +1,6 @@
 # Design note: handle lifetimes
 
-**Status:** step 1 is built (unreleased); steps 2 and 3 are proposals.
+**Status:** steps 1 and 2 are built (unreleased); step 3 is a proposal that may never be needed.
 
 A program leaks a handle when it opens a timer, socket, file, child, listener or signal watch and never closes it. In a long-running server, one error path that misses a `close` leaks a file descriptor every time it's taken. This note fixes that in three steps, simplest first, and stops after any step that turns out to be enough. Steps 1 and 2 are small. Step 3 is listed so it isn't forgotten, not because it's planned.
 
@@ -44,24 +44,26 @@ Anything else keeps a handle alive only by being reachable: from a task's stack,
 
    The full suite also passes under collector stress.
 
-**Open question.** A program whose only remaining producers are unreachable won't notice until something allocates and triggers a collection. Running one collection before the loop decides it's idle would let stall detection see these producers go. That's cheap, but it isn't needed for the leak fix.
+**Idle programs.** Collections run between scheduler turns, so a program whose tasks are all parked never collects. If a dropped repeating timer is its only producer, it would wait forever. So when the scheduler goes idle with tasks parked and producers left, and something has been allocated since the last collection, it starts an unreferenced one-second timer. Every idle turn restarts it, so it fires only after a quiet second. It then collects once, which closes the dropped timer, and the run stalls as it should. A busy program never reaches the timer; a quiet one collects once per quiet spell, not over and over. A test in `test/vm.test.js` hangs without this.
 
-## Step 2: the compiler asks for a close it can see is missing
+## Step 2: the compiler asks for a close it can see is missing (built)
 
 This is a cheap check, not a type system. It catches the plain mistake of opening a handle and never closing it.
 
 **The rule.** A `let` binding is checked when both of these hold:
 
-- **The handle is owned.** The value is a handle and isn't borrowed. Borrowed handles are the values of `io.stdin`, `io.stdout`, `io.stderr`, `fs.stdout`, `fs.reader`, `fs.writer`, `process.stdout` and `process.stderr`. The runtime or the parent handle owns those. Every other handle value is owned: from `timer.start`, `tcp.listen`, `udp.bind`, `process.spawn`, `signal.watch`, an `Opened` or `Connection` event, or a routine that returns one.
+- **The handle is owned.** The value is a handle and isn't a view of one with another owner. The views are what `io.stdin`, `io.stdout`, `io.stderr`, `file.reader()` and `file.writer()` return: the runtime's own streams, or the same file. A plain alias, `let b = a`, borrows too. Every other handle value is owned: from `timer.start`, `tcp.listen`, `udp.bind`, `process.spawn`, `signal.watch`, an `Opened` or `Connection` event, or a routine that returns one. That includes `fs.stdout()`, which returns a duplicate descriptor, and `child.stdout()` and `child.stderr()`, whose pipes the program owns once it takes them. (The first draft of this note called those three borrowed; the runtime says otherwise.)
 - **The handle doesn't escape.** Every use of the binding is a method call on it, `x.read()`, or a wait arm, `x.Tick`. Passing it to a routine, returning it, storing it, or assigning it elsewhere hands it on. The compiler then trusts whoever received it.
 
 Such a binding must be closed somewhere in its block, by `defer x.close()` or `x.close()`. If it isn't, compiling fails with ``x is opened and never closed: add `defer x.close()` after it``.
 
 **What it doesn't do.** It doesn't check every path. A `close` on one branch satisfies it, and step 1 covers whatever slips past. It doesn't follow handles into collections or other tasks. It doesn't catch a use after close.
 
-**The work:**
-- a pass over each block's bindings after type checking, with a flag on the borrowing imports in the catalog;
-- a negative test for each kind of owned handle, and a test that every example and UVBox applet still compiles. As far as I can see, they all close what they open.
+`let mut` and `_` bindings aren't checked: a reassignable binding would need the flow analysis this step avoids.
+
+**How it's built.** There's no separate pass. In `src/compiler/compile.js`, a `let` of a handle type records `{uses, receiver, closed}` on its binding. Every read of the name counts a use, a method call on it counts a receiver use, and `close` marks it closed. Wait arms look the source up without counting. When the block ends, a binding whose every use was as a receiver and that was never closed is an error. The views are a list of five import keys, `BORROWS`.
+
+**What it found.** The examples, the UVBox applets and every program on the site already passed. Programs in eight tests didn't: stall tests and timing tests that left a pause timer, a child or its pipe open. They now close them, and the stall tests still stall.
 
 ## Step 3, only if 1 and 2 aren't enough: linear handles
 

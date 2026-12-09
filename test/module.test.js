@@ -292,7 +292,7 @@ failed:
 });
 
 test('the compiler turns a request and the wait on it into AWAIT', () => {
-  const ops = (body) => compile(`task main() -> Unit {\n let t = timer.start(1, 0)\n${body}\n}`).functions[0].code.map((i) => i[0]);
+  const ops = (body) => compile(`task main() -> Unit {\n let t = timer.start(1, 0)\n defer t.close()\n${body}\n}`).functions[0].code.map((i) => i[0]);
   const both = 'wait { r.Done => {}\n r.Error(e) => log(e) }';
   assert.ok(ops(` let r = t.released()\n ${both}`).includes('AWAIT'));
   assert.ok(ops(` let r = t.released()\n let n = ${both.replace('{}', '1').replace('log(e)', '2')}`).includes('AWAIT'));
