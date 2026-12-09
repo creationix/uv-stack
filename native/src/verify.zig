@@ -12,6 +12,8 @@ const invalid = util.invalid;
 const Invalid = util.Invalid;
 const tag = module.tag;
 
+pub const Call = struct { func: u32, s: u32, r: u32 };
+
 pub const Function = struct {
     name: []const u8,
     mode: u8,
@@ -26,6 +28,17 @@ pub const Function = struct {
     masked: []const module.Range = &.{},
     /// Deepest operand stack (scalars plus references), as computed by the verifier.
     max_stack: u32 = 0,
+    /// The most scalars and references a coroutine running this function can
+    /// hold at once, counting every frame it can call, and its deepest chain
+    /// of frames. All three are zero when the call graph below it recurses.
+    stack_s: u32 = 0,
+    stack_r: u32 = 0,
+    depth: u32 = 0,
+    /// Deepest scalar and reference operand stacks, each with one to spare.
+    max_s: u32 = 0,
+    max_r: u32 = 0,
+    /// Each direct call: the callee, and the operands beneath its arguments.
+    calls: []const Call = &.{},
     /// Where each local lives: its index among the locals of its own kind.
     /// Scalar locals sit at the base of the frame on the scalar stack and
     /// reference locals at its base on the reference stack. After
@@ -237,6 +250,12 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
     var program: Program = .{ .store = store, .catalog = catalog, .tys = tys, .imports = imports, .functions = fns, .entry = mod.entry };
     for (fns) |*f| try verifyBody(&program, f);
     for (fns) |*f| resolveSlots(f);
+    {
+        const seen = util.alloc(u8, fns.len);
+        defer util.gpa.free(seen);
+        @memset(seen, 0);
+        for (0..fns.len) |i| _ = stackNeeds(fns, seen, i);
+    }
 
     // Pure functions must form an acyclic call graph.
     const state = util.alloc(u8, fns.len);
@@ -296,6 +315,8 @@ const Body = struct {
     work: util.Vec(u32) = .{},
     pc: u32 = 0,
     max_stack: usize = 0,
+    max_s: usize = 0,
+    max_r: usize = 0,
     // working copy for the instruction being checked
     ss: util.Vec(*const Ty) = .{},
     rs: util.Vec(*const Ty) = .{},
@@ -336,6 +357,8 @@ const Body = struct {
             b.states[target] = .{ .s = util.dupe(*const Ty, s), .r = util.dupe(*const Ty, r), .init = util.dupe(u64, b.init), .cleanup = b.cleanup };
             b.work.push(target);
             b.max_stack = @max(b.max_stack, s.len + r.len);
+            b.max_s = @max(b.max_s, s.len);
+            b.max_r = @max(b.max_r, r.len);
         }
     }
     fn next(b: *Body) Invalid!void {
@@ -767,7 +790,50 @@ fn verifyBody(p: *const Program, f: *Function) Invalid!void {
         }
     }
     f.max_stack = @intCast(b.max_stack + 1);
+    f.max_s = @intCast(b.max_s + 1);
+    f.max_r = @intCast(b.max_r + 1);
+    var calls: util.Vec(Call) = .{};
+    for (f.code, b.states) |ins, s| if (ins.op == .call) {
+        const callee = &p.functions[ins.a];
+        calls.push(.{ .func = ins.a, .s = @intCast(s.?.s.len - callee.scalar_params), .r = @intCast(s.?.r.len - callee.ref_params) });
+    };
+    f.calls = calls.toOwned();
     liveness(f, b.succ);
+}
+
+/// Fill in a function's stack needs from its callees'. `seen` is 0 for a
+/// function not yet visited, 1 while its callees are, and 2 once done.
+/// Returns whether the needs are known: false within or above a cycle.
+fn stackNeeds(fns: []Function, seen: []u8, i: usize) bool {
+    switch (seen[i]) {
+        1 => return false,
+        2 => return fns[i].depth != 0,
+        else => {},
+    }
+    seen[i] = 1;
+    const f = &fns[i];
+    var s: u32 = 0;
+    var r: u32 = 0;
+    var d: u32 = 0;
+    var known = true;
+    for (f.calls) |call| {
+        if (!stackNeeds(fns, seen, call.func)) {
+            known = false;
+            continue;
+        }
+        // The callee's frame starts where its arguments are, above the
+        // caller's locals and the operands beneath them.
+        const g = &fns[call.func];
+        s = @max(s, call.s + g.stack_s);
+        r = @max(r, call.r + g.stack_r);
+        d = @max(d, g.depth);
+    }
+    seen[i] = 2;
+    if (!known) return false;
+    f.stack_s = f.scalar_locals + @max(f.max_s, s);
+    f.stack_r = f.ref_locals + @max(f.max_r, r);
+    f.depth = d + 1;
+    return true;
 }
 
 /// Backward dataflow over reference slots: a slot is live before an

@@ -34,6 +34,12 @@ const quiet_ms = 1000;
 
 pub const TrapInfo = struct { code: []const u8, message: []const u8 };
 
+fn boxed(info: TrapInfo) *TrapInfo {
+    const p = util.create(TrapInfo);
+    p.* = info;
+    return p;
+}
+
 // ------------------------------------------------------------------ sources
 
 /// What to do with an event's payload when it is consumed or discarded.
@@ -52,7 +58,7 @@ pub const Event = struct {
 
 /// FIFO queue of one event kind on one source.
 pub const KindQ = struct {
-    q: util.Fifo(Event) = .{},
+    q: util.SmallFifo(Event) = .{},
     waiter: ?*Wait = null,
     /// No further event of this kind can be published.
     spent: bool = false,
@@ -115,8 +121,9 @@ pub const Stack = struct {
     sp: usize = 0,
     rp: usize = 0,
     /// The failure being unwound, while landing pads run the deferred calls
-    /// it skipped. Cancellation is masked meanwhile.
-    unwinding: ?TrapInfo = null,
+    /// it skipped. Cancellation is masked meanwhile. Boxed: it is rare, and
+    /// every parked task carries the field.
+    unwinding: ?*TrapInfo = null,
 
     /// Both arrays share one allocation: scalars first, references after them.
     fn block(st: *Stack) []Value {
@@ -126,6 +133,9 @@ pub const Stack = struct {
         if (need_s <= st.s.len and need_r <= st.r.len) return;
         const cap_s = if (need_s > st.s.len) @max(need_s, st.s.len * 2, 16) else st.s.len;
         const cap_r = if (need_r > st.r.len) @max(need_r, st.r.len * 2, 16) else st.r.len;
+        st.resize(cap_s, cap_r);
+    }
+    fn resize(st: *Stack, cap_s: usize, cap_r: usize) void {
         const fresh = util.alloc(Value, cap_s + cap_r);
         @memcpy(fresh[0..st.sp], st.s[0..st.sp]);
         @memcpy(fresh[cap_s..][0..st.rp], st.r[0..st.rp]);
@@ -133,9 +143,13 @@ pub const Stack = struct {
         st.s = fresh[0..cap_s];
         st.r = fresh[cap_s..];
     }
-    /// Room for the first frame, so that entering it does not reallocate.
+    /// Room for everything the coroutine will hold, when the verifier could
+    /// bound it, so that its stacks never grow: a parked task keeps exactly
+    /// what it can use. Otherwise room for the first frame.
     fn reserve(st: *Stack, func: *const verify.Function) void {
-        st.ensure(func.scalar_locals + func.max_stack, func.ref_locals + func.max_stack);
+        if (func.depth == 0) return st.ensure(func.scalar_locals + func.max_s, func.ref_locals + func.max_r);
+        st.resize(func.stack_s, func.stack_r);
+        st.frames.list.ensureTotalCapacityPrecise(util.gpa, func.depth) catch util.oom();
     }
     /// Enter `func`, whose arguments are on top of the two stacks.
     fn enter(st: *Stack, func: *const verify.Function) void {
@@ -143,7 +157,7 @@ pub const Stack = struct {
         const rbase = st.rp - func.ref_params;
         const s_operands = sbase + func.scalar_locals;
         const r_operands = rbase + func.ref_locals;
-        st.ensure(s_operands + func.max_stack, r_operands + func.max_stack);
+        st.ensure(s_operands + func.max_s, r_operands + func.max_r);
         @memset(st.s[st.sp..s_operands], Value.unit);
         @memset(st.r[st.rp..r_operands], Value.nil);
         st.sp = s_operands;
@@ -169,6 +183,7 @@ pub const Stack = struct {
         return st;
     }
     fn deinit(st: *Stack) void {
+        if (st.unwinding) |info| util.gpa.destroy(info);
         st.frames.deinit();
         if (st.block().len > 0) util.gpa.free(st.block());
         st.* = .{};
@@ -232,7 +247,9 @@ pub const Task = struct {
     stack: Stack = .{},
     state: enum { ready, parked, done } = .ready,
     wait: ?*Wait = null,
-    pending: ?TrapInfo = null,
+    /// A trap to raise when the task next runs: its wait was disposed. Boxed,
+    /// like `Stack.unwinding`.
+    pending: ?*TrapInfo = null,
     cancel_requested: bool = false,
     /// The request an AWAIT is parked on.
     awaiting: ?*Source = null,
@@ -240,6 +257,8 @@ pub const Task = struct {
     result_ref: bool = false,
     prev: ?*Task = null,
     next: ?*Task = null,
+    /// The queues of `src.kinds`, Done and Error, kept in the task itself.
+    queues: [2]KindQ = .{ .{}, .{} },
 
     pub fn of(v: Value) *Task {
         return @fieldParentPtr("src", Source.of(v));
@@ -389,7 +408,7 @@ pub const Runtime = struct {
         const task = util.create(Task);
         const func = &rt.prog.functions[fi];
         task.* = .{ .src = .{ .role = .task, .one_shot = true }, .result_ref = func.result.isRef() };
-        task.src.setKinds(2); // Done, Error
+        task.src.kinds = &task.queues; // Done, Error
         rt.heap.track(&task.src.obj, @sizeOf(Task));
         task.stack = Stack.init(func, scalars, refs);
         task.next = rt.tasks;
@@ -469,7 +488,9 @@ pub const Runtime = struct {
     }
     fn resumeTask(rt: *Runtime, task: *Task) Trap!Status {
         const st = &task.stack;
-        if (task.pending) |info| {
+        if (task.pending) |boxed_info| {
+            const info = boxed_info.*;
+            util.gpa.destroy(boxed_info);
             task.pending = null;
             if (!rt.raise(st, info)) return error.Trap;
         } else if (task.cancel_requested and !masked(st)) {
@@ -490,7 +511,7 @@ pub const Runtime = struct {
     /// left: every frame is gone and `rt.cur` is the failure.
     fn raise(rt: *Runtime, st: *Stack, info: TrapInfo) bool {
         if (st.unwinding == null) {
-            st.unwinding = info;
+            st.unwinding = boxed(info);
         } else {
             rt.diagnostics.push(util.fmt("secondary failure in deferred call: {s}: {s}", .{ info.code, info.message }));
         }
@@ -514,7 +535,9 @@ pub const Runtime = struct {
             st.rp = frame.rbase;
             _ = st.frames.pop();
         }
-        rt.cur = st.unwinding.?;
+        const info = st.unwinding.?;
+        rt.cur = info.*;
+        util.gpa.destroy(info);
         st.unwinding = null;
         return false;
     }
@@ -612,9 +635,12 @@ pub const Runtime = struct {
         util.gpa.free(wait.arms);
         util.gpa.destroy(wait);
     }
-    /// Take the head event of `arm`, running its consumption hook.
+    /// Take the head event of `arm`, running its consumption hook. A queue
+    /// left empty gives its buffer back: most hold one event at a time, and a
+    /// connection that goes quiet should not keep room for the next.
     fn take(arm: *const Arm) Event {
         const ev = arm.q.q.shift().?;
+        if (arm.q.q.count() == 0) arm.q.q.deinit();
         switch (ev.hook) {
             .udp_bytes => host.udpConsumed(ev.ctx.?, ev.n),
             .observe_failure => @as(*Failure, @ptrCast(@alignCast(ev.ctx.?))).observed = true,
@@ -667,7 +693,8 @@ pub const Runtime = struct {
     fn trapWaiter(rt: *Runtime, wait: *Wait, info: TrapInfo) void {
         const task = wait.task;
         rt.detach(wait);
-        task.pending = info;
+        if (task.pending) |old| util.gpa.destroy(old);
+        task.pending = boxed(info);
         rt.makeReady(task);
     }
 
@@ -1291,11 +1318,12 @@ pub const Runtime = struct {
             .source => {
                 const src: *Source = @fieldParentPtr("obj", obj);
                 for (src.kinds) |*k| k.q.deinit();
-                util.gpa.free(src.kinds);
+                if (src.role != .task) util.gpa.free(src.kinds);
                 switch (src.role) {
                     .plain => util.gpa.destroy(src),
                     .task => {
                         const task: *Task = @fieldParentPtr("src", src);
+                        if (task.pending) |info| util.gpa.destroy(info);
                         task.stack.deinit();
                         util.gpa.destroy(task);
                     },
