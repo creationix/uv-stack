@@ -28,6 +28,9 @@ const gc_step = 4 << 20;
 /// Collect after this many new handles (or as many as are open, if more):
 /// a dropped handle holds a descriptor, which costs far more than its bytes.
 const handle_step = 64;
+/// After this long with every task parked, collect once: a dropped handle
+/// may be the only producer left, and closing it lets the run stall or end.
+const quiet_ms = 1000;
 
 pub const TrapInfo = struct { code: []const u8, message: []const u8 };
 
@@ -256,6 +259,7 @@ pub const Runtime = struct {
     heap: value.Heap = .{},
     consts: [][]Value = &.{},
     idle: uv.uv_idle_t = undefined,
+    quiet: uv.uv_timer_t = undefined,
     scheduled: bool = false,
     seq: u64 = 0,
     ready: util.Fifo(*Task) = .{},
@@ -293,6 +297,9 @@ pub const Runtime = struct {
         rt.heap.pooled = !stress;
         _ = uv.uv_idle_init(loop, &rt.idle);
         rt.idle.data = rt;
+        _ = uv.uv_timer_init(loop, &rt.quiet);
+        rt.quiet.data = rt;
+        uv.uv_unref(@ptrCast(&rt.quiet)); // never keeps the loop alive by itself
         // Constants are materialized once; string and byte constants stay pinned.
         rt.consts = util.alloc([]Value, prog.functions.len);
         for (prog.functions, rt.consts) |f, *slots| {
@@ -432,7 +439,14 @@ pub const Runtime = struct {
             // Every live task is parked and nothing can publish another event.
             if (rt.failure == null) rt.failure = .{ .code = "StalledRuntime", .message = util.fmt("{d} task(s) are parked and no event source can wake them", .{rt.task_count}) };
             rt.cancelAll();
+        } else if (rt.heap.recent > 0 or rt.handles_new > 0) {
+            // Restarted on every idle turn, so it fires only after a quiet spell.
+            _ = uv.uv_timer_start(&rt.quiet, onQuiet, quiet_ms, 0);
         }
+    }
+    fn onQuiet(t: [*c]uv.uv_timer_t) callconv(.c) void {
+        const rt: *Runtime = @ptrCast(@alignCast(t.*.data));
+        if (!rt.scheduled) rt.collect();
     }
 
     fn dispatch(rt: *Runtime, task: *Task) void {
@@ -569,6 +583,7 @@ pub const Runtime = struct {
         }
         host.closeAll(rt);
         uv.uv_close(@ptrCast(&rt.idle), null);
+        uv.uv_close(@ptrCast(&rt.quiet), null);
     }
 
     // ---------------------------------------------------------- waits
