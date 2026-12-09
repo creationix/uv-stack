@@ -1,0 +1,126 @@
+# The UVStack host catalog: the reserved nominal types, event sets and import
+# signatures that a runtime provides and a compiler resolves names against.
+#
+# This file is the single source of truth. The VM reads it at startup
+# (catalog.zig); src/catalog-data.js is a generated copy for the compiler
+# (`npm run gen:catalog`), and a test fails when that copy is stale. The
+# catalog fingerprint in a runtime's compatibility info is the SHA-256 of the
+# canonical text: every line trimmed, comments and blank lines dropped,
+# joined with "\n".
+#
+# Lines:
+#   enum KEY CASE ...              a case is Name or Name(Type)
+#   record KEY field:Type ...
+#   handle KEY [EVENTSET]          an opaque host type, optionally a source of EVENTSET
+#   import core|uv [pure] KEY(Type,...) -> Type = op
+#                                  KEY(Type...) is variadic in its single parameter
+# Types are written without spaces. $T, $K, $V and $E are type variables.
+
+enum core.DecodeError PacketTooLarge UnexpectedEnd InvalidVarint InvalidTag LimitExceeded InvalidUtf8 InvalidValue TrailingBytes InvalidJson JsonShape InvalidBase64
+record core.Error code:String message:String native:Option<Int>
+enum uv.IpFamily V4 V6
+record uv.Endpoint family:uv.IpFamily address:Bytes port:Int scope_id:Int
+record uv.Datagram from:uv.Endpoint bytes:Bytes truncated:Bool
+enum uv.ExitStatus Exited(Int) Signaled(String)
+enum uv.OpenMode Read CreateTruncate CreateAppend
+
+# Event sets. A wait arm names a case by ordinal; the host publishes by ordinal.
+enum uv.TimerEvent Tick
+enum uv.ListenerEvent Ready(Int) Connection(uv.TcpStream) Error(core.Error)
+enum uv.UdpEvent Datagram(uv.Datagram) Overflow(Int) Error(core.Error)
+enum uv.ProcessEvent Exit(uv.ExitStatus) Error(core.Error)
+enum uv.ConnectEvent Done(uv.TcpStream) Error(core.Error)
+enum uv.ReadEvent Data(Bytes) Eof Error(core.Error)
+enum uv.WriteEvent Done Error(core.Error)
+enum uv.ShutdownEvent Done Error(core.Error)
+enum uv.SendEvent Done Error(core.Error)
+enum uv.OpenEvent Opened(uv.File) Error(core.Error)
+enum uv.FileReadEvent Data(Bytes) Eof Error(core.Error)
+enum uv.FileWriteEvent Written(Int) Error(core.Error)
+enum uv.FileCloseEvent Closed Error(core.Error)
+enum uv.InputEvent Finished Error(core.Error)
+enum uv.ReleaseEvent Done Error(core.Error)
+
+handle uv.ReadStream
+handle uv.WriteStream
+handle uv.TcpStream
+handle uv.File
+handle uv.Timer uv.TimerEvent
+handle uv.Child uv.ProcessEvent
+handle uv.TcpListener uv.ListenerEvent
+handle uv.UdpSocket uv.UdpEvent
+
+import core core.print(String) -> Unit = print
+import core core.log(core.Error) -> Unit = log
+import core core.args() -> List<String> = args
+import core pure core.string.bytes(String) -> Bytes = string_bytes
+import core pure core.string.is_empty(String) -> Bool = string_is_empty
+import core pure core.string.concat(String,String) -> String = string_concat
+import core pure core.string.from_utf8(Bytes) -> Option<String> = string_from_utf8
+import core pure core.bytes.len(Bytes) -> Int = bytes_len
+import core pure core.bytes.is_empty(Bytes) -> Bool = bytes_is_empty
+import core pure core.bytes.contains(Bytes,Byte) -> Bool = bytes_contains
+import core pure core.bytes.to_list(Bytes) -> List<Byte> = bytes_to_list
+import core pure core.bytes.split_once_byte(Bytes,Byte) -> Option<(Bytes,Bytes)> = bytes_split_once_byte
+import core pure core.bytes.concat(List<Bytes>) -> Bytes = bytes_concat
+import core pure core.byte.is_ascii_alnum(Byte) -> Bool = byte_is_ascii_alnum
+import core pure core.byte.to_int(Byte) -> Int = byte_to_int
+import core pure core.byte.to_string(Byte) -> String = byte_to_string
+import core pure core.int.to_string(Int) -> String = int_to_string
+import core pure core.bool.to_string(Bool) -> String = bool_to_string
+import core pure core.list.get(List<$T>,Int) -> Option<$T> = list_get
+import core pure core.list.new($T...) -> List<$T> = list_new
+import core core.map.new() -> Map<$K,$V> = map_new
+import core core.map.get(Map<$K,$V>,$K) -> Option<$V> = map_get
+import core core.map.set(Map<$K,$V>,$K,$V) -> Unit = map_set
+import core core.map.remove(Map<$K,$V>,$K) -> Unit = map_remove
+import core core.set.new() -> Set<$T> = set_new
+import core core.set.insert(Set<$T>,$T) -> Unit = set_insert
+import core core.set.remove(Set<$T>,$T) -> Unit = set_remove
+import core core.set.is_empty(Set<$T>) -> Bool = set_is_empty
+import core core.set.values(Set<$T>) -> List<$T> = set_values
+import core pure core.equal($T,$T) -> Bool = equal
+
+import uv handle.close(uv.ReadStream) -> Unit = handle_close
+import uv handle.released(uv.ReadStream) -> Source<uv.ReleaseEvent> = handle_released
+import uv handle.close(uv.WriteStream) -> Unit = handle_close
+import uv handle.released(uv.WriteStream) -> Source<uv.ReleaseEvent> = handle_released
+import uv handle.close(uv.TcpStream) -> Unit = handle_close
+import uv handle.released(uv.TcpStream) -> Source<uv.ReleaseEvent> = handle_released
+import uv handle.close(uv.File) -> Unit = handle_close
+import uv handle.released(uv.File) -> Source<uv.ReleaseEvent> = handle_released
+import uv handle.close(uv.Timer) -> Unit = handle_close
+import uv handle.released(uv.Timer) -> Source<uv.ReleaseEvent> = handle_released
+import uv handle.close(uv.Child) -> Unit = handle_close
+import uv handle.released(uv.Child) -> Source<uv.ReleaseEvent> = handle_released
+import uv handle.close(uv.TcpListener) -> Unit = handle_close
+import uv handle.released(uv.TcpListener) -> Source<uv.ReleaseEvent> = handle_released
+import uv handle.close(uv.UdpSocket) -> Unit = handle_close
+import uv handle.released(uv.UdpSocket) -> Source<uv.ReleaseEvent> = handle_released
+import uv source.dispose(Source<$E>) -> Unit = source_dispose
+import uv timer.start(Int,Int) -> uv.Timer = timer_start
+import uv timer.set_repeat(uv.Timer,Int) -> Unit = timer_set_repeat
+import uv timer.again(uv.Timer) -> Unit = timer_again
+import uv endpoint.parse(String,Int) -> uv.Endpoint = endpoint_parse
+import uv endpoint.equal(uv.Endpoint,uv.Endpoint) -> Bool = endpoint_equal
+import uv tcp.listen(String,Int,Int) -> uv.TcpListener = tcp_listen
+import uv tcp.connect(uv.Endpoint) -> Source<uv.ConnectEvent> = tcp_connect
+import uv stream.read(uv.TcpStream) -> Source<uv.ReadEvent> = stream_read
+import uv stream.read(uv.ReadStream) -> Source<uv.ReadEvent> = stream_read
+import uv stream.write(uv.TcpStream,Bytes) -> Source<uv.WriteEvent> = stream_write
+import uv stream.shutdown(uv.TcpStream) -> Source<uv.ShutdownEvent> = stream_shutdown
+import uv stream.write(uv.WriteStream,Bytes) -> Source<uv.WriteEvent> = stream_write
+import uv stream.shutdown(uv.WriteStream) -> Source<uv.ShutdownEvent> = stream_shutdown
+import uv udp.bind(uv.Endpoint) -> uv.UdpSocket = udp_bind
+import uv udp.local(uv.UdpSocket) -> uv.Endpoint = udp_local
+import uv udp.send(uv.UdpSocket,uv.Endpoint,Bytes) -> Source<uv.SendEvent> = udp_send
+import uv fs.open(String,uv.OpenMode) -> Source<uv.OpenEvent> = fs_open
+import uv fs.stdout() -> uv.File = fs_stdout
+import uv fs.read(uv.File,Int) -> Source<uv.FileReadEvent> = fs_read
+import uv fs.write_all(uv.File,Bytes) -> Source<uv.FileWriteEvent> = fs_write_all
+import uv fs.close(uv.File) -> Source<uv.FileCloseEvent> = fs_close
+import uv process.spawn(String,List<String>) -> uv.Child = process_spawn
+import uv process.kill(uv.Child,String) -> Unit = process_kill
+import uv process.stdout(uv.Child) -> uv.ReadStream = process_stdout
+import uv process.stderr(uv.Child) -> uv.ReadStream = process_stderr
+import uv process.end_input(uv.Child,Bytes) -> Source<uv.InputEvent> = process_end_input
