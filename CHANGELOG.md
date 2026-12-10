@@ -14,6 +14,8 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 ### Runtime
 
 - An idle connection costs less: 3.5 KB of memory in the broker benchmark, down from 4.4 KB, measured with 100,000 connections on Linux. A coroutine's stacks are reserved once, at the size the verifier computes from its call graph, unless it recurses, and never grow; a parked task keeps only what it can use. A small map or set grows to 1, 2, 4 and then 8 entries instead of 12 at once. An event queue is 40 bytes instead of 56 and gives its buffer back when it empties. A task holds its two event queues itself, and the trap records it rarely needs behind pointers.
+- The collector no longer stops the program for a whole collection. In the broker benchmark it used to stop for 31 ms with 10,000 connections open. Now it marks and sweeps a slice at a time between scheduler turns, each slice at most about a millisecond, and stops only to trace again the tasks that ran while it marked: 36 µs with 100,000 connections open. New objects are marked as they are made, and a reference stored into a map, a set, a source's queue or a handle is marked if marking might have passed it by. Marking does more in each slice the faster the program allocates, and marks large maps and lists 64 entries at a time. Pinned objects have their own list, so finding them no longer walks the heap.
+- `UVSTACK_GC_TRACE=1` prints how long each collection took, in how many slices, and its longest slice and pause, to standard error. Under `UVSTACK_GC_STRESS=1` a collection marks one object per turn and checks, between turns and when marking ends, that nothing marking has traced refers to anything it has not marked.
 
 ### Compiler
 

@@ -32,41 +32,55 @@ Measured 2026-12-09 on an AMD Ryzen AI 9 HX 370 (24 threads) running Linux 7.0, 
 | | UVStack | Go | Node |
 |---|---|---|---|
 | Memory before the first connection | 1.7 MB | 5.1 MB | 60 MB |
-| Memory with all connections idle | 339 MB | 982 MB | 300 MB |
-| Per idle connection | 3.5 KB | 10.0 KB | 2.5 KB |
-| Fanout to 1,000 subscribers, median / max | 6.0 / 8.1 ms | 5.5 / 9.0 ms | 6.2 / 10.2 ms |
-| Churn cycles in 20 s | 803,000 | 934,000 | 815,000 |
-| CPU-seconds used during churn | 8.9 | 26.6 | 10.5 |
-| Memory after churn | 514 MB | 1,613 MB | 346 MB |
+| Memory with all connections idle | 335 MB | 982 MB | 299 MB |
+| Per idle connection | 3.4 KB | 10.0 KB | 2.4 KB |
+| Fanout to 1,000 subscribers, median / max | 7.9 / 8.7 ms | 5.5 / 7.4 ms | 6.1 / 10.5 ms |
+| Churn cycles in 20 s | 654,000 | 959,000 | 672,000 |
+| CPU-seconds used during churn | 6.7 | 27.3 | 10.9 |
+| Memory after churn | 514 MB | 1,621 MB | 799 MB |
+
+UVStack's fanout median was 5.9 to 6.3 ms in four other runs the same day.
 
 ### 10,000 connections
 
 | | UVStack | Go | Node |
 |---|---|---|---|
-| Memory with all connections idle | 36 MB | 105 MB | 104 MB |
-| Per idle connection | 3.5 KB | 10.3 KB | 4.5 KB |
-| Fanout to 100 subscribers, median | 0.53 ms | 0.52 ms | 0.79 ms |
-| Churn cycles in 20 s | 558,000 | 1,306,000 | 1,058,000 |
-| CPU-seconds used during churn | 5.8 | 34.6 | 13.4 |
-| Memory: before churn, then its highest | 37 → 57 MB | 105 → 184 MB | 106 → 135 MB |
+| Memory with all connections idle | 35 MB | 106 MB | 104 MB |
+| Per idle connection | 3.4 KB | 10.3 KB | 4.5 KB |
+| Fanout to 100 subscribers, median | 0.53 ms | 0.53 ms | 0.64 ms |
+| Churn cycles in 20 s | 507,000 | 1,252,000 | 735,000 |
+| CPU-seconds used during churn | 5.3 | 33.2 | 9.8 |
+| Memory: before churn, then its highest | 36 → 55 MB | 106 → 183 MB | 106 → 130 MB |
 
 The first runs, before the VM's per-connection allocations were cut, measured UVStack at 4.4 KB per idle connection and 430 MB for 100,000 connections. See [What this shows](#what-this-shows).
 
+### UVStack's collector
+
+The longest time the broker spent in its collector at once, from `UVSTACK_GC_TRACE=1` over the same three phases with 10 seconds of churn:
+
+| | 10,000 connections | 100,000 connections |
+|---|---|---|
+| Before: a whole collection, the world stopped | 31 ms | not measured |
+| With pinned objects listed and the sweep between turns, marking still stopping the world | 10 ms | 76 ms |
+| Now: the longest slice of marking | 0.67 ms | 1.1 ms |
+| Now: the pause that ends marking | 6 µs | 36 µs |
+
 ### What you need to run each
 
-- **UVStack:** one static executable of 980,957 bytes, which is the runtime plus 2,654 bytes of bytecode.
+- **UVStack:** one static executable of 988,253 bytes, which is the runtime plus 2,654 bytes of bytecode.
 - **Go:** a 3.4 MB executable.
 - **Node:** a 27 KB launcher and 129 MB of shared libraries, as Ubuntu packages Node 22, plus the script.
 
 ## What this shows
 
-- **Memory per connection is in Node's range, a little above it at scale.** UVStack uses about a third of Go's memory per connection, and is far smaller at rest and on disk. At 10,000 connections it uses the least of the three; at 100,000, Node packs connections tighter, 2.5 KB to 3.5 KB. The first measurement, 4.4 KB, led to cuts in what the VM allocates for each connection, found by counting `malloc` blocks by call site:
+- **Memory per connection is in Node's range, a little above it at scale.** UVStack uses about a third of Go's memory per connection, and is far smaller at rest and on disk. At 10,000 connections it uses the least of the three; at 100,000, Node packs connections tighter, 2.4 KB to 3.4 KB. The first measurement, 4.4 KB, led to cuts in what the VM allocates for each connection, found by counting `malloc` blocks by call site:
   - a coroutine's stack is reserved once, at the size the verifier computes for its call graph, instead of doubling as it grows;
   - a small map or set grows one entry at a time, up to 8, instead of making room for 12 at once;
   - an event queue gives its buffer back when it empties, and is 40 bytes instead of 56;
   - a task keeps its two event queues inside itself, and its rarely used trap records behind pointers.
 
-  What remains is about 2.2 KB of `malloc`, of which the libuv socket is 250 bytes and the task 264. The rest of the 3.5 KB is garbage waiting for the next collection, since the collector lets the heap grow to twice what is live.
+  What remains is about 2.2 KB of `malloc`, of which the libuv socket is 250 bytes and the task 264. The rest of the 3.4 KB is garbage waiting for the next collection, since the collector lets the heap grow to twice what is live.
 - **Fanout costs the same in all three.** With one subscriber per connection and writes that aren't awaited, the work is in the kernel.
-- **The collector's pauses limit churn.** At 10,000 connections UVStack churns the fewest connections, yet uses the least CPU per cycle: about 96,000 cycles per CPU-second, against 79,000 for Node and 38,000 for Go. Its collector stops the world and visits every live object. Before the allocation cuts, a VM instrumented to time its collections (not committed) showed 14 to 27 ms pauses with 10,000 connections open, walking up to 234,000 objects. During a pause, the clients overflow the kernel's accept queue, so their connection attempts are retried a second later, and the broker sits idle in the meantime. With only 100 idle connections, UVStack churned faster than Node: 583,000 cycles against 425,000 in 10 seconds.
+- **The collector no longer stops the broker.** It used to stop the world for a whole collection: 31 ms with 10,000 connections open, of which 12 went on walking every object to find the few that native code had pinned, 4.5 on marking and 11 to 14 on sweeping. While it stopped, clients overflowed the kernel's accept queue, so their connection attempts were retried a second later. Now pinned objects have their own list, and marking and sweeping run a slice at a time between turns. Marking does more in each slice the faster the program allocates, so that a collection ends before the program has allocated a heap's worth more, and a slice stops after half a millisecond once it has done that much. Large maps are marked 64 entries at a time. The one pause left traces again the tasks that ran while marking was under way.
+- **Churn is on par with Node at 100,000 connections, on less CPU, but not yet at 10,000.** At 100,000 connections UVStack churned as many connections as Node on 60% of its CPU. At 10,000 it churns the fewest, though at about 96,000 cycles per CPU-second, against 75,000 for Node and 38,000 for Go, it does the least work for each. It is busy only a quarter of the time, so something other than its CPU or its collector holds it back, and that is not yet found. With only 100 idle connections, before these changes, it churned faster than Node: 583,000 cycles against 425,000 in 10 seconds.
 - **No leak under churn.** In a 60-second churn with 10,000 connections idle, the UVStack broker's memory rose to 75 MB in the first five seconds and then stayed within 0.5 MB of that. Memory after churn is the heap's high-water mark, which the allocator keeps.

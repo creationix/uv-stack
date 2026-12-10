@@ -49,10 +49,10 @@ after(() => { for (const c of children) c.kill('SIGKILL'); });
 const lines = (text) => { const l = text.split('\n'); l.pop(); return l; };
 
 /** Start a program; returns { stop, out, err, done } with captured output lines. */
-export function start(source, { args = [] } = {}) {
+export function start(source, { args = [], env = {} } = {}) {
   const out = [], err = [];
   let stdout = '', stderr = '';
-  const child = spawn(VM_PATH, [tempFile(build(source)), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(VM_PATH, [tempFile(build(source)), ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } });
   child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; out.splice(0, out.length, ...lines(stdout)); });
   child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; err.splice(0, err.length, ...lines(stderr)); });
   children.add(child);

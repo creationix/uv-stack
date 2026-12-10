@@ -248,9 +248,13 @@ fn run(loop: *uv.uv_loop_t, bytes: []const u8, name: []const u8, argv: []const [
     var env_buf: [8]u8 = undefined;
     var env_len: usize = env_buf.len;
     const stress = uv.uv_os_getenv("UVSTACK_GC_STRESS", &env_buf, &env_len) == 0 and env_len > 0 and env_buf[0] != '0';
+    // UVSTACK_GC_TRACE=1 prints how long each collection's phases took, to standard error.
+    env_len = env_buf.len;
+    const trace = uv.uv_os_getenv("UVSTACK_GC_TRACE", &env_buf, &env_len) == 0 and env_len > 0 and env_buf[0] != '0';
 
     const rt = util.create(vm.Runtime);
     rt.init(&program, loop, guest_args, stress);
+    rt.gc_trace = trace;
     rt.program_name = name;
     if (mode == .codec) return codec(rt, &store, guest_args);
 

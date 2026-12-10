@@ -19,6 +19,10 @@ pub const ObjKind = enum(u8) { blob, array, variant, map, source };
 pub const Obj = struct {
     kind: ObjKind,
     marked: bool = false,
+    /// On the heap's pinned list, which holds each object at most once.
+    listed: bool = false,
+    /// Visited by the stress check that marking missed nothing.
+    seen: bool = false,
     /// Nonzero while native code (an in-flight request) refers to the object.
     pins: u32 = 0,
     next: ?*Obj = null,
@@ -107,6 +111,15 @@ comptime {
 /// the short-lived values a guest produces.
 pub const Heap = struct {
     head: ?*Obj = null,
+    /// Every object pinned since the last collection, so finding the roots
+    /// native code holds needs no walk over the whole heap.
+    pinned: util.Vec(*Obj) = .{},
+    /// Objects marked but not yet traced, while a collection marks.
+    gray: util.Vec(*Obj) = .{},
+    /// How a new object starts: unmarked, or while a collection marks,
+    /// marked and queued for tracing, since what it holds may be on no
+    /// stack by the time marking ends; once marking is done, marked.
+    color: enum { white, gray, black } = .white,
     /// Bytes allocated since the last collection.
     recent: usize = 0,
     live: usize = 0,
@@ -151,13 +164,41 @@ pub const Heap = struct {
 
     /// Add an object allocated elsewhere (sources, tasks, handles, maps) to the collector's list.
     pub fn track(h: *Heap, obj: *Obj, size: usize) void {
-        obj.next = h.head;
-        h.head = obj;
+        h.adopt(obj);
         h.recent += size;
     }
-    fn link(h: *Heap, obj: *Obj) void {
+    /// Keep `obj` alive while native code refers to it; `unpin` releases it.
+    pub fn pin(h: *Heap, obj: *Obj) void {
+        h.shade(obj);
+        obj.pins += 1;
+        if (obj.listed) return;
+        obj.listed = true;
+        h.pinned.push(obj);
+    }
+    /// The write barrier: call it with a reference stored where marking may
+    /// already have looked, in an existing map, source or handle. While a
+    /// collection marks, the object is queued so marking cannot miss it.
+    pub fn shade(h: *Heap, obj: *Obj) void {
+        if (h.color != .gray or obj.marked) return;
+        obj.marked = true;
+        h.gray.push(obj);
+    }
+    /// Put `obj` back on the list of objects, as the sweep does with a survivor.
+    pub fn link(h: *Heap, obj: *Obj) void {
         obj.next = h.head;
         h.head = obj;
+    }
+    /// Add a new object to the list, colored for the collection under way.
+    fn adopt(h: *Heap, obj: *Obj) void {
+        h.link(obj);
+        switch (h.color) {
+            .white => {},
+            .gray => {
+                obj.marked = true;
+                h.gray.push(obj);
+            },
+            .black => obj.marked = true,
+        }
     }
 
     pub fn blobSize(len: usize) usize {
@@ -174,7 +215,7 @@ pub const Heap = struct {
     pub fn newBlob(h: *Heap, len: usize) *Blob {
         const b: *Blob = @ptrCast(@alignCast(h.alloc(blobSize(len))));
         b.* = .{ .obj = .{ .kind = .blob }, .len = len };
-        h.link(&b.obj);
+        h.adopt(&b.obj);
         return b;
     }
     pub fn bytes(h: *Heap, data: []const u8) Value {
@@ -186,7 +227,7 @@ pub const Heap = struct {
     pub fn newArray(h: *Heap, len: usize, mask: u64) *Array {
         const a: *Array = @ptrCast(@alignCast(h.alloc(arraySize(len))));
         a.* = .{ .obj = .{ .kind = .array }, .len = len, .mask = mask };
-        h.link(&a.obj);
+        h.adopt(&a.obj);
         return a;
     }
     pub fn array(h: *Heap, items: []const Value, mask: u64) Value {
@@ -214,9 +255,9 @@ pub const Heap = struct {
         }
         const v: *Variant = @ptrCast(@alignCast(h.alloc(variantSize(len))));
         v.* = .{ .obj = .{ .kind = .variant }, .tag = tag, .len = @intCast(len), .mask = 0 };
-        h.link(&v.obj);
+        h.adopt(&v.obj);
         if (shareable) {
-            v.obj.pins = 1;
+            h.pin(&v.obj);
             h.nullary[tag] = v;
         }
         return v;

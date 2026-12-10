@@ -51,8 +51,8 @@ fn range(rt: *Runtime, v: i64, max: i64, what: []const u8) Trap!u32 {
     if (v < 0 or v > max) return invalid(rt, "{s} {d} is out of range", .{ what, v });
     return @intCast(v);
 }
-fn pin(obj: *Obj) void {
-    obj.pins += 1;
+fn pin(rt: *Runtime, obj: *Obj) void {
+    rt.heap.pin(obj);
 }
 fn unpin(obj: *Obj) void {
     obj.pins -= 1;
@@ -87,7 +87,7 @@ pub fn writeLine(fd: c_int, text: []const u8) void {
 /// A pinned one-shot request source with `kinds` event kinds.
 fn request(rt: *Runtime, kinds: usize) *Source {
     const src = rt.newSource(kinds, true);
-    pin(&src.obj);
+    pin(rt, &src.obj);
     rt.hold();
     return src;
 }
@@ -264,6 +264,7 @@ pub const Handle = struct {
     pub fn close(h: *Handle) void {
         if (h.closed) return;
         h.closed = true;
+        h.rt.heap.shade(&h.src.obj); // a closed handle is a root until released
         h.rt.dispose(&h.src);
         if (!h.released) {
             h.close_held = true; // keep the run alive until native release
@@ -338,6 +339,7 @@ pub const Handle = struct {
         h.release_error = err;
         for (h.observers.slice()) |src| h.notify(src);
         h.observers.clear();
+        if (h.rt.handle_cursor == h) h.rt.handle_cursor = h.next;
         if (h.prev) |p| p.next = h.next else h.rt.handles = h.next;
         if (h.next) |n| n.prev = h.prev;
         if (h.close_held) h.rt.release();
@@ -450,6 +452,7 @@ pub const Handle = struct {
         if (s.terminal != null) return;
         s.terminal = kind;
         s.terminal_val = payload;
+        if (payload) |v| h.rt.heap.shade(v.obj);
         if (s.credit) {
             s.credit = false;
             h.rt.publish(reads, kind, payload);
@@ -470,7 +473,7 @@ pub const Handle = struct {
         }
         const w = util.create(WriteReq);
         w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = requestOn(h, 2), .blob = bytes.obj };
-        pin(bytes.obj); // the buffer stays live until the write completes
+        pin(rt, bytes.obj); // the buffer stays live until the write completes
         w.req.data = w;
         var buf = bufOf(bytes.blob());
         const src = w.src;
@@ -583,7 +586,7 @@ pub const Handle = struct {
         try toSockaddr(rt, to, &addr);
         const s = util.create(SendReq);
         s.* = .{ .req = undefined, .rt = rt, .src = requestOn(h, 2), .blob = bytes.obj };
-        pin(bytes.obj);
+        pin(rt, bytes.obj);
         s.req.data = s;
         var buf = bufOf(bytes.blob());
         const src = s.src;
@@ -608,7 +611,7 @@ pub const Handle = struct {
     fn submit(h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, read_len: usize) void {
         const op = util.create(FileOp);
         op.* = .{ .req = undefined, .h = h, .kind = kind, .src = src, .blob = blob };
-        if (blob) |b| pin(b);
+        if (blob) |b| pin(h.rt, b);
         if (kind == .read or kind == .stream_read) op.buf = util.alloc(u8, read_len);
         const file = &h.impl.file;
         file.queue.push(op);
@@ -722,6 +725,7 @@ pub const Handle = struct {
         if (kind != K.stream_data) {
             f.terminal = kind;
             f.terminal_val = payload;
+            if (payload) |v| rt.heap.shade(v.obj);
             rt.spend(reads, &.{ K.stream_data, if (kind == K.stream_eof) K.stream_error else K.stream_eof });
         }
         rt.release();
@@ -809,7 +813,7 @@ pub const Handle = struct {
         c.input_ended = true;
         const w = util.create(WriteReq);
         w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = requestOn(h, 2), .blob = bytes.obj, .child = h };
-        pin(bytes.obj);
+        pin(rt, bytes.obj);
         w.req.data = w;
         w.shutdown.data = w;
         const src = w.src;
@@ -1027,6 +1031,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             const h = Handle.of(a[0]);
             try h.use();
             h.closed = true; // consume access; the close is observed on its own request
+            rt.heap.shade(&h.src.obj);
             h.close_held = true;
             rt.hold();
             const src = requestOn(h, 2);
