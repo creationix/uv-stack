@@ -2,17 +2,21 @@
 // server.mjs). It measures the broker's resident memory from outside, so
 // the same numbers mean the same thing for each.
 //
-//	go run loadgen.go -pid PID [-addr 127.0.0.1:9000] [-conns 10000] [-topics 100] [-rounds 50] [-churn 30s]
+//		go run loadgen.go -pid PID [-addr 127.0.0.1:9000] [-conns 10000] [-topics 100] [-rounds 50] [-churn 30s]
 //
-// 1. idle:   open -conns connections; each subscribes to one of -topics topics
-//            and pings, and is counted once its pong arrives. Then wait, and
-//            measure memory per connection over the baseline.
-// 2. fanout: publish one message at a time to each topic in turn, from a
-//            connection that subscribes to nothing, and time until the last
-//            subscriber has it.
-// 3. churn:  for -churn, connect, subscribe, and reset the connection without
-//            reading, -churn-parallel at a time, while the idle connections
-//            stay open. Memory is sampled each second.
+//	 1. idle:   open -conns connections; each subscribes to one of -topics topics
+//	    and pings, and is counted once its pong arrives. Then wait, and
+//	    measure memory per connection over the baseline.
+//	 2. fanout: publish one message at a time to each topic in turn, from a
+//	    connection that subscribes to nothing, and time until the last
+//	    subscriber has it.
+//	 3. churn:  for -churn, connect, subscribe and ping, wait for the pong, then
+//	    reset the connection, -churn-parallel at a time, while the idle
+//	    connections stay open. Memory is sampled each second. Waiting
+//	    for the pong keeps at most -churn-parallel connections queued:
+//	    without it, clients outran any broker's accepts, overflowed
+//	    the kernel's listen queue and spent most of the run in one-
+//	    second SYN retries, which hid the brokers' own speed.
 //
 // Past 20,000 connections each block of 20,000 binds its own loopback source
 // address (127.0.0.2, 127.0.0.3, ...), which Linux serves without setup.
@@ -97,8 +101,11 @@ func cpuSeconds() float64 {
 	return float64(user+system) / 100 // USER_HZ
 }
 
-func dial(i int, source string) (net.Conn, error) {
-	d := net.Dialer{Timeout: 10 * time.Second}
+func dial(i int) (net.Conn, error) { return dialWithin(i, 10*time.Second) }
+
+// dialWithin gives up on a handshake after `timeout`.
+func dialWithin(i int, timeout time.Duration) (net.Conn, error) {
+	d := net.Dialer{Timeout: timeout}
 	if runtime.GOOS == "linux" {
 		// IP_BIND_ADDRESS_NO_PORT: a socket bound to a source address takes its
 		// port at connect, per destination, rather than reserving one at bind
@@ -107,9 +114,7 @@ func dial(i int, source string) (net.Conn, error) {
 			return c.Control(func(fd uintptr) { syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, 24, 1) })
 		}
 	}
-	if source != "" {
-		d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(source)}
-	} else if i >= 20000 {
+	if i >= 20000 {
 		d.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 0, byte(i/20000/250), byte(1+i/20000%250))}
 	}
 	return d.Dial("tcp", *addr)
@@ -117,10 +122,10 @@ func dial(i int, source string) (net.Conn, error) {
 
 // A fanout round: how many subscribers have its message, and when the last did.
 type round struct {
-	want  int64
-	got   atomic.Int64
-	sent  time.Time
-	done  chan time.Duration
+	want int64
+	got  atomic.Int64
+	sent time.Time
+	done chan time.Duration
 }
 
 var (
@@ -178,6 +183,10 @@ type result struct {
 	FanoutMaxMs     float64 `json:"fanout_max_ms"`
 	AfterFanoutKB   int     `json:"after_fanout_kb"`
 	ChurnCycles     int64   `json:"churn_cycles"`
+	ChurnFailed     int64   `json:"churn_failed"`
+	ChurnRedialed   int64   `json:"churn_redialed"`
+	ChurnMedianMs   float64 `json:"churn_median_ms"`
+	ChurnP99Ms      float64 `json:"churn_p99_ms"`
 	ChurnCPUSeconds float64 `json:"churn_cpu_seconds"`
 	ChurnStartKB    int     `json:"churn_start_kb"`
 	ChurnMaxKB      int     `json:"churn_max_kb"`
@@ -206,7 +215,7 @@ func main() {
 		go func(i int) {
 			defer wg.Done()
 			defer func() { <-gate }()
-			conn, err := dial(i, "")
+			conn, err := dial(i)
 			if err != nil {
 				if failed.Add(1) == 1 {
 					fmt.Fprintln(os.Stderr, "loadgen: connect:", err)
@@ -235,7 +244,7 @@ func main() {
 	fmt.Printf("idle       %8d KiB  %d connections in %.1fs, %d bytes each\n", res.IdleKB, *conns, res.ConnectSeconds, res.BytesPerConn)
 
 	// 2. fanout
-	pub, err := dial(0, "")
+	pub, err := dial(0)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "loadgen: publisher:", err)
 		os.Exit(1)
@@ -279,25 +288,40 @@ func main() {
 	cpu0 := cpuSeconds()
 	res.ChurnMaxKB = res.ChurnStartKB
 	stop := time.Now().Add(*churn)
-	var cycles atomic.Int64
+	var cycles, churnFailed, redialed atomic.Int64
 	var cw sync.WaitGroup
+	times := make([][]time.Duration, *parallel)
 	for w := 0; w < *parallel; w++ {
 		cw.Add(1)
 		go func(w int) {
 			defer cw.Done()
-			source := ""
-			if strings.HasPrefix(*addr, "127.") && os.Getenv("LOADGEN_CHURN_SOURCES") != "" {
-				source = fmt.Sprintf("127.0.%d.%d", 200+w/250, 1+w%250)
-			}
+			var pong [16]byte
 			for time.Now().Before(stop) {
-				conn, err := dial(0, source)
+				began := time.Now()
+				// A handshake on loopback takes microseconds. One that takes
+				// 100 ms lost its SYN, which the kernel would resend only
+				// after a second; dial again on a fresh port instead.
+				conn, err := dialWithin(0, 100*time.Millisecond)
 				if err != nil {
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						redialed.Add(1)
+						continue
+					}
+					churnFailed.Add(1)
 					time.Sleep(10 * time.Millisecond)
 					continue
 				}
-				conn.Write(subscribe("churn"))
+				conn.Write(append(subscribe("churn"), ping...))
+				conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				// The pong is the only frame a fresh connection gets: two bytes, length and tag.
+				_, err = io.ReadFull(conn, pong[:len(ping)])
 				conn.(*net.TCPConn).SetLinger(0)
 				conn.Close()
+				if err != nil {
+					churnFailed.Add(1)
+					continue
+				}
+				times[w] = append(times[w], time.Since(began))
 				cycles.Add(1)
 			}
 		}(w)
@@ -310,14 +334,25 @@ func main() {
 	}
 	cw.Wait()
 	res.ChurnCycles = cycles.Load()
+	res.ChurnFailed = churnFailed.Load()
+	res.ChurnRedialed = redialed.Load()
+	var all []time.Duration
+	for _, t := range times {
+		all = append(all, t...)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
+	if len(all) > 0 {
+		res.ChurnMedianMs = float64(all[len(all)/2].Microseconds()) / 1000
+		res.ChurnP99Ms = float64(all[len(all)*99/100].Microseconds()) / 1000
+	}
 	if cpu0 >= 0 {
 		res.ChurnCPUSeconds = cpuSeconds() - cpu0
 	}
 	res.ChurnEndKB = rssKB()
 	time.Sleep(3 * time.Second)
 	res.SettledKB = rssKB()
-	fmt.Printf("churn      %8d KiB  %d connect-subscribe-reset cycles on %.1f CPU-seconds; start %d, max %d, settled %d KiB\n",
-		res.ChurnEndKB, res.ChurnCycles, res.ChurnCPUSeconds, res.ChurnStartKB, res.ChurnMaxKB, res.SettledKB)
+	fmt.Printf("churn      %8d KiB  %d connect-subscribe-pong-reset cycles on %.1f CPU-seconds, %d failed, %d handshakes redialed; each median %.2f ms, p99 %.2f ms; start %d, max %d, settled %d KiB\n",
+		res.ChurnEndKB, res.ChurnCycles, res.ChurnCPUSeconds, res.ChurnFailed, res.ChurnRedialed, res.ChurnMedianMs, res.ChurnP99Ms, res.ChurnStartKB, res.ChurnMaxKB, res.SettledKB)
 
 	// Reset rather than close, so no port is left in TIME_WAIT for the next run.
 	for _, c := range append(open, pub) {

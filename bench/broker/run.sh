@@ -23,7 +23,7 @@ for kind in uvstack go node; do
   server=$!
   sleep 1
   echo "== $kind"
-  LOADGEN_CHURN_SOURCES=1 "$work/loadgen" -pid $server -addr 127.0.0.1:$port -conns "$CONNS" -topics "$TOPICS" -churn "$CHURN" -label $kind | tee "$work/$kind.out" | grep -v '^{'
+  "$work/loadgen" -pid $server -addr 127.0.0.1:$port -conns "$CONNS" -topics "$TOPICS" -churn "$CHURN" -label $kind | tee "$work/$kind.out" | grep -v '^{'
   kill $server; wait $server 2>/dev/null || true
   port=$((port + 1))
   sleep 2

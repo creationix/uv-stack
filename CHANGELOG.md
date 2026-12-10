@@ -9,7 +9,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 ### Examples
 
-- `examples/broker.uvs`: the publish/subscribe protocol over TCP, with one task per connection, length-prefixed frames, and subscriptions shared between tasks. [`bench/broker`](/bench/broker/README.md) measures it against the same broker in Go and Node, at 10,000 and 100,000 connections: memory per idle connection, fanout time, and connection churn.
+- `examples/broker.uvs`: the publish/subscribe protocol over TCP, with one task per connection, length-prefixed frames, and subscriptions shared between tasks. [`bench/broker`](/bench/broker/README.md) measures it against the same broker in Go and Node, at 10,000 and 100,000 connections: memory per idle connection, fanout time, and connection churn, each connection waiting for its pong before it is reset, with the time of each cycle.
 
 ### Runtime
 
