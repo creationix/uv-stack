@@ -51,8 +51,8 @@ fn range(rt: *Runtime, v: i64, max: i64, what: []const u8) Trap!u32 {
     if (v < 0 or v > max) return invalid(rt, "{s} {d} is out of range", .{ what, v });
     return @intCast(v);
 }
-fn pin(obj: *Obj) void {
-    obj.pins += 1;
+fn pin(rt: *Runtime, obj: *Obj) void {
+    rt.heap.pin(obj);
 }
 fn unpin(obj: *Obj) void {
     obj.pins -= 1;
@@ -87,7 +87,7 @@ pub fn writeLine(fd: c_int, text: []const u8) void {
 /// A pinned one-shot request source with `kinds` event kinds.
 fn request(rt: *Runtime, kinds: usize) *Source {
     const src = rt.newSource(kinds, true);
-    pin(&src.obj);
+    pin(rt, &src.obj);
     rt.hold();
     return src;
 }
@@ -470,7 +470,7 @@ pub const Handle = struct {
         }
         const w = util.create(WriteReq);
         w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = requestOn(h, 2), .blob = bytes.obj };
-        pin(bytes.obj); // the buffer stays live until the write completes
+        pin(rt, bytes.obj); // the buffer stays live until the write completes
         w.req.data = w;
         var buf = bufOf(bytes.blob());
         const src = w.src;
@@ -583,7 +583,7 @@ pub const Handle = struct {
         try toSockaddr(rt, to, &addr);
         const s = util.create(SendReq);
         s.* = .{ .req = undefined, .rt = rt, .src = requestOn(h, 2), .blob = bytes.obj };
-        pin(bytes.obj);
+        pin(rt, bytes.obj);
         s.req.data = s;
         var buf = bufOf(bytes.blob());
         const src = s.src;
@@ -608,7 +608,7 @@ pub const Handle = struct {
     fn submit(h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, read_len: usize) void {
         const op = util.create(FileOp);
         op.* = .{ .req = undefined, .h = h, .kind = kind, .src = src, .blob = blob };
-        if (blob) |b| pin(b);
+        if (blob) |b| pin(h.rt, b);
         if (kind == .read or kind == .stream_read) op.buf = util.alloc(u8, read_len);
         const file = &h.impl.file;
         file.queue.push(op);
@@ -809,7 +809,7 @@ pub const Handle = struct {
         c.input_ended = true;
         const w = util.create(WriteReq);
         w.* = .{ .req = undefined, .shutdown = undefined, .rt = rt, .src = requestOn(h, 2), .blob = bytes.obj, .child = h };
-        pin(bytes.obj);
+        pin(rt, bytes.obj);
         w.req.data = w;
         w.shutdown.data = w;
         const src = w.src;

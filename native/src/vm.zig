@@ -25,6 +25,8 @@ const turn_dispatches = 256; // task dispatches per loop iteration
 const validation_fuel = 5_000_000; // instructions per refinement validation
 const call_depth = 10_000;
 const gc_step = 4 << 20;
+/// Objects swept per turn: about a tenth of a millisecond.
+const sweep_step = 2048;
 /// Collect after this many new handles (or as many as are open, if more):
 /// a dropped handle holds a descriptor, which costs far more than its bytes.
 const handle_step = 64;
@@ -309,6 +311,9 @@ pub const Runtime = struct {
     handles_new: usize = 0,
     handle_threshold: usize = handle_step,
     gc_stress: bool = false,
+    gc_trace: bool = false,
+    /// What the last collection left to sweep: its marked objects survive.
+    sweeping: ?*Obj = null,
     scratch: [65536]u8 = undefined,
 
     pub fn init(rt: *Runtime, prog: *const verify.Program, loop: *uv.uv_loop_t, args: []const []const u8, stress: bool) void {
@@ -327,7 +332,7 @@ pub const Runtime = struct {
                 .int => |n| slot.* = .{ .int = n },
                 .string, .bytes => |data| {
                     slot.* = rt.heap.bytes(data);
-                    slot.obj.pins = 1;
+                    rt.heap.pin(slot.obj);
                 },
             };
         }
@@ -445,12 +450,15 @@ pub const Runtime = struct {
 
     fn turn(rt: *Runtime) void {
         if (rt.heap.recent > rt.gc_threshold or rt.handles_new > rt.handle_threshold or rt.gc_stress) rt.collect();
+        // Under stress, sweep in small batches, so a turn's allocations meet a sweep half done.
+        rt.sweep(if (rt.gc_stress) 16 else sweep_step);
         var budget: usize = turn_dispatches;
         while (budget > 0) : (budget -= 1) {
             const task = rt.ready.shift() orelse break;
             rt.dispatch(task);
         }
         if (rt.ready.count() > 0) return; // stay scheduled
+        if (rt.sweeping != null and rt.task_count > 0) return; // and until the sweep is done
         rt.scheduled = false;
         _ = uv.uv_idle_stop(&rt.idle);
         if (rt.task_count == 0) return rt.finish();
@@ -1177,14 +1185,20 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------- GC
 
-    /// Mark-and-sweep over all heap objects. Runs only between dispatches,
-    /// when no native code holds an unpinned temporary.
+    /// Mark-and-sweep over all heap objects. Marking runs only between
+    /// dispatches, when no native code holds an unpinned temporary, and
+    /// stops the world; sweeping does not: the objects marking found
+    /// unreachable can never be reached again, so `sweep` frees them a
+    /// batch per turn, and the next collection finishes what is left first.
     ///
     /// An open handle is not a root: the program keeps it alive by reaching
     /// it, and native work by pinning a request that names it as owner. One
     /// that nothing reaches is closed, exactly as `close()` would, and kept
     /// until libuv has released it. A closed handle stays a root until then.
     pub fn collect(rt: *Runtime) void {
+        const t0 = uv.uv_hrtime();
+        rt.sweep(std.math.maxInt(usize));
+        const t1 = uv.uv_hrtime();
         var gray: util.Vec(*Obj) = .{};
         defer gray.deinit();
         var t = rt.tasks;
@@ -1193,12 +1207,22 @@ pub const Runtime = struct {
         var h = rt.handles;
         while (h) |handle| : (h = handle.next) if (handle.closed) mark(&gray, &handle.src.obj);
         for (rt.stdio) |s| if (s) |handle| mark(&gray, &handle.src.obj);
-        var o = rt.heap.head;
-        while (o) |obj| : (o = obj.next) if (obj.pins > 0) mark(&gray, obj);
-        drain(&gray);
+        // Drop what native code has since unpinned, and mark the rest.
+        const pinned = rt.heap.pinned.slice();
+        var still: usize = 0;
+        for (pinned) |obj| if (obj.pins > 0) {
+            mark(&gray, obj);
+            pinned[still] = obj;
+            still += 1;
+        } else {
+            obj.listed = false;
+        };
+        rt.heap.pinned.list.shrinkRetainingCapacity(still);
+        const t2 = uv.uv_hrtime();
+        var live = drain(&gray);
 
         // Open handles nothing reached: keep them, and what they hold, for
-        // their close, which runs after the sweep.
+        // their close, which runs after marking.
         var unreachable_handles: util.Vec(*host.Handle) = .{};
         defer unreachable_handles.deinit();
         h = rt.handles;
@@ -1206,23 +1230,16 @@ pub const Runtime = struct {
             unreachable_handles.push(handle);
             mark(&gray, &handle.src.obj);
         };
-        drain(&gray);
+        const more = drain(&gray);
+        live.objects += more.objects;
+        live.bytes += more.bytes;
+        const t3 = uv.uv_hrtime();
 
-        var live: usize = 0;
-        var link: *?*Obj = &rt.heap.head;
-        while (link.*) |obj| {
-            if (obj.marked) {
-                obj.marked = false;
-                live += sizeOf(obj);
-                link = &obj.next;
-            } else {
-                link.* = obj.next;
-                rt.freeObj(obj);
-            }
-        }
-        rt.heap.live = live;
+        rt.sweeping = rt.heap.head;
+        rt.heap.head = null;
+        rt.heap.live = live.bytes;
         rt.heap.recent = 0;
-        rt.gc_threshold = @max(gc_step, live);
+        rt.gc_threshold = @max(gc_step, live.bytes);
 
         for (unreachable_handles.slice()) |handle| handle.close();
         var open: usize = 0;
@@ -1230,41 +1247,65 @@ pub const Runtime = struct {
         while (h) |handle| : (h = handle.next) open += @intFromBool(!handle.closed);
         rt.handles_new = 0;
         rt.handle_threshold = @max(handle_step, open);
+        if (rt.gc_trace) std.debug.print("gc: live {d} objects, {d}KB | finish sweep {d}us roots {d}us mark {d}us close {d}us\n", .{
+            live.objects, live.bytes / 1024, (t1 - t0) / 1000, (t2 - t1) / 1000, (t3 - t2) / 1000, (uv.uv_hrtime() - t3) / 1000,
+        });
     }
 
-    fn drain(gray: *util.Vec(*Obj)) void {
-        while (gray.pop()) |obj| switch (obj.kind) {
-            .blob => {},
-            .array => {
-                const a: *value.Array = @fieldParentPtr("obj", obj);
-                if (a.mask != 0) for (a.items(), 0..) |v, i| if (value.refAt(a.mask, i)) mark(gray, v.obj);
-            },
-            .variant => {
-                const v: *value.Variant = @fieldParentPtr("obj", obj);
-                for (v.fields(), 0..) |f, i| if (value.refAt(v.mask, i)) mark(gray, f.obj);
-            },
-            .map => {
-                const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                if (m.key_ref or m.val_ref) for (m.entries.values()) |e| {
-                    if (m.key_ref) mark(gray, e.key.obj);
-                    if (m.val_ref) mark(gray, e.val.obj);
-                };
-            },
-            .source => {
-                const src: *Source = @fieldParentPtr("obj", obj);
-                for (src.kinds) |*k| for (k.q.items()) |ev| if (ev.payload) |v| if (!ev.scalar) mark(gray, v.obj);
-                if (src.owner) |owner| mark(gray, owner);
-                switch (src.role) {
-                    .plain => {},
-                    .task => {
-                        const task: *Task = @fieldParentPtr("src", src);
-                        if (task.awaiting) |awaited| mark(gray, &awaited.obj);
-                        traceStack(gray, &task.stack);
-                    },
-                    .handle => host.Handle.trace(@fieldParentPtr("src", src), gray),
-                }
-            },
-        };
+    /// Free up to `budget` of the objects the last collection left to
+    /// sweep. Survivors go back on the heap's list, unmarked.
+    fn sweep(rt: *Runtime, budget: usize) void {
+        var n = budget;
+        while (n > 0) : (n -= 1) {
+            const obj = rt.sweeping orelse return;
+            rt.sweeping = obj.next;
+            if (obj.marked) {
+                obj.marked = false;
+                rt.heap.link(obj);
+            } else rt.freeObj(obj);
+        }
+    }
+
+    const Live = struct { objects: usize = 0, bytes: usize = 0 };
+    fn drain(gray: *util.Vec(*Obj)) Live {
+        var live: Live = .{};
+        while (gray.pop()) |obj| {
+            live.objects += 1;
+            live.bytes += sizeOf(obj);
+            switch (obj.kind) {
+                .blob => {},
+                .array => {
+                    const a: *value.Array = @fieldParentPtr("obj", obj);
+                    if (a.mask != 0) for (a.items(), 0..) |v, i| if (value.refAt(a.mask, i)) mark(gray, v.obj);
+                },
+                .variant => {
+                    const v: *value.Variant = @fieldParentPtr("obj", obj);
+                    for (v.fields(), 0..) |f, i| if (value.refAt(v.mask, i)) mark(gray, f.obj);
+                },
+                .map => {
+                    const m: *value.MapObj = @fieldParentPtr("obj", obj);
+                    if (m.key_ref or m.val_ref) for (m.entries.values()) |e| {
+                        if (m.key_ref) mark(gray, e.key.obj);
+                        if (m.val_ref) mark(gray, e.val.obj);
+                    };
+                },
+                .source => {
+                    const src: *Source = @fieldParentPtr("obj", obj);
+                    for (src.kinds) |*k| for (k.q.items()) |ev| if (ev.payload) |v| if (!ev.scalar) mark(gray, v.obj);
+                    if (src.owner) |owner| mark(gray, owner);
+                    switch (src.role) {
+                        .plain => {},
+                        .task => {
+                            const task: *Task = @fieldParentPtr("src", src);
+                            if (task.awaiting) |awaited| mark(gray, &awaited.obj);
+                            traceStack(gray, &task.stack);
+                        },
+                        .handle => host.Handle.trace(@fieldParentPtr("src", src), gray),
+                    }
+                },
+            }
+        }
+        return live;
     }
 
     /// Every reference a task can still use is on its reference stack: each

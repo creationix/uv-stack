@@ -19,6 +19,8 @@ pub const ObjKind = enum(u8) { blob, array, variant, map, source };
 pub const Obj = struct {
     kind: ObjKind,
     marked: bool = false,
+    /// On the heap's pinned list, which holds each object at most once.
+    listed: bool = false,
     /// Nonzero while native code (an in-flight request) refers to the object.
     pins: u32 = 0,
     next: ?*Obj = null,
@@ -107,6 +109,9 @@ comptime {
 /// the short-lived values a guest produces.
 pub const Heap = struct {
     head: ?*Obj = null,
+    /// Every object pinned since the last collection, so finding the roots
+    /// native code holds needs no walk over the whole heap.
+    pinned: util.Vec(*Obj) = .{},
     /// Bytes allocated since the last collection.
     recent: usize = 0,
     live: usize = 0,
@@ -155,7 +160,14 @@ pub const Heap = struct {
         h.head = obj;
         h.recent += size;
     }
-    fn link(h: *Heap, obj: *Obj) void {
+    /// Keep `obj` alive while native code refers to it; `unpin` releases it.
+    pub fn pin(h: *Heap, obj: *Obj) void {
+        obj.pins += 1;
+        if (obj.listed) return;
+        obj.listed = true;
+        h.pinned.push(obj);
+    }
+    pub fn link(h: *Heap, obj: *Obj) void {
         obj.next = h.head;
         h.head = obj;
     }
@@ -216,7 +228,7 @@ pub const Heap = struct {
         v.* = .{ .obj = .{ .kind = .variant }, .tag = tag, .len = @intCast(len), .mask = 0 };
         h.link(&v.obj);
         if (shareable) {
-            v.obj.pins = 1;
+            h.pin(&v.obj);
             h.nullary[tag] = v;
         }
         return v;
