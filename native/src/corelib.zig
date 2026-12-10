@@ -32,6 +32,16 @@ fn key(ty: *const types.Ty, v: Value) []const u8 {
 
 /// Call a linked import. `a` holds the arguments in declaration order and
 /// is only valid during the call, so anything kept past it must be copied.
+/// Before inserting `k`: a small map grows to 1, 2, 4 and then 8 entries,
+/// where the hash map's own growth would make room for a dozen at once. A
+/// connection's set of one subscription is then one entry, not twelve.
+fn room(m: *value.MapObj, k: []const u8) void {
+    const n = m.entries.count();
+    if (n >= 8 or m.entries.getIndex(k) != null) return;
+    const want = std.math.ceilPowerOfTwoAssert(usize, n + 1);
+    if (m.entries.entries.capacity < want) m.entries.entries.setCapacity(util.gpa, want) catch util.oom();
+}
+
 pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!Value {
     const heap = &rt.heap;
     switch (imp.op) {
@@ -120,7 +130,9 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             return if (a[0].map().entries.get(key(imp.binds.get('K'), a[1]))) |e| heap.some(e.val, imp.binds.get('V').isRef()) else heap.none();
         },
         .map_set => {
-            const slot = a[0].map().entries.getOrPut(util.gpa, key(imp.binds.get('K'), a[1])) catch util.oom();
+            const k = key(imp.binds.get('K'), a[1]);
+            room(a[0].map(), k);
+            const slot = a[0].map().entries.getOrPut(util.gpa, k) catch util.oom();
             if (!slot.found_existing) slot.key_ptr.* = util.dupe(u8, slot.key_ptr.*); // the map owns its keys
             slot.value_ptr.* = .{ .key = a[1], .val = a[2] };
             return .unit;
@@ -136,7 +148,9 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             return .unit;
         },
         .set_insert => {
-            const slot = a[0].map().entries.getOrPut(util.gpa, key(imp.binds.get('T'), a[1])) catch util.oom();
+            const k = key(imp.binds.get('T'), a[1]);
+            room(a[0].map(), k);
+            const slot = a[0].map().entries.getOrPut(util.gpa, k) catch util.oom();
             if (!slot.found_existing) {
                 slot.key_ptr.* = util.dupe(u8, slot.key_ptr.*); // the set owns its keys
                 slot.value_ptr.* = .{ .key = a[1], .val = .unit };

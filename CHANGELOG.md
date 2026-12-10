@@ -11,6 +11,10 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 - `examples/broker.uvs`: the publish/subscribe protocol over TCP, with one task per connection, length-prefixed frames, and subscriptions shared between tasks. [`bench/broker`](/bench/broker/README.md) measures it against the same broker in Go and Node, at 10,000 and 100,000 connections: memory per idle connection, fanout time, and connection churn.
 
+### Runtime
+
+- An idle connection costs less: 3.5 KB of memory in the broker benchmark, down from 4.4 KB, measured with 100,000 connections on Linux. A coroutine's stacks are reserved once, at the size the verifier computes from its call graph, unless it recurses, and never grow; a parked task keeps only what it can use. A small map or set grows to 1, 2, 4 and then 8 entries instead of 12 at once. An event queue is 40 bytes instead of 56 and gives its buffer back when it empties. A task holds its two event queues itself, and the trap records it rarely needs behind pointers.
+
 ### Compiler
 
 - The compiler works out which locals each instruction may still read, as the verifier does for the collector, including a trap's path to its cleanup handler. A store nothing reads again is removed, such as a wait arm's binding of a field that is used once from the stack, and locals of the same type that are never live together share a slot. Over the examples and the UVBox applets, modules shrink from 17,120 to 16,806 bytes and 2,955 to 2,863 instructions, and the locals they declare from 330 to 209. A parked task's frames are smaller by as much: the echo task's goes from 7 slots to 3. Run times are unchanged within measurement noise. No change to the language or the bytecode.

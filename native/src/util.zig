@@ -97,6 +97,60 @@ pub fn Fifo(comptime T: type) type {
     };
 }
 
+/// A FIFO queue of at most 2^32 items in 24 bytes, for the event queues every
+/// source has one of per event kind: most are empty, and most of the rest
+/// hold one event.
+pub fn SmallFifo(comptime T: type) type {
+    return struct {
+        buf: [*]T = undefined,
+        cap: u32 = 0,
+        head: u32 = 0,
+        len: u32 = 0,
+        const Self = @This();
+
+        pub fn push(self: *Self, item: T) void {
+            if (self.head + self.len == self.cap) {
+                if (self.head > 0) {
+                    std.mem.copyForwards(T, self.buf[0..self.len], self.buf[self.head..][0..self.len]);
+                    self.head = 0;
+                }
+                if (self.len == self.cap) {
+                    const cap = @max(2, self.cap * 2);
+                    const fresh = alloc(T, cap);
+                    @memcpy(fresh[0..self.len], self.buf[0..self.len]);
+                    const len = self.len;
+                    self.deinit();
+                    self.* = .{ .buf = fresh.ptr, .cap = cap, .len = len };
+                }
+            }
+            self.buf[self.head + self.len] = item;
+            self.len += 1;
+        }
+        pub fn count(self: *const Self) usize {
+            return self.len;
+        }
+        pub fn items(self: *const Self) []T {
+            return self.buf[self.head..][0..self.len];
+        }
+        pub fn peek(self: *const Self) ?*T {
+            return if (self.len == 0) null else &self.buf[self.head];
+        }
+        pub fn shift(self: *Self) ?T {
+            if (self.len == 0) return null;
+            const item = self.buf[self.head];
+            self.head += 1;
+            self.len -= 1;
+            if (self.len == 0) self.head = 0;
+            return item;
+        }
+        /// Give the buffer back; the queue stays usable.
+        pub fn deinit(self: *Self) void {
+            if (self.cap > 0) gpa.free(self.buf[0..self.cap]);
+            self.* = .{};
+        }
+    };
+}
+
 /// Message of the most recent load or verification failure.
 pub var diag: []const u8 = "";
 
@@ -112,4 +166,33 @@ pub fn dupeZ(allocator: std.mem.Allocator, s: []const u8) [:0]u8 {
     const out = allocator.allocSentinel(u8, s.len, 0) catch oom();
     @memcpy(out, s);
     return out;
+}
+
+test "SmallFifo keeps order through growth, wrapping and draining" {
+    var q: SmallFifo(u32) = .{};
+    defer q.deinit();
+    var next_in: u32 = 0;
+    var next_out: u32 = 0;
+    // Interleave pushes and shifts so the head moves, the buffer compacts,
+    // and it grows while holding items.
+    for (0..50) |round| {
+        for (0..round % 7 + 1) |_| {
+            q.push(next_in);
+            next_in += 1;
+        }
+        for (0..round % 5) |_| if (q.shift()) |v| {
+            try std.testing.expectEqual(next_out, v);
+            next_out += 1;
+        };
+        try std.testing.expectEqual(next_in - next_out, @as(u32, @intCast(q.count())));
+        if (q.peek()) |head| try std.testing.expectEqual(next_out, head.*);
+    }
+    while (q.shift()) |v| {
+        try std.testing.expectEqual(next_out, v);
+        next_out += 1;
+    }
+    try std.testing.expectEqual(next_in, next_out);
+    q.deinit();
+    q.push(7);
+    try std.testing.expectEqual(@as(?u32, 7), q.shift());
 }

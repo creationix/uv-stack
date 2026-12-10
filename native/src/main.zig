@@ -287,4 +287,5 @@ fn run(loop: *uv.uv_loop_t, bytes: []const u8, name: []const u8, argv: []const [
 
 test {
     _ = module;
+    _ = util;
 }

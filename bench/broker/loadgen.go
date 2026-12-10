@@ -47,6 +47,8 @@ var (
 	churn    = flag.Duration("churn", 30*time.Second, "how long to churn connections")
 	parallel = flag.Int("churn-parallel", 50, "churning connections at a time")
 	label    = flag.String("label", "", "name for the result line")
+	dialing  = flag.Int("connect-parallel", 256, "connections being opened at a time")
+	hold     = flag.Duration("hold", 0, "keep the idle connections open this long before churning, to inspect the broker")
 )
 
 func frame(packet []byte) []byte {
@@ -196,7 +198,7 @@ func main() {
 	start := time.Now()
 	open := make([]net.Conn, *conns)
 	var wg sync.WaitGroup
-	gate := make(chan struct{}, 256)
+	gate := make(chan struct{}, *dialing)
 	var failed atomic.Int64
 	for i := range open {
 		wg.Add(1)
@@ -269,6 +271,8 @@ func main() {
 	res.AfterFanoutKB = rssKB()
 	fmt.Printf("fanout     %8d KiB  %d rounds to %d subscribers each: median %.2f ms, max %.2f ms\n",
 		res.AfterFanoutKB, *rounds, *conns / *topics, res.FanoutMedianMs, res.FanoutMaxMs)
+
+	time.Sleep(*hold)
 
 	// 3. churn
 	res.ChurnStartKB = rssKB()
