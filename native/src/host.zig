@@ -264,6 +264,7 @@ pub const Handle = struct {
     pub fn close(h: *Handle) void {
         if (h.closed) return;
         h.closed = true;
+        h.rt.heap.shade(&h.src.obj); // a closed handle is a root until released
         h.rt.dispose(&h.src);
         if (!h.released) {
             h.close_held = true; // keep the run alive until native release
@@ -338,6 +339,7 @@ pub const Handle = struct {
         h.release_error = err;
         for (h.observers.slice()) |src| h.notify(src);
         h.observers.clear();
+        if (h.rt.handle_cursor == h) h.rt.handle_cursor = h.next;
         if (h.prev) |p| p.next = h.next else h.rt.handles = h.next;
         if (h.next) |n| n.prev = h.prev;
         if (h.close_held) h.rt.release();
@@ -450,6 +452,7 @@ pub const Handle = struct {
         if (s.terminal != null) return;
         s.terminal = kind;
         s.terminal_val = payload;
+        if (payload) |v| h.rt.heap.shade(v.obj);
         if (s.credit) {
             s.credit = false;
             h.rt.publish(reads, kind, payload);
@@ -722,6 +725,7 @@ pub const Handle = struct {
         if (kind != K.stream_data) {
             f.terminal = kind;
             f.terminal_val = payload;
+            if (payload) |v| rt.heap.shade(v.obj);
             rt.spend(reads, &.{ K.stream_data, if (kind == K.stream_eof) K.stream_error else K.stream_eof });
         }
         rt.release();
@@ -1027,6 +1031,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             const h = Handle.of(a[0]);
             try h.use();
             h.closed = true; // consume access; the close is observed on its own request
+            rt.heap.shade(&h.src.obj);
             h.close_held = true;
             rt.hold();
             const src = requestOn(h, 2);

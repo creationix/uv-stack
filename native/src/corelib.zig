@@ -135,12 +135,16 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             const slot = a[0].map().entries.getOrPut(util.gpa, k) catch util.oom();
             if (!slot.found_existing) slot.key_ptr.* = util.dupe(u8, slot.key_ptr.*); // the map owns its keys
             slot.value_ptr.* = .{ .key = a[1], .val = a[2] };
+            const m = a[0].map();
+            if (m.key_ref) heap.shade(a[1].obj);
+            if (m.val_ref) heap.shade(a[2].obj);
             return .unit;
         },
         .map_remove, .set_remove => {
             const k = key(if (imp.op == .map_remove) imp.binds.get('K') else imp.binds.get('T'), a[1]);
             const entries = &a[0].map().entries;
             if (entries.getIndex(k)) |i| {
+                rt.mapRemoving(a[0].map(), i);
                 const stored = entries.keys()[i];
                 entries.orderedRemoveAt(i);
                 util.gpa.free(stored);
@@ -154,6 +158,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             if (!slot.found_existing) {
                 slot.key_ptr.* = util.dupe(u8, slot.key_ptr.*); // the set owns its keys
                 slot.value_ptr.* = .{ .key = a[1], .val = .unit };
+                if (a[0].map().key_ref) heap.shade(a[1].obj);
             }
             return .unit;
         },

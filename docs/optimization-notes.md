@@ -28,6 +28,24 @@ What changed:
 * **Single-block strings and arrays, and size-class free lists.** A profile showed 45% of the `alloc`
   benchmark inside `malloc` and `free`. Small objects now come from per-size free lists that the sweep
   refills. Under `UVSTACK_GC_STRESS=1` the pools are bypassed so Valgrind still sees every object.
+* **An incremental collector.** In the broker benchmark, with 10,000 connections open, a collection
+  stopped everything for 31 ms: 12 ms walking every object to find the few pinned ones, 4.5 ms marking
+  and 11 to 14 ms sweeping. Pinned objects now have their own list, and the sweep runs a batch per turn,
+  which left 10 ms, and 76 ms with 100,000 connections. Marking then went incremental: new objects are
+  marked, the few places that store a reference into an existing object (map and set inserts, event
+  posts, a handle's fields, pins, closes) mark it, and a task that runs after marking has traced it is
+  traced again in one short pause at the end. Arrays, variants and blobs never change once filled, so
+  they need no barrier. Marking is paced by allocation, stops a slice after 0.5 ms once it has kept up,
+  and traces large maps 64 entries at a time. The longest slice is now 0.67 ms at 10,000 connections
+  and 1.1 ms at 100,000, and the pause 36 µs. Under `UVSTACK_GC_STRESS=1` two checks run: between
+  turns, nothing traced may refer to anything unmarked, except a task waiting to be traced again; and
+  when marking ends, everything reachable must be marked. To see whether the suite notices a mistake,
+  pieces were removed one at a time. A test that moves values between maps and stacks while marking is
+  under way fails without the map barrier, without the re-trace, and without the fix to a map's
+  position when it loses an entry marking has passed. Without the barrier on event posts nothing
+  fails: a payload is either made as it is posted, so already marked, or a finished task's result,
+  and a task that ran is traced again. That barrier stays for payloads that may come later. The
+  barriers on a handle's close, its final read result and pins were not tried this way.
 * **Shared payload-free variants.** `None` and plain enum cases with small tags are one pinned object
   each instead of an allocation per use.
 * **No allocation on map and set lookups.** Keys are serialized into a scratch buffer and copied only on

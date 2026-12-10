@@ -98,10 +98,12 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 ## Native VM notes
 
 * Values are untagged 8-byte slots. Unit, Bool, Byte and Int are inline; strings, bytes, aggregates,
-  variants, maps, sources, tasks and handles are heap objects under a mark-and-sweep collector that runs between task dispatches. Requests in flight
+  variants, maps, sources, tasks and handles are heap objects under an incremental mark-and-sweep
+  collector that marks and sweeps a slice at a time between scheduler turns. Requests in flight
   pin their source and their buffer, so a write buffer stays alive even if the guest drops it.
-  `UVSTACK_GC_STRESS=1` collects before every scheduler turn and gives each object its own block, which
-  is the mode to run under Valgrind.
+  `UVSTACK_GC_STRESS=1` keeps a collection running whenever a task is ready, marks one object per turn,
+  checks that marking has missed nothing, and gives each object its own block, which is the mode to run
+  under Valgrind. `UVSTACK_GC_TRACE=1` prints each collection's timings.
 * Each task has two stacks, one of scalars and one of references. A frame's locals begin where its
   arguments were pushed on the stack of their kind, so a call allocates nothing unless a stack grows.
   The collector scans the reference stack and never has to ask what a slot holds.

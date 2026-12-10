@@ -434,6 +434,59 @@ task main() -> Unit {
   assert.deepEqual(out, ['direct 5', 'total 42']);
 });
 
+test('the collector marks between turns without losing what the program moves', async () => {
+  // Under UVSTACK_GC_STRESS a collection marks one object per turn and
+  // checks, between turns, that nothing it traced refers to an object it
+  // has not marked. Values that predate a collection leave a map for a
+  // stack, wait there, and move on into another map, while tasks hand
+  // back results they built before waiting. The first map holds 100
+  // entries, more than marking traces at once, and loses its oldest while
+  // marking is part way through it.
+  const out = await runSource(`
+task work(n: Int) -> String {
+  let made = "item \\(n)"
+  let t = timer.start(0, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+  made
+}
+task main() -> Unit {
+  let kept = Map<Int, String>.new()
+  let moved = Map<Int, String>.new()
+  let mut i = 0
+  let mut seen = 0
+  loop {
+    if i == 300 { break }
+    kept.set(i, "value \\(i)")
+    let a = spawn work(i)
+    wait {
+      a.Done(v) => { if v == "item \\(i)" { seen = seen + 1 } }
+      a.Error(e) => log(e)
+    }
+    if i >= 100 {
+      match kept.get(i - 100) {
+        Some(v) => {
+          kept.remove(i - 100)
+          let p = timer.start(0, 0)
+          defer p.close()
+          wait { p.Tick => {} }
+          if v == "value \\(i - 100)" { seen = seen + 1 }
+          moved.set(i - 100, v)
+          if i >= 104 { moved.remove(i - 104) }
+        }
+        None => print("lost \\(i)")
+      }
+    }
+    i = i + 1
+  }
+  match moved.get(199) {
+    Some(v) => print("seen \\(seen), last \\(v)")
+    None => print("lost the last")
+  }
+}`, { env: { UVSTACK_GC_STRESS: '1' } });
+  assert.deepEqual(out, ['seen 500, last value 199']);
+});
+
 test('run outcome: failures, stalls and exhausted sources', async () => {
   const fails = async (src, code) => assert.rejects(runSource(src), (e) => e.code === code, code);
   await fails('task main() -> Unit { let z = 0; print("\\(1 / z)") }', 'DivideByZero');
