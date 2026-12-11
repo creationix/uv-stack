@@ -1,23 +1,24 @@
 <!doctype html><meta charset="utf-8">
 <title>UVStack share card</title>
-<!-- The picture shown where a page is shared. site/card.png is a 1200×630 screenshot of this page. -->
+<!-- The picture shown where a page is shared. site/card.png is a 1200×630 screenshot of this page.
+     The bottom left is kept empty: X and others lay the page's title over it. -->
 <style>
 *{box-sizing:border-box;margin:0}
 html{background:#0b0e13}
 body{width:1200px;height:630px;background:#0b0e13;color:#e3e9f0;font-family:ui-monospace,"SF Mono",Menlo,monospace;position:relative;overflow:hidden;
  background-image:linear-gradient(#141a22 1px,transparent 1px),linear-gradient(90deg,#141a22 1px,transparent 1px);background-size:40px 40px;background-position:-1px -1px}
 .c1{color:#3dd6f5}.c2{color:#fbbf24}.c4{color:#a3e635}.m{color:#7a8796}.kw{color:#f472b6}
-.brand{position:absolute;left:64px;top:52px;display:flex;align-items:center;gap:16px;font-size:32px;font-weight:650;letter-spacing:-0.02em}
+.brand{position:absolute;left:64px;top:44px;display:flex;align-items:center;gap:16px;font-size:32px;font-weight:650;letter-spacing:-0.02em}
 .brand svg{width:48px;height:48px}
-.k{position:absolute;left:64px;top:150px;font-size:17px;letter-spacing:0.1em;text-transform:uppercase;color:#7a8796;font-weight:600}
-h1{position:absolute;left:64px;top:192px;width:590px;font-size:52px;line-height:1.12;letter-spacing:-0.04em;font-weight:650}
+.k{position:absolute;left:64px;top:124px;font-size:17px;letter-spacing:0.1em;text-transform:uppercase;color:#7a8796;font-weight:600}
+h1{position:absolute;left:64px;top:154px;width:590px;font-size:52px;line-height:1.12;letter-spacing:-0.04em;font-weight:650}
 h1 em{font-style:normal;color:#3dd6f5}
-pre{position:absolute;left:668px;top:52px;width:468px;padding:24px 28px;background:#10151c;border:1px solid #34404f;border-radius:8px;font:500 23px/1.5 ui-monospace,"SF Mono",Menlo,monospace;box-shadow:0 30px 60px -30px #000}
-.scope{position:absolute;left:64px;right:64px;top:404px;height:162px;background:#10151c;border:1px solid #34404f;border-radius:8px}
+pre{position:absolute;left:668px;top:44px;width:468px;padding:24px 28px;background:#10151c;border:1px solid #34404f;border-radius:8px;font:500 23px/1.5 ui-monospace,"SF Mono",Menlo,monospace;box-shadow:0 30px 60px -30px #000}
+.scope{position:absolute;left:64px;right:64px;top:382px;height:162px;background:#10151c;border:1px solid #34404f;border-radius:8px}
 .scope svg{position:absolute;inset:0;width:100%;height:100%}
 .scope text{font:600 17px ui-monospace,"SF Mono",Menlo,monospace}
-.f{position:absolute;left:64px;right:64px;bottom:22px;display:flex;justify-content:space-between;font-size:18px;color:#b3bfcc}
-.f b{color:#e3e9f0;font-weight:600}
+.t{position:absolute;left:64px;top:338px;font-size:18px;color:#b3bfcc}
+.f{position:absolute;right:64px;bottom:30px;font-size:19px;font-weight:600;color:#e3e9f0}
 </style>
 <div class="brand"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="6" fill="#10151c" stroke="#34404f"/><path d="M5 12h7v-5h3v5h12" stroke="#3dd6f5" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/><path d="M5 23h12v-5h3v5h7" stroke="#fbbf24" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/></svg>uvstack</div>
 <p class="k">A language and bytecode for event loops</p>
@@ -42,4 +43,5 @@ print(<span class="c4">"tick \(ticks)"</span>)</pre>
 <rect x="150" y="119" width="14" height="18" rx="2" fill="#b3bfcc"/>
 <rect x="975" y="119" width="34" height="18" rx="2" fill="#fbbf24"/>
 </svg></div>
-<p class="f"><span>statically typed · verified bytecode · runs on libuv</span><b>uv-stack.revision.site</b></p>
+<p class="t">statically typed · verified bytecode · runs on libuv</p>
+<p class="f">uv-stack.revision.site</p>
