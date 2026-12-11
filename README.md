@@ -129,3 +129,7 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 * The compiler's validator-purity checks are conservative but not complete. The verifier enforces the
   bytecode rules for pure functions in every case.
 * After a dot, keywords are ordinary names, which is what lets `process.spawn(...)` parse.
+
+## License
+
+[MIT](LICENSE).
