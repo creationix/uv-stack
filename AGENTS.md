@@ -173,5 +173,7 @@ Each is one page of Markdown. Read it before the work it's about, not all of the
   `data-channels="name:1 …"` colours those sources; keep a source's colour the same in its code, trace and bytecode.
 - `site/trace.js` is the home page's animated trace of `examples/timers.uvs`; its schedule mirrors that program, so change both together.
   `site/codec.js` is the playground's codec, checked against the golden vectors.
+- `site/card.png` is the card shown where a page is shared, named in `_head.html`: a 1200×630 screenshot of `site/card.html`,
+  taken with headless Chrome (`--window-size=1200,630 --screenshot`). Change both together.
 - Main is what's deployed: after a merge to main on GitHub, `git push revision main`.
 - What isn't the site (the compiler, the VM, the tests) keeps its own build; the "no build step" rule is for what's served.
