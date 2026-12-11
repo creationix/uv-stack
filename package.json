@@ -4,6 +4,7 @@
   "description": "UVStack: a statically typed language and stack bytecode for event-driven programs on a libuv loop",
   "type": "module",
   "author": "Tim Caswell <tim@creationix.com>",
+  "license": "MIT",
   "repository": "github:creationix/uv-stack",
   "engines": {
     "node": ">=20"
