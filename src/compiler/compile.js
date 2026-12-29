@@ -76,7 +76,9 @@ class Builder {
       case 'Tuple': def = { tag: TAG.TUPLE, args: ty.items.map((t) => this.tid(t)) }; break;
       default: def = { tag: TAG_OF[ty.k], args: T.children(ty).map((t) => this.tid(t)) };
     }
-    const id = early ?? take();
+    // Numbering what this type holds can come back round to it, when it holds a type
+    // that contains itself and was reached first: then it already has its ID.
+    const id = early ?? this.sigIds.get(ty.sig) ?? take();
     this.mod.types[id - 6] = def;
     return id;
   }
@@ -232,14 +234,17 @@ class Compiler {
       })).cases;
     } else {
       if (d.base.k === 'pair' || d.base.name !== 'String' || d.base.args.length) fail('a newtype base must be String', d);
-      const pred = this.routines.get(d.pred);
-      if (!pred || pred.task || pred.params.length !== 1 || pred.params[0] !== Str || pred.ret !== Bool) {
-        fail(`newtype predicate ${d.pred} must be a fn(String) -> Bool`, d);
-      }
+      // A routine above the predicate may take this newtype, and then the predicate's own
+      // signature is not resolved yet: check it once every signature is.
+      this.whenSettled(() => {
+        const pred = this.routines.get(d.pred);
+        if (!pred || pred.task || pred.params.length !== 1 || pred.params[0] !== Str || pred.ret !== Bool) {
+          fail(`newtype predicate ${d.pred} must be a fn(String) -> Bool`, d);
+        }
+      });
       ty = T.newtype(key, d.wire, Str, d.pred);
     }
     this.whenSettled(() => {
-      if (d.wire && ty.recursive) fail(`@wire type ${name} contains itself: a recursive type has no wire schema`, d);
       if (d.wire && !T.children(ty).every(T.isWire)) fail(`@wire type ${name} has a component without a wire schema`, d);
     });
     this.userTypes.set(name, ty);

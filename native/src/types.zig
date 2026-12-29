@@ -34,7 +34,7 @@ pub const Ty = struct {
     /// yet known whether it contains itself, so it passes no check.
     open: bool = false,
     /// A record or enum that contains itself, directly or through other types.
-    /// Its values can be nested without bound, so it has no wire schema and is no key.
+    /// Its values can be nested without bound, so it is no key.
     recursive: bool = false,
 
     pub fn isPrim(self: *const Ty) bool {
@@ -102,44 +102,78 @@ pub fn hasChildWhere(ty: *const Ty, comptime pred: fn (*const Ty) bool, comptime
     return all;
 }
 
-pub fn isWire(ty: *const Ty) bool {
-    return switch (ty.kind) {
-        .unit, .boolean, .byte, .int, .string, .bytes => true,
-        .option, .result, .list, .tuple => hasChildWhere(ty, isWire, true),
-        .newtype => ty.wire,
-        .record, .enumeration => ty.wire and !ty.open and !ty.recursive and hasChildWhere(ty, isWire, true),
-        else => false,
-    };
+/// The types a walk has entered. The three questions below walk everything a type holds, and
+/// each enters a type once: a type can be reached along many paths, and one that contains itself
+/// along a cycle, so a walk that followed every path would take time exponential in the size of
+/// the type table, or never end. A type met again is skipped as if it had passed: if it did not
+/// pass the first time, the walk has already stopped.
+const Seen = struct {
+    set: std.AutoHashMapUnmanaged(*const Ty, void) = .empty,
+
+    /// True the first time `ty` is entered.
+    fn enter(s: *Seen, ty: *const Ty) bool {
+        const slot = s.set.getOrPut(util.gpa, ty) catch util.oom();
+        return !slot.found_existing;
+    }
+    fn deinit(s: *Seen) void {
+        s.set.deinit(util.gpa);
+    }
+};
+
+/// Does `pred` answer `want` for one of the types `ty` holds directly? An Option or a Result
+/// keeps its payloads in `a` and `b` and again in `cases`, which is why only an enum's are walked.
+fn anyChild(ty: *const Ty, seen: *Seen, comptime pred: fn (*const Ty, *Seen) bool, comptime want: bool) bool {
+    if (ty.a) |a| if (pred(a, seen) == want) return true;
+    if (ty.b) |b| if (pred(b, seen) == want) return true;
+    for (ty.items) |t| if (pred(t, seen) == want) return true;
+    if (ty.kind == .enumeration) for (ty.cases) |c| for (c.fields) |t| if (pred(t, seen) == want) return true;
+    return false;
 }
+
+/// True when a value of this type has a wire encoding.
+pub fn isWire(ty: *const Ty) bool {
+    var seen: Seen = .{};
+    defer seen.deinit();
+    return isWireIn(ty, &seen);
+}
+fn isWireIn(ty: *const Ty, seen: *Seen) bool {
+    switch (ty.kind) {
+        .unit, .boolean, .byte, .int, .string, .bytes => return true,
+        .newtype => return ty.wire,
+        .option, .result, .list, .tuple => {},
+        .record, .enumeration => if (!ty.wire or ty.open) return false,
+        else => return false,
+    }
+    return !seen.enter(ty) or !anyChild(ty, seen, isWireIn, false);
+}
+/// True when a value of this type can be a map or set key.
 pub fn isHashable(ty: *const Ty) bool {
-    return switch (ty.kind) {
-        .unit, .boolean, .byte, .int, .string, .bytes => true,
-        .option, .result, .tuple, .newtype => hasChildWhere(ty, isHashable, true),
-        .record, .enumeration => !ty.open and !ty.recursive and hasChildWhere(ty, isHashable, true),
-        else => false,
-    };
+    var seen: Seen = .{};
+    defer seen.deinit();
+    return isHashableIn(ty, &seen);
+}
+fn isHashableIn(ty: *const Ty, seen: *Seen) bool {
+    switch (ty.kind) {
+        .unit, .boolean, .byte, .int, .string, .bytes => return true,
+        .option, .result, .tuple, .newtype => {},
+        .record, .enumeration => if (ty.open or ty.recursive) return false,
+        else => return false,
+    }
+    return !seen.enter(ty) or !anyChild(ty, seen, isHashableIn, false);
 }
 /// True when a value of this type can hold a handle, task, source or mutable collection.
 pub fn hasRef(ty: *const Ty) bool {
-    var seen: util.Vec(*const Ty) = .{};
+    var seen: Seen = .{};
     defer seen.deinit();
     return hasRefIn(ty, &seen);
 }
-/// `seen` holds the recursive types already entered: every cycle of types passes through one.
-fn hasRefIn(ty: *const Ty, seen: *util.Vec(*const Ty)) bool {
+fn hasRefIn(ty: *const Ty, seen: *Seen) bool {
     switch (ty.kind) {
+        .unit, .boolean, .byte, .int, .string, .bytes => return false,
         .map, .set, .task, .source, .handle => return true,
         else => {},
     }
-    if (ty.recursive) {
-        for (seen.slice()) |t| if (t == ty) return false;
-        seen.push(ty);
-    }
-    if (ty.a) |a| if (hasRefIn(a, seen)) return true;
-    if (ty.b) |b| if (hasRefIn(b, seen)) return true;
-    for (ty.items) |t| if (hasRefIn(t, seen)) return true;
-    for (ty.cases) |c| for (c.fields) |t| if (hasRefIn(t, seen)) return true;
-    return false;
+    return seen.enter(ty) and anyChild(ty, seen, hasRefIn, true);
 }
 
 /// Do two nominal declarations have the same key, flags and layout?
