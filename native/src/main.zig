@@ -86,12 +86,12 @@ fn codec(rt: *vm.Runtime, store: *types.Store, argv: []const []const u8) u8 {
         host.writeLine(2, usage);
         return 2;
     }
-    const ty = store.find(argv[0]) orelse {
+    const ty = store.lookup(argv[0]) orelse {
         print(2, "uvstack-vm: the module does not declare type {s}", .{argv[0]});
         return 2;
     };
     if (!types.isWire(ty)) {
-        print(2, "uvstack-vm: {s} has no wire schema", .{ty.sig});
+        print(2, "uvstack-vm: {s} has no wire schema", .{ty.written()});
         return 2;
     }
     // The packet is hex, or @path to read raw bytes from a file.

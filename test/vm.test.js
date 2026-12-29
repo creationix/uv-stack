@@ -630,6 +630,22 @@ task main() -> Unit {
   assert.deepEqual(out, ['true 0']);
 });
 
+test('a pair of the pair before it, sixty times over, is sixty types', { timeout: 30000 }, async () => {
+  // Written out, the type of the last pair is 2^61 Ints. Neither the compiler nor the VM's
+  // verifier may name a type by a string spelled out from its parts.
+  const pairs = Array.from({ length: 60 }, (_, i) => `  let t${i + 1} = (t${i}, t${i})`).join('\n');
+  const source = (last) => `
+task main() -> Unit {
+  let t0 = (1, 2)
+${pairs}
+  ${last}
+}`;
+  assert.deepEqual(await runSource(source('print("\\([t60].len())")')), ['1']);
+  // A message that names such a type stops spelling it out.
+  assert.throws(() => compile(source('let n: Int = t60')),
+    (e) => e instanceof CompileError && e.message.length < 400 && /has type \(+Int,Int\)\S*\.\.\., expected Int/.test(e.message));
+});
+
 test('a routine may take a newtype declared with a predicate below it', async () => {
   const out = await runSource(`
 fn show(t: Option<Topic>) -> String {

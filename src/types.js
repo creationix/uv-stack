@@ -1,8 +1,15 @@
-// Structural description of UVStack types ("Ty") used by the compiler. Two
-// types are the same when their `sig` strings are equal; nominal types compare
-// by stable key.
+// Structural description of UVStack types ("Ty") used by the compiler. A type
+// is one object, and two types are the same exactly when they are the same
+// object. A declaration makes its type once. The constructors of the types
+// built from others (Option, a tuple and the like) hand back the object they
+// already made for the same parts.
+//
+// A type is never named by a string spelled out from its parts. A tuple of two
+// of the tuple before it, thirty times over, is thirty types, and its written
+// form is a billion characters. `show` writes a type out for a message, and
+// stops when the message would get that long.
 
-const prim = (n) => Object.freeze({ k: n, sig: n });
+const prim = (n) => Object.freeze({ k: n });
 export const Unit = prim('Unit');
 export const Bool = prim('Bool');
 export const Byte = prim('Byte');
@@ -10,9 +17,26 @@ export const Int = prim('Int');
 export const Str = prim('String');
 export const Bytes = prim('Bytes');
 export const PRIMS = [Unit, Bool, Byte, Int, Str, Bytes];
-export const Never = Object.freeze({ k: 'Never', sig: '!' });
+export const Never = Object.freeze({ k: 'Never' });
 
-const gen = (k, a, b) => ({ k, a, b, sig: `${k}<${a.sig}${b ? ',' + b.sig : ''}>` });
+// The types already made, found by their parts: one step per part, each a
+// WeakMap from that part. A type built on a declaration is forgotten along
+// with the declaration, once the compile that made it is over.
+const made = new Map();
+const step = (node, part) => {
+  node.next ??= new WeakMap();
+  let next = node.next.get(part);
+  if (!next) node.next.set(part, next = {});
+  return next;
+};
+/** The one type of this kind with these parts. */
+const intern = (k, parts, make) => {
+  if (!made.has(k)) made.set(k, {});
+  const node = parts.reduce(step, made.get(k));
+  return node.ty ??= Object.freeze(make());
+};
+
+const gen = (k, a, b) => intern(k, b ? [a, b] : [a], () => ({ k, a, b }));
 export const Option = (a) => gen('Option', a);
 export const Result = (a, b) => gen('Result', a, b);
 export const List = (a) => gen('List', a);
@@ -20,8 +44,10 @@ export const MapT = (a, b) => gen('Map', a, b);
 export const SetT = (a) => gen('Set', a);
 export const Task = (a) => gen('Task', a);
 export const Source = (a) => gen('Source', a);
-export const Tuple = (items) => ({ k: 'Tuple', items, sig: `(${items.map((t) => t.sig).join(',')})` });
-export const Var = (n) => ({ k: 'var', n, sig: '$' + n });
+export const Tuple = (items) => intern('Tuple', items, () => ({ k: 'Tuple', items: Object.freeze([...items]) }));
+const vars = new Map();
+/** A variable of a catalog pattern, such as the T of `List<$T>`. */
+export const Var = (n) => vars.get(n) ?? vars.set(n, Object.freeze({ k: 'var', n })).get(n);
 export const GENERICS = { Option, Result, List, Map: MapT, Set: SetT, Task, Source };
 export const GENERIC_ARITY = { Option: 1, Result: 2, List: 1, Map: 2, Set: 1, Task: 1, Source: 1 };
 
@@ -32,14 +58,14 @@ export const GENERIC_ARITY = { Option: 1, Result: 2, List: 1, Map: 2, Set: 1, Ta
 // known: the type is `open`, and passes no check.
 
 /** fields: [[name, Ty]] */
-export const record = (key, wire, fields) => ({ k: 'record', key, wire: !!wire, fields, sig: key });
+export const record = (key, wire, fields) => ({ k: 'record', key, wire: !!wire, fields });
 /** cases: [[name, [Ty], wireTag?]] */
 export const enumT = (key, wire, cases) => ({
-  k: 'enum', key, wire: !!wire, sig: key,
+  k: 'enum', key, wire: !!wire,
   cases: cases.map(([name, fields, tag], i) => ({ name, fields, tag: tag ?? i })),
 });
-export const newtype = (key, wire, base, validator) => ({ k: 'newtype', key, wire: !!wire, base, validator, sig: key });
-export const opaque = (key) => ({ k: 'opaque', key, sig: key });
+export const newtype = (key, wire, base, validator) => ({ k: 'newtype', key, wire: !!wire, base, validator });
+export const opaque = (key) => ({ k: 'opaque', key });
 
 const caseCache = new WeakMap();
 /** Uniform view of sum types: [{name, fields, tag}] or null. */
@@ -69,6 +95,28 @@ export function children(ty) {
 }
 
 const isPrim = (ty) => PRIMS.includes(ty);
+
+/** The most characters of a type that a message spells out. */
+const SHOWN = 200;
+/**
+ * A type as it is written in a message: `Map<String,(Int,app.Item)>`. A nominal type is
+ * written as its key, so one that contains itself ends there. A type too long to be worth
+ * reading is cut short, which also keeps the work in proportion to what is shown.
+ */
+export function show(ty) {
+  let out = '';
+  const put = (t) => {
+    if (out.length > SHOWN) return;
+    if (t.key) out += t.key;
+    else if (t.k === 'var') out += '$' + t.n;
+    else if (t.k === 'Never') out += '!';
+    else if (t.k === 'Tuple') { out += '('; t.items.forEach((item, i) => { if (i) out += ','; put(item); }); out += ')'; }
+    else if (t.a) { out += t.k + '<'; put(t.a); if (t.b) { out += ','; put(t.b); } out += '>'; }
+    else out += t.k;
+  };
+  put(ty);
+  return out.length > SHOWN ? out.slice(0, SHOWN) + '...' : out;
+}
 
 // The three questions below walk everything a type holds. Each walk enters a type once:
 // a declared type can be reached along many paths, and one that contains itself along
@@ -126,7 +174,7 @@ export function hasRef(ty) {
 export function unify(pat, ty, binds) {
   if (pat.k === 'var') {
     const b = binds[pat.n];
-    if (b) return b.sig === ty.sig;
+    if (b) return b === ty;
     binds[pat.n] = ty;
     return true;
   }
