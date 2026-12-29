@@ -26,6 +26,11 @@ export const GENERICS = { Option, Result, List, Map: MapT, Set: SetT, Task, Sour
 export const GENERIC_ARITY = { Option: 1, Result: 2, List: 1, Map: 2, Set: 1, Task: 1, Source: 1 };
 
 
+// A record or enum is `recursive` when it contains itself, directly or through
+// other types. Its values nest without bound, so it has no wire schema and is
+// no key. While the compiler is still resolving declarations that is not yet
+// known: the type is `open`, and passes no check.
+
 /** fields: [[name, Ty]] */
 export const record = (key, wire, fields) => ({ k: 'record', key, wire: !!wire, fields, sig: key });
 /** cases: [[name, [Ty], wireTag?]] */
@@ -68,7 +73,7 @@ export function isWire(ty) {
   if (isPrim(ty)) return true;
   switch (ty.k) {
     case 'Option': case 'Result': case 'List': case 'Tuple': return children(ty).every(isWire);
-    case 'record': case 'enum': case 'newtype': return ty.wire && children(ty).every(isWire);
+    case 'record': case 'enum': case 'newtype': return ty.wire && !ty.open && !ty.recursive && children(ty).every(isWire);
     default: return false;
   }
 }
@@ -76,16 +81,21 @@ export function isHashable(ty) {
   if (isPrim(ty)) return true;
   switch (ty.k) {
     case 'Option': case 'Result': case 'Tuple': case 'record': case 'enum': case 'newtype':
-      return children(ty).every(isHashable);
+      return !ty.open && !ty.recursive && children(ty).every(isHashable);
     default: return false;
   }
 }
 /** True when a value of this type can contain a handle, task, source or mutable collection. */
 export function hasRef(ty) {
-  switch (ty.k) {
-    case 'Map': case 'Set': case 'Task': case 'Source': case 'opaque': return true;
-    default: return children(ty).some(hasRef);
-  }
+  const seen = new Set(); // every cycle of types passes through a recursive one: enter each once
+  const visit = (t) => {
+    switch (t.k) {
+      case 'Map': case 'Set': case 'Task': case 'Source': case 'opaque': return true;
+    }
+    if (t.recursive) { if (seen.has(t)) return false; seen.add(t); }
+    return children(t).some(visit);
+  };
+  return visit(ty);
 }
 
 /** Match a pattern (a Ty that may contain Var) against a concrete Ty. */

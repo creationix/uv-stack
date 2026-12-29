@@ -60,6 +60,10 @@ class Builder {
   tid(ty) {
     const known = this.sigIds.get(ty.sig);
     if (known !== undefined) return known;
+    // A type that contains itself takes its ID first, so that its fields can
+    // name it. Any other follows the types it uses.
+    const take = () => { const id = 6 + this.mod.types.length; this.mod.types.push(null); this.sigIds.set(ty.sig, id); return id; };
+    const early = ty.recursive ? take() : undefined;
     let def;
     switch (ty.k) {
       case 'record': def = { tag: TAG.RECORD, key: ty.key, flags: +ty.wire, fields: ty.fields.map(([name, t]) => ({ name, type: this.tid(t) })) }; break;
@@ -72,9 +76,8 @@ class Builder {
       case 'Tuple': def = { tag: TAG.TUPLE, args: ty.items.map((t) => this.tid(t)) }; break;
       default: def = { tag: TAG_OF[ty.k], args: T.children(ty).map((t) => this.tid(t)) };
     }
-    const id = 6 + this.mod.types.length;
-    this.mod.types.push(def);
-    this.sigIds.set(ty.sig, id);
+    const id = early ?? take();
+    this.mod.types[id - 6] = def;
     return id;
   }
   importId(entry, params, result, binds) {
@@ -99,6 +102,9 @@ class Compiler {
     this.b = new Builder();
     this.typeDecls = new Map();
     this.userTypes = new Map();
+    // Until every declared type is resolved it is not known which contain
+    // themselves, so the checks that depend on it wait here.
+    this.later = [];
     this.routines = new Map();
   }
 
@@ -120,6 +126,7 @@ class Compiler {
       r.ret = r.never ? Unit : this.type(r.decl.ret);
     }
     for (const name of this.typeDecls.keys()) this.userType(name);
+    this.settle();
     this.markPure();
 
     const main = this.routines.get('main');
@@ -152,22 +159,66 @@ class Compiler {
     for (const ty of this.userTypes.values()) if (ty.k === 'newtype') visit(ty.validator, []);
   }
 
-  userType(name, trail = []) {
+  /** Once every declared type is resolved: find those that contain themselves, then check what waited for that. */
+  settle() {
+    for (const ty of this.userTypes.values()) {
+      const seen = new Set();
+      const reaches = (t) => T.children(t).some((c) => c === ty || (!seen.has(c) && (seen.add(c), reaches(c))));
+      ty.recursive = reaches(ty);
+    }
+    for (const ty of this.userTypes.values()) ty.open = false;
+    const later = this.later;
+    this.later = null;
+    for (const check of later) check();
+    this.checkBuildable();
+  }
+  /** Run a check now, or once it is known which types contain themselves. */
+  whenSettled(check) { if (this.later) this.later.push(check); else check(); }
+
+  /**
+   * A record or enum must have a value that can be built: every value of
+   * `record Node { next: Node }` would need another one first.
+   */
+  checkBuildable() {
+    const own = new Set(this.userTypes.values()), ok = new Set();
+    const has = (ty) => {
+      switch (ty.k) {
+        case 'record': case 'enum': return !own.has(ty) || ok.has(ty);
+        case 'Tuple': return ty.items.every(has);
+        case 'Result': return has(ty.a) || has(ty.b);
+        default: return true; // an Option can be None, and a list or a collection empty
+      }
+    };
+    const built = (ty) => (ty.k === 'record' ? ty.fields.every((f) => has(f[1])) : ty.k !== 'enum' || ty.cases.some((c) => c.fields.every(has)));
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const ty of own) if (!ok.has(ty) && built(ty)) { ok.add(ty); grew = true; }
+    }
+    const stuck = [...this.userTypes].filter(([, ty]) => !ok.has(ty));
+    const [name] = stuck.find(([, ty]) => ty.recursive) ?? stuck[0] ?? [];
+    if (name) fail(`type ${name} can never be built: every ${name} needs another one first. Put the recursion in an Option, a List or a case of its own`, this.typeDecls.get(name));
+  }
+
+  userType(name) {
     const done = this.userTypes.get(name);
     if (done) return done;
     const d = this.typeDecls.get(name);
-    if (trail.includes(name)) fail(`type ${name} contains itself`, d);
-    const inner = (t) => this.type(t, [...trail, name]);
+    const inner = (t) => this.type(t);
     const key = `${this.prefix}.${name}`;
+    // A record or enum is registered before its fields are resolved, so that
+    // they can refer to it. It is `open` until `settle`.
+    const begin = (ty) => { ty.open = !!this.later; this.userTypes.set(name, ty); return ty; };
     let ty;
     if (d.k === 'record') {
       const seen = new Set();
       for (const f of d.fields) { if (seen.has(f.name)) fail(`duplicate field ${f.name}`, f); seen.add(f.name); }
-      ty = T.record(key, d.wire, d.fields.map((f) => [f.name, inner(f.type)]));
+      ty = begin(T.record(key, d.wire, []));
+      ty.fields = d.fields.map((f) => [f.name, inner(f.type)]);
     } else if (d.k === 'enum') {
       if (d.variants.length === 0) fail(`enum ${name} needs at least one case`, d);
       const seen = new Set(), tags = new Set();
-      ty = T.enumT(key, d.wire, d.variants.map((v) => {
+      ty = begin(T.enumT(key, d.wire, []));
+      ty.cases = T.enumT(key, d.wire, d.variants.map((v) => {
         if (!isUpper(v.name)) fail('case names begin with an uppercase letter', v);
         if (seen.has(v.name)) fail(`duplicate case ${v.name}`, v);
         seen.add(v.name);
@@ -178,33 +229,36 @@ class Compiler {
           tags.add(v.tag);
         } else if (v.tag !== null) fail('numeric tags are only allowed on @wire enums', v);
         return [v.name, v.fields.map(inner), v.tag === null ? undefined : Number(v.tag)];
-      }));
+      })).cases;
     } else {
-      if (inner(d.base) !== Str) fail('a newtype base must be String', d);
+      if (d.base.k === 'pair' || d.base.name !== 'String' || d.base.args.length) fail('a newtype base must be String', d);
       const pred = this.routines.get(d.pred);
       if (!pred || pred.task || pred.params.length !== 1 || pred.params[0] !== Str || pred.ret !== Bool) {
         fail(`newtype predicate ${d.pred} must be a fn(String) -> Bool`, d);
       }
       ty = T.newtype(key, d.wire, Str, d.pred);
     }
-    if (d.wire && !T.children(ty).every(T.isWire)) fail(`@wire type ${name} has a component without a wire schema`, d);
+    this.whenSettled(() => {
+      if (d.wire && ty.recursive) fail(`@wire type ${name} contains itself: a recursive type has no wire schema`, d);
+      if (d.wire && !T.children(ty).every(T.isWire)) fail(`@wire type ${name} has a component without a wire schema`, d);
+    });
     this.userTypes.set(name, ty);
     return ty;
   }
 
   /** Resolve a type AST. */
-  type(t, trail = []) {
-    if (t.k === 'pair') return T.Tuple([this.type(t.a, trail), this.type(t.b, trail)]);
+  type(t) {
+    if (t.k === 'pair') return T.Tuple([this.type(t.a), this.type(t.b)]);
     const arity = T.GENERIC_ARITY[t.name];
     if (arity !== undefined) {
       if (t.args.length !== arity) fail(`${t.name} takes ${arity} type argument(s)`, t);
-      const args = t.args.map((a) => this.type(a, trail));
-      if ((t.name === 'Map' || t.name === 'Set') && !T.isHashable(args[0])) fail(`${args[0].sig} cannot be a ${t.name} key`, t);
+      const args = t.args.map((a) => this.type(a));
+      if (t.name === 'Map' || t.name === 'Set') this.whenSettled(() => { if (!T.isHashable(args[0])) fail(`${args[0].sig} cannot be a ${t.name} key${keyReason(args[0])}`, t); });
       if (t.name === 'Source' && args[0].k !== 'enum') fail('Source<E> needs an event-set enum', t);
       return T.GENERICS[t.name](...args);
     }
     if (t.args.length) fail(`${t.name} takes no type arguments`, t);
-    const ty = PRIM_NAMES[t.name] ?? SOURCE_NAMES.get(t.name) ?? (this.typeDecls.has(t.name) ? this.userType(t.name, trail) : null);
+    const ty = PRIM_NAMES[t.name] ?? SOURCE_NAMES.get(t.name) ?? (this.typeDecls.has(t.name) ? this.userType(t.name) : null);
     return ty ?? fail(`unknown type ${t.name}`, t);
   }
   /** A type named by an expression such as `Command` or `Map<K,V>`; null if not a type. */
@@ -218,6 +272,14 @@ class Compiler {
     const all = [...this.typeDecls.keys()].map((n) => this.userType(n)).concat([...SOURCE_NAMES.values()]);
     return all.filter((ty) => ty.k === 'enum' && ty.cases.some((c) => c.name === name));
   }
+}
+
+/** Why a type is no key, when the reason is a type that contains itself. */
+function keyReason(ty, seen = new Set()) {
+  if (seen.has(ty)) return '';
+  seen.add(ty);
+  if (ty.recursive) return `: ${ty.sig} contains itself`;
+  return T.children(ty).map((t) => keyReason(t, seen)).find(Boolean) ?? '';
 }
 
 // --------------------------------------------------- pattern exhaustiveness

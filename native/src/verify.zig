@@ -93,21 +93,107 @@ const TypeResolver = struct {
     catalog: *const cat.Catalog,
     tys: []?*const Ty,
     visiting: []bool,
+    /// By type ID, the records and enums of the module's own. They are
+    /// registered before anything is resolved, so that any type can refer to
+    /// them, themselves included, and stay `open` until `settle`.
+    own: []?*Ty,
 
     fn get(r: *TypeResolver, id: u32) Invalid!*const Ty {
         if (id >= r.tys.len) return invalid("type ID {d} is out of range", .{id});
         if (r.tys[id]) |t| return t;
-        if (r.visiting[id]) return invalid("type {d} is recursive", .{id});
+        if (r.visiting[id]) return invalid("type {d} contains itself, which only a record or enum of the module's own may", .{id});
         r.visiting[id] = true;
         const d = &r.mod.types[id - 6];
-        const ty = try r.build(d);
+        const ty = try r.build(d, null);
         r.visiting[id] = false;
         for (r.tys[0..]) |other| if (other == ty) return invalid("type {s} is declared more than once", .{ty.sig});
         r.tys[id] = ty;
         return ty;
     }
 
-    fn build(r: *TypeResolver, d: *const module.TypeDef) Invalid!*const Ty {
+    fn register(r: *TypeResolver) void {
+        for (r.mod.types, 6..) |*d, id| {
+            if (d.tag != tag.record and d.tag != tag.enumeration) continue;
+            // A key that is reserved or already taken is only compared with the one known.
+            if (r.store.find(d.key) != null or isReserved(d.key)) continue;
+            const p = r.store.reserve(if (d.tag == tag.record) .record else .enumeration, d.key, d.flags == 1);
+            r.own[id] = p;
+            r.tys[id] = p;
+        }
+    }
+
+    /// Once every type is resolved: find the records and enums that contain
+    /// themselves, then make the checks that depend on knowing them.
+    fn settle(r: *TypeResolver) Invalid!void {
+        const n = r.tys.len;
+        var walk: Cycles = .{ .r = r, .index = util.alloc(u32, n), .low = util.alloc(u32, n), .on = util.alloc(bool, n) };
+        defer util.gpa.free(walk.index);
+        defer util.gpa.free(walk.low);
+        defer util.gpa.free(walk.on);
+        defer walk.stack.deinit();
+        @memset(walk.index, 0);
+        @memset(walk.on, false);
+        for (6..n) |id| if (walk.index[id] == 0) walk.visit(@intCast(id));
+        for (r.own) |slot| if (slot) |p| {
+            p.open = false;
+        };
+        for (r.mod.types, 6..) |*d, id| {
+            const ty = r.tys[id].?;
+            if (r.own[id]) |p| {
+                if (p.wire and p.recursive) return invalid("@wire type {s} contains itself", .{p.sig});
+                if (p.wire and !types.hasChildWhere(p, types.isWire, true)) return invalid("@wire type {s} has a component without a wire schema", .{p.sig});
+            }
+            if ((d.tag == tag.map or d.tag == tag.set) and !types.isHashable(ty.a.?)) return invalid("{s} cannot be a map or set key", .{ty.a.?.sig});
+        }
+    }
+
+    /// The strongly connected components of the type table, by Tarjan's
+    /// algorithm. A record or enum on a cycle contains itself.
+    const Cycles = struct {
+        r: *TypeResolver,
+        /// Order of first visit, from 1; 0 is not yet visited.
+        index: []u32,
+        /// The earliest type on the path that this one can reach.
+        low: []u32,
+        on: []bool,
+        stack: util.Vec(u32) = .{},
+        next: u32 = 1,
+
+        fn visit(c: *Cycles, v: u32) void {
+            c.index[v] = c.next;
+            c.low[v] = c.next;
+            c.next += 1;
+            c.stack.push(v);
+            c.on[v] = true;
+            var loops = false;
+            const d = &c.r.mod.types[v - 6];
+            for (d.fields) |f| c.edge(v, f.type, &loops);
+            for (d.cases) |cd| for (cd.fields) |f| c.edge(v, f, &loops);
+            for (d.args) |a| c.edge(v, a, &loops);
+            if (c.low[v] != c.index[v]) return;
+            // v is the first of its component: a cycle if it has other members, or refers to itself.
+            const cyclic = loops or c.stack.slice()[c.stack.len() - 1] != v;
+            while (c.stack.pop()) |w| {
+                c.on[w] = false;
+                if (cyclic) if (c.r.own[w]) |p| {
+                    p.recursive = true;
+                };
+                if (w == v) break;
+            }
+        }
+        fn edge(c: *Cycles, v: u32, w: u32, loops: *bool) void {
+            if (w < 6) return;
+            if (w == v) loops.* = true;
+            if (c.index[w] == 0) {
+                c.visit(w);
+                c.low[v] = @min(c.low[v], c.low[w]);
+            } else if (c.on[w]) c.low[v] = @min(c.low[v], c.index[w]);
+        }
+    };
+
+    /// Resolve a definition. `own` is the registered type to fill in, for a
+    /// record or enum of the module's own.
+    fn build(r: *TypeResolver, d: *const module.TypeDef, own: ?*Ty) Invalid!*const Ty {
         switch (d.tag) {
             tag.record => {
                 if (d.fields.len > types.max_fields) return invalid("{s} has more than {d} fields", .{ d.key, types.max_fields });
@@ -118,6 +204,10 @@ const TypeResolver = struct {
                     for (names[0..i]) |prev| if (std.mem.eql(u8, prev, f.name)) return invalid("duplicate field {s} in {s}", .{ f.name, d.key });
                     names[i] = f.name;
                     items[i] = try r.get(f.type);
+                }
+                if (own) |p| {
+                    Store.finish(p, names, items, &.{});
+                    return p;
                 }
                 return r.nominal(.{ .kind = .record, .sig = d.key, .wire = d.flags == 1, .names = names, .items = items });
             },
@@ -135,6 +225,10 @@ const TypeResolver = struct {
                     const fields = util.alloc(*const Ty, cd.fields.len);
                     for (cd.fields, fields) |id, *f| f.* = try r.get(id);
                     cases[i] = .{ .name = cd.name, .tag = cd.wire_tag, .fields = fields };
+                }
+                if (own) |p| {
+                    Store.finish(p, &.{}, &.{}, cases);
+                    return p;
                 }
                 return r.nominal(.{ .kind = .enumeration, .sig = d.key, .wire = d.flags == 1, .cases = cases });
             },
@@ -166,7 +260,6 @@ const TypeResolver = struct {
                     tag.task => .task,
                     else => .source,
                 };
-                if ((kind == .map or kind == .set) and !types.isHashable(a)) return invalid("{s} cannot be a map or set key", .{a.sig});
                 if (kind == .source and a.kind != .enumeration) return invalid("Source<{s}>: event set must be an enum", .{a.sig});
                 return r.store.generic(kind, a, b);
             },
@@ -180,11 +273,15 @@ const TypeResolver = struct {
             if (!types.sameLayout(known, &ty)) return invalid("{s} does not match its reserved descriptor or is declared twice", .{ty.sig});
             return known;
         }
-        if (std.mem.startsWith(u8, ty.sig, "core.") or std.mem.startsWith(u8, ty.sig, "uv.")) return invalid("unknown reserved type {s}", .{ty.sig});
+        if (isReserved(ty.sig)) return invalid("unknown reserved type {s}", .{ty.sig});
         if (ty.kind == .handle) return invalid("opaque host type {s} has no provider", .{ty.sig});
         return r.store.nominal(ty).?;
     }
 };
+
+fn isReserved(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, "core.") or std.mem.startsWith(u8, key, "uv.");
+}
 
 pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Catalog) Invalid!Program {
     const n_types = 6 + mod.types.len;
@@ -194,12 +291,19 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
         .catalog = catalog,
         .tys = util.alloc(?*const Ty, n_types),
         .visiting = util.alloc(bool, n_types),
+        .own = util.alloc(?*Ty, n_types),
     };
     @memset(resolver.tys, null);
     @memset(resolver.visiting, false);
+    @memset(resolver.own, null);
     for (types.prims, 0..) |p, i| resolver.tys[i] = p;
+    resolver.register();
+    for (resolver.own, 0..) |slot, id| if (slot) |p| {
+        _ = try resolver.build(&mod.types[id - 6], p);
+    };
     const tys = util.alloc(*const Ty, n_types);
     for (tys, 0..) |*t, id| t.* = try resolver.get(@intCast(id));
+    try resolver.settle();
 
     // ---- imports
     const imports = util.alloc(Import, mod.imports.len);

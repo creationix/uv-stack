@@ -95,6 +95,7 @@ import core pure core.string.join(List<String>,String) -> String = string_join
 import core pure core.int.parse(String) -> Option<Int> = int_parse
 import core pure core.bytes.get(Bytes,Int) -> Option<Byte> = bytes_get
 import core pure core.bytes.slice(Bytes,Int,Int) -> Bytes = bytes_slice
+import core pure core.list.append(List<$T>,$T) -> List<$T> = list_append
 import core pure core.bytes.find(Bytes,Bytes) -> Option<Int> = bytes_find
 import core pure core.bytes.find(Bytes,Bytes,Int) -> Option<Int> = bytes_find
 import core pure core.bytes.rfind(Bytes,Bytes) -> Option<Int> = bytes_rfind

@@ -7,6 +7,12 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 ## Unreleased
 
+### Language
+
+- A record or an enum may contain itself, directly or through other types: `enum Expr { Num(Int)  Add(Expr, Expr)  Sum(List<Expr>) }`, one case to a line, is a tree, where before every node had to live in a map and name its children by number. Values are still immutable and built from their parts, so they are trees, never cycles. Equality compares them however deep they go. A type that contains itself has no wire schema and cannot be a map or set key, and one that could never be built, such as `record Node { next: Node }`, is an error. The bytecode format is unchanged, but a module that uses such a type needs a VM from this version on: an older one rejects it as recursive.
+- `xs.append(x)` returns a new list with `x` at the end, leaving `xs` as it was. It copies the list.
+- A line may end in the `>` that closes type arguments, as a record's `items: List<Item>` does. The next field used to be read as part of that line.
+
 ### Examples
 
 - `examples/broker.uvs`: the publish/subscribe protocol over TCP, with one task per connection, length-prefixed frames, and subscriptions shared between tasks. [`bench/broker`](/bench/broker/README.md) measures it against the same broker in Go and Node, at 10,000 and 100,000 connections: memory per idle connection, fanout time, and connection churn, each connection waiting for its pong before it is reset, with the time of each cycle.
