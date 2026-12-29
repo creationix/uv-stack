@@ -493,6 +493,47 @@ test('the verifier follows a chain as long as the module without recursing', { t
   checkBytes(encodeModule(calls));
 });
 
+test('verifying a module costs in proportion to its size', { timeout: 60000 }, () => {
+  // Each of these was small for what it asked of the verifier: memory or time that grew
+  // with the square of its size.
+  const base = () => assemble(asm('.func pure valid [["s",4]] -> 1 locals []\n BOOL 1\n RET\n.end\n.func task main [] -> 0 locals [["x",4]]\n CONST "s"\n SETR x\n UNIT\n DROP\n UNIT\n RET\n.end'));
+  const [push, set, unit, drop, , ret] = base().functions[1].code;
+  const OPTION = 0x14, LIST = 0x16, ENUM = 0x11, n = 50000;
+  const verifies = (change) => { const mod = base(); change(mod, mod.functions[1]); checkBytes(encodeModule(mod)); };
+
+  // Operands pushed one after another, as a list literal pushes its items.
+  verifies((mod, main) => { main.code = [...Array(n).fill(unit), ...Array(n).fill(drop), unit, ret]; });
+  // As many imports of one operation as there are types to make a list of.
+  verifies((mod) => {
+    mod.types = [];
+    for (let i = 0; i < n; i++) mod.types.push({ tag: OPTION, args: [i ? 4 + 2 * i : 3] }, { tag: LIST, args: [6 + 2 * i] });
+    mod.imports = Array.from({ length: n }, (_, i) => ({ kind: 0, key: 'core.list.new', params: [], result: 7 + 2 * i, pure: 1 }));
+  });
+  // One enum with that many cases.
+  verifies((mod) => { mod.types = [{ tag: ENUM, key: 'app.E', flags: 0, cases: Array.from({ length: 2 * n }, (_, i) => ({ name: `C${i}`, wireTag: i, fields: [] })) }]; });
+  // A pure function whose every local is of a type that deep.
+  verifies((mod) => {
+    mod.types = Array.from({ length: n }, (_, i) => ({ tag: OPTION, args: [i ? i + 5 : 3] }));
+    mod.functions[0].locals = Array(n).fill(n + 5);
+  });
+  // Blocks laid out backwards: each jumps to the one before it, and the first reads a local.
+  const blocks = ['.func task main [] -> 0 locals [["x",4]]', ' CONST "s"', ' SETR x', ` JMP b${n - 1}`, 'b0:', ' GETR x', ' DROPR', ' UNIT', ' RET'];
+  for (let i = 1; i < n; i++) blocks.push(`b${i}:`, ` JMP b${i - 1}`);
+  check(asm(`${blocks.join('\n')}\n.end`));
+
+  // What does grow with the square is a function's locals times its length. A function may
+  // have thousands of locals; one with so many that checking it would take more than the
+  // module's size allows is refused.
+  const locals = (count) => (mod, main) => {
+    main.locals = Array(count).fill(4);
+    main.code = [];
+    for (let i = 0; i < count; i++) main.code.push(push, [set[0], i]);
+    main.code.push(unit, ret);
+  };
+  verifies(locals(5000));
+  assert.throws(() => verifies(locals(40000)), (e) => e instanceof VerifyError && /too many locals for a module of this size/.test(e.message));
+});
+
 test('every example verifies and survives an assembly round trip', async () => {
   const fs = await import('node:fs');
   const dir = new URL('../examples/', import.meta.url);

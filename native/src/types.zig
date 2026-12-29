@@ -42,6 +42,11 @@ pub const Ty = struct {
     /// A record or enum that contains itself, directly or through other types.
     /// Its values can be nested without bound, so it is no key.
     recursive: bool = false,
+    /// A value of this type can hold a handle, a task, a source or a mutable collection.
+    /// Filled in when the type is interned, from the types it is built from. For a record or
+    /// enum of a module's own, and whatever holds one, the verifier completes it once the
+    /// module's types are resolved.
+    holds_ref: bool = false,
 
     pub fn isPrim(self: *const Ty) bool {
         return @backingInt(self.kind) <= @backingInt(Kind.bytes);
@@ -245,15 +250,25 @@ pub fn notKey(ty: *const Ty) Step {
     };
 }
 /// True when a value of this type can hold a handle, task, source or mutable collection.
+/// Each type carries the answer, so that asking it of every local of a module is no walk.
 pub fn hasRef(ty: *const Ty) bool {
-    return asks(ty, isRefKind);
+    return ty.holds_ref;
 }
-fn isRefKind(ty: *const Ty) Step {
-    return switch (ty.kind) {
-        .unit, .boolean, .byte, .int, .string, .bytes => .leaf,
-        .map, .set, .task, .source, .handle => .found,
-        else => .inside,
-    };
+/// Does this type, as far as its parts say so far, hold a reference?
+fn holdsRef(ty: *const Ty) bool {
+    switch (ty.kind) {
+        .map, .set, .task, .source, .handle => return true,
+        else => {},
+    }
+    if (ty.a) |a| if (a.holds_ref) return true;
+    if (ty.b) |b| if (b.holds_ref) return true;
+    for (ty.items) |t| if (t.holds_ref) return true;
+    if (ty.kind == .enumeration) for (ty.cases) |c| for (c.fields) |t| if (t.holds_ref) return true;
+    return false;
+}
+/// Record that `ty` holds a reference: the verifier's, for a type that holds one of the module's own.
+pub fn markHoldsRef(ty: *const Ty) void {
+    @constCast(ty).holds_ref = true;
 }
 
 /// Do two nominal declarations have the same key, flags and layout?
@@ -295,6 +310,7 @@ pub const Store = struct {
         const cases = util.dupe(Case, ty.cases);
         for (cases) |*c| c.mask = maskOf(c.fields);
         p.cases = cases;
+        p.holds_ref = holdsRef(p);
         return p;
     }
     fn named(self: *Store, ty: Ty) *const Ty {
@@ -330,6 +346,7 @@ pub const Store = struct {
         const own = util.dupe(Case, cases);
         for (own) |*c| c.mask = maskOf(c.fields);
         p.cases = own;
+        p.holds_ref = holdsRef(p);
     }
 
     pub fn tuple(self: *Store, items: []const *const Ty) *const Ty {

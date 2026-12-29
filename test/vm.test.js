@@ -646,6 +646,19 @@ ${pairs}
     (e) => e instanceof CompileError && e.message.length < 400 && /has type \(+Int,Int\)\S*\.\.\., expected Int/.test(e.message));
 });
 
+test('a list literal may have twenty thousand items', { timeout: 30000 }, async () => {
+  // The literal pushes every item before it makes the list. A verifier that kept a copy of
+  // the operand stack for each instruction needs a gigabyte and a half for this one.
+  const items = Array.from({ length: 20000 }, (_, i) => i).join(', ');
+  const out = await runSource(`
+task main() -> Unit {
+  let xs = [${items}]
+  match xs.get(19999) { Some(last) => print("\\(xs.len()) \\(last)")
+    None => print("short") }
+}`);
+  assert.deepEqual(out, ['20000 19999']);
+});
+
 test('a routine may take a newtype declared with a predicate below it', async () => {
   const out = await runSource(`
 fn show(t: Option<Topic>) -> String {
