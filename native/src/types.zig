@@ -169,78 +169,91 @@ pub fn hasChildWhere(ty: *const Ty, comptime pred: fn (*const Ty) bool, comptime
     return all;
 }
 
-/// The types a walk has entered. The three questions below walk everything a type holds, and
-/// each enters a type once: a type can be reached along many paths, and one that contains itself
-/// along a cycle, so a walk that followed every path would take time exponential in the size of
-/// the type table, or never end. A type met again is skipped as if it had passed: if it did not
-/// pass the first time, the walk has already stopped.
-const Seen = struct {
-    set: std.AutoHashMapUnmanaged(*const Ty, void) = .empty,
+/// What a walk does at a type: go no further, enter what it holds, or stop with an answer.
+pub const Step = enum { leaf, inside, found };
 
-    /// True the first time `ty` is entered.
-    fn enter(s: *Seen, ty: *const Ty) bool {
-        const slot = s.set.getOrPut(util.gpa, ty) catch util.oom();
-        return !slot.found_existing;
+/// A walk over everything a type holds, to answer one question. It enters a type once: a type
+/// can be reached along many paths, and one that contains itself along a cycle, so a walk that
+/// followed every path would take time exponential in the size of the type table, or never
+/// end. The types still to enter wait on a list, not on the native stack: a module can build
+/// each of its types from the one before it, as many as it has bytes.
+///
+/// A walk may be asked about several types, and then enters none twice. That is right only
+/// where finding an answer ends the questions, as it does in the verifier.
+pub const Walk = struct {
+    seen: std.AutoHashMapUnmanaged(*const Ty, void) = .empty,
+    todo: util.Vec(*const Ty) = .{},
+
+    pub fn deinit(w: *Walk) void {
+        w.seen.deinit(util.gpa);
+        w.todo.deinit();
     }
-    fn deinit(s: *Seen) void {
-        s.set.deinit(util.gpa);
+
+    /// Does `step` answer `.found` for `ty`, or for a type it holds?
+    pub fn finds(w: *Walk, ty: *const Ty, comptime step: fn (*const Ty) Step) bool {
+        w.todo.clear();
+        w.todo.push(ty);
+        while (w.todo.pop()) |t| {
+            switch (step(t)) {
+                .found => return true,
+                .leaf => continue,
+                .inside => {},
+            }
+            const slot = w.seen.getOrPut(util.gpa, t) catch util.oom();
+            if (slot.found_existing) continue;
+            if (t.a) |a| w.todo.push(a);
+            if (t.b) |b| w.todo.push(b);
+            w.todo.pushSlice(t.items);
+            // An Option or a Result keeps its payloads in `a` and `b` and again in `cases`.
+            if (t.kind == .enumeration) for (t.cases) |c| w.todo.pushSlice(c.fields);
+        }
+        return false;
     }
 };
 
-/// Does `pred` answer `want` for one of the types `ty` holds directly? An Option or a Result
-/// keeps its payloads in `a` and `b` and again in `cases`, which is why only an enum's are walked.
-fn anyChild(ty: *const Ty, seen: *Seen, comptime pred: fn (*const Ty, *Seen) bool, comptime want: bool) bool {
-    if (ty.a) |a| if (pred(a, seen) == want) return true;
-    if (ty.b) |b| if (pred(b, seen) == want) return true;
-    for (ty.items) |t| if (pred(t, seen) == want) return true;
-    if (ty.kind == .enumeration) for (ty.cases) |c| for (c.fields) |t| if (pred(t, seen) == want) return true;
-    return false;
+fn asks(ty: *const Ty, comptime step: fn (*const Ty) Step) bool {
+    var walk: Walk = .{};
+    defer walk.deinit();
+    return walk.finds(ty, step);
 }
 
 /// True when a value of this type has a wire encoding.
 pub fn isWire(ty: *const Ty) bool {
-    var seen: Seen = .{};
-    defer seen.deinit();
-    return isWireIn(ty, &seen);
+    return !asks(ty, notWire);
 }
-fn isWireIn(ty: *const Ty, seen: *Seen) bool {
-    switch (ty.kind) {
-        .unit, .boolean, .byte, .int, .string, .bytes => return true,
-        .newtype => return ty.wire,
-        .option, .result, .list, .tuple => {},
-        .record, .enumeration => if (!ty.wire or ty.open) return false,
-        else => return false,
-    }
-    return !seen.enter(ty) or !anyChild(ty, seen, isWireIn, false);
+/// A type that keeps what holds it from having a wire encoding.
+pub fn notWire(ty: *const Ty) Step {
+    return switch (ty.kind) {
+        .unit, .boolean, .byte, .int, .string, .bytes => .leaf,
+        .newtype => if (ty.wire) .leaf else .found,
+        .option, .result, .list, .tuple => .inside,
+        .record, .enumeration => if (ty.wire and !ty.open) .inside else .found,
+        else => .found,
+    };
 }
 /// True when a value of this type can be a map or set key.
 pub fn isHashable(ty: *const Ty) bool {
-    var seen: Seen = .{};
-    defer seen.deinit();
-    return isHashableIn(ty, &seen);
+    return !asks(ty, notKey);
 }
-fn isHashableIn(ty: *const Ty, seen: *Seen) bool {
-    switch (ty.kind) {
-        .unit, .boolean, .byte, .int, .string, .bytes => return true,
-        .option, .result, .tuple, .newtype => {},
-        .record, .enumeration => if (ty.open or ty.recursive) return false,
-        else => return false,
-    }
-    return !seen.enter(ty) or !anyChild(ty, seen, isHashableIn, false);
+/// A type that keeps what holds it from being a map or set key.
+pub fn notKey(ty: *const Ty) Step {
+    return switch (ty.kind) {
+        .unit, .boolean, .byte, .int, .string, .bytes => .leaf,
+        .option, .result, .tuple, .newtype => .inside,
+        .record, .enumeration => if (ty.open or ty.recursive) .found else .inside,
+        else => .found,
+    };
 }
 /// True when a value of this type can hold a handle, task, source or mutable collection.
 pub fn hasRef(ty: *const Ty) bool {
-    var seen: Seen = .{};
-    defer seen.deinit();
-    return hasRefIn(ty, &seen);
+    return asks(ty, isRefKind);
 }
-fn hasRefIn(ty: *const Ty, seen: *Seen) bool {
-    switch (ty.kind) {
-        .unit, .boolean, .byte, .int, .string, .bytes => return false,
-        .map, .set, .task, .source, .handle => return true,
-        else => {},
-    }
-    return seen.enter(ty) and anyChild(ty, seen, hasRefIn, true);
+fn isRefKind(ty: *const Ty) Step {
+    return switch (ty.kind) {
+        .unit, .boolean, .byte, .int, .string, .bytes => .leaf,
+        .map, .set, .task, .source, .handle => .found,
+        else => .inside,
+    };
 }
 
 /// Do two nominal declarations have the same key, flags and layout?
