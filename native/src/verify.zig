@@ -72,9 +72,35 @@ pub const Program = struct {
     store: *Store,
     catalog: *const cat.Catalog,
     tys: []const *const Ty,
+    /// The types in `tys`, to ask whether the module declares one.
+    declared: Declared,
     imports: []const Import,
     functions: []Function,
     entry: u32,
+};
+const Declared = std.AutoHashMapUnmanaged(*const Ty, void);
+
+/// The type IDs that each definition names, one definition after another.
+const Refs = struct {
+    starts: []const usize,
+    ids: []const u32,
+
+    fn init(defs: []const module.TypeDef) Refs {
+        var ids: util.Vec(u32) = .{};
+        const starts = util.alloc(usize, defs.len + 1);
+        for (defs, 0..) |*d, i| {
+            starts[i] = ids.len();
+            for (d.fields) |f| ids.push(f.type);
+            for (d.cases) |c| ids.pushSlice(c.fields);
+            ids.pushSlice(d.args);
+        }
+        starts[defs.len] = ids.len();
+        return .{ .starts = starts, .ids = ids.toOwned() };
+    }
+    /// The IDs that the definition of type `id` names.
+    fn of(self: *const Refs, id: u32) []const u32 {
+        return self.ids[self.starts[id - 6]..self.starts[id - 5]];
+    }
 };
 
 fn isIdent(s: []const u8, upper_first: bool) bool {
@@ -92,33 +118,66 @@ const TypeResolver = struct {
     store: *Store,
     catalog: *const cat.Catalog,
     tys: []?*const Ty,
+    /// The types whose parts are being resolved: one that turns up among its own parts contains itself.
     visiting: []bool,
     /// By type ID, the records and enums of the module's own. They are
     /// registered before anything is resolved, so that any type can refer to
     /// them, themselves included, and stay `open` until `settle`.
     own: []?*Ty,
+    refs: Refs,
+    declared: Declared = .empty,
 
     fn get(r: *TypeResolver, id: u32) Invalid!*const Ty {
         if (id >= r.tys.len) return invalid("type ID {d} is out of range", .{id});
-        if (r.tys[id]) |t| return t;
-        if (r.visiting[id]) return invalid("type {d} contains itself, which only a record or enum of the module's own may", .{id});
-        r.visiting[id] = true;
-        const d = &r.mod.types[id - 6];
-        const ty = try r.build(d, null);
-        r.visiting[id] = false;
-        for (r.tys[0..]) |other| if (other == ty) return invalid("type {s} is declared more than once", .{ty.written()});
+        if (r.tys[id] == null) try r.resolve(id);
+        return r.tys[id].?;
+    }
+
+    /// Resolve a type and, first, every type it is built from. They wait on a list, not on
+    /// the native stack: a module can build each of its types from the one before it, and
+    /// it can have as many types as it has bytes.
+    fn resolve(r: *TypeResolver, root: u32) Invalid!void {
+        var work: util.Vec(u32) = .{};
+        defer work.deinit();
+        work.push(root);
+        while (work.len() > 0) {
+            const id = work.slice()[work.len() - 1];
+            if (r.tys[id] != null) {
+                _ = work.pop();
+            } else if (r.visiting[id]) {
+                // Its parts are resolved, so building it resolves nothing more.
+                const ty = try r.build(&r.mod.types[id - 6], null);
+                r.visiting[id] = false;
+                _ = work.pop();
+                try r.declare(id, ty);
+            } else {
+                r.visiting[id] = true;
+                for (r.refs.of(id)) |part| {
+                    if (part >= r.tys.len) return invalid("type ID {d} is out of range", .{part});
+                    if (r.tys[part] != null) continue;
+                    if (r.visiting[part]) return invalid("type {d} contains itself, which only a record or enum of the module's own may", .{part});
+                    work.push(part);
+                }
+            }
+        }
+    }
+
+    /// Type `id` is `ty`, which no other ID may be.
+    fn declare(r: *TypeResolver, id: usize, ty: *const Ty) Invalid!void {
+        const slot = r.declared.getOrPut(util.gpa, ty) catch util.oom();
+        if (slot.found_existing) return invalid("type {s} is declared more than once", .{ty.written()});
         r.tys[id] = ty;
-        return ty;
     }
 
     fn register(r: *TypeResolver) void {
+        for (types.prims, 0..) |p, id| r.declare(id, p) catch unreachable;
         for (r.mod.types, 6..) |*d, id| {
             if (d.tag != tag.record and d.tag != tag.enumeration) continue;
             // A key that is reserved or already taken is only compared with the one known.
             if (r.store.find(d.key) != null or isReserved(d.key)) continue;
             const p = r.store.reserve(if (d.tag == tag.record) .record else .enumeration, d.key, d.flags == 1);
             r.own[id] = p;
-            r.tys[id] = p;
+            r.declare(id, p) catch unreachable;
         }
     }
 
@@ -131,23 +190,30 @@ const TypeResolver = struct {
         defer util.gpa.free(walk.low);
         defer util.gpa.free(walk.on);
         defer walk.stack.deinit();
+        defer walk.path.deinit();
         @memset(walk.index, 0);
         @memset(walk.on, false);
         for (6..n) |id| if (walk.index[id] == 0) walk.visit(@intCast(id));
         for (r.own) |slot| if (slot) |p| {
             p.open = false;
         };
+        // One walk for each question, over all the types: what one type holds, the next need not enter again.
+        var wire: types.Walk = .{};
+        defer wire.deinit();
+        var keys: types.Walk = .{};
+        defer keys.deinit();
         for (r.mod.types, 6..) |*d, id| {
             const ty = r.tys[id].?;
             if (r.own[id]) |p| {
-                if (p.wire and !types.isWire(p)) return invalid("@wire type {s} has a component without a wire schema", .{p.name});
+                if (p.wire and wire.finds(p, types.notWire)) return invalid("@wire type {s} has a component without a wire schema", .{p.name});
             }
-            if ((d.tag == tag.map or d.tag == tag.set) and !types.isHashable(ty.a.?)) return invalid("{s} cannot be a map or set key", .{ty.a.?.written()});
+            if ((d.tag == tag.map or d.tag == tag.set) and keys.finds(ty.a.?, types.notKey)) return invalid("{s} cannot be a map or set key", .{ty.a.?.written()});
         }
     }
 
     /// The strongly connected components of the type table, by Tarjan's
-    /// algorithm. A record or enum on a cycle contains itself.
+    /// algorithm. A record or enum on a cycle contains itself. The path being
+    /// followed is a list, not the native stack: it can be as long as the table.
     const Cycles = struct {
         r: *TypeResolver,
         /// Order of first visit, from 1; 0 is not yet visited.
@@ -156,37 +222,51 @@ const TypeResolver = struct {
         low: []u32,
         on: []bool,
         stack: util.Vec(u32) = .{},
+        path: util.Vec(Step) = .{},
         next: u32 = 1,
 
-        fn visit(c: *Cycles, v: u32) void {
+        /// A type on the path: how many of the types it names have been followed, and whether one of them is itself.
+        const Step = struct { v: u32, done: usize = 0, loops: bool = false };
+
+        fn visit(c: *Cycles, root: u32) void {
+            c.enter(root);
+            while (c.path.len() > 0) {
+                const step = &c.path.slice()[c.path.len() - 1];
+                const v = step.v;
+                const names = c.r.refs.of(v);
+                if (step.done < names.len) {
+                    const w = names[step.done];
+                    step.done += 1;
+                    if (w < 6) continue;
+                    if (w == v) step.loops = true;
+                    if (c.index[w] == 0) c.enter(w) else if (c.on[w]) c.low[v] = @min(c.low[v], c.index[w]);
+                    continue;
+                }
+                const loops = step.loops;
+                _ = c.path.pop();
+                if (c.path.len() > 0) {
+                    const from = c.path.slice()[c.path.len() - 1].v;
+                    c.low[from] = @min(c.low[from], c.low[v]);
+                }
+                if (c.low[v] != c.index[v]) continue;
+                // v is the first of its component: a cycle if it has other members, or refers to itself.
+                const cyclic = loops or c.stack.slice()[c.stack.len() - 1] != v;
+                while (c.stack.pop()) |w| {
+                    c.on[w] = false;
+                    if (cyclic) if (c.r.own[w]) |p| {
+                        p.recursive = true;
+                    };
+                    if (w == v) break;
+                }
+            }
+        }
+        fn enter(c: *Cycles, v: u32) void {
             c.index[v] = c.next;
             c.low[v] = c.next;
             c.next += 1;
             c.stack.push(v);
             c.on[v] = true;
-            var loops = false;
-            const d = &c.r.mod.types[v - 6];
-            for (d.fields) |f| c.edge(v, f.type, &loops);
-            for (d.cases) |cd| for (cd.fields) |f| c.edge(v, f, &loops);
-            for (d.args) |a| c.edge(v, a, &loops);
-            if (c.low[v] != c.index[v]) return;
-            // v is the first of its component: a cycle if it has other members, or refers to itself.
-            const cyclic = loops or c.stack.slice()[c.stack.len() - 1] != v;
-            while (c.stack.pop()) |w| {
-                c.on[w] = false;
-                if (cyclic) if (c.r.own[w]) |p| {
-                    p.recursive = true;
-                };
-                if (w == v) break;
-            }
-        }
-        fn edge(c: *Cycles, v: u32, w: u32, loops: *bool) void {
-            if (w < 6) return;
-            if (w == v) loops.* = true;
-            if (c.index[w] == 0) {
-                c.visit(w);
-                c.low[v] = @min(c.low[v], c.low[w]);
-            } else if (c.on[w]) c.low[v] = @min(c.low[v], c.index[w]);
+            c.path.push(.{ .v = v });
         }
     };
 
@@ -291,11 +371,11 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
         .tys = util.alloc(?*const Ty, n_types),
         .visiting = util.alloc(bool, n_types),
         .own = util.alloc(?*Ty, n_types),
+        .refs = .init(mod.types),
     };
     @memset(resolver.tys, null);
     @memset(resolver.visiting, false);
     @memset(resolver.own, null);
-    for (types.prims, 0..) |p, i| resolver.tys[i] = p;
     resolver.register();
     for (resolver.own, 0..) |slot, id| if (slot) |p| {
         _ = try resolver.build(&mod.types[id - 6], p);
@@ -350,14 +430,14 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
     const entry = &fns[mod.entry];
     if (entry.mode != 1 or entry.params.len != 0 or entry.result != &types.unit_t) return invalid("entry must be a task with signature () -> Unit", .{});
 
-    var program: Program = .{ .store = store, .catalog = catalog, .tys = tys, .imports = imports, .functions = fns, .entry = mod.entry };
+    var program: Program = .{ .store = store, .catalog = catalog, .tys = tys, .declared = resolver.declared, .imports = imports, .functions = fns, .entry = mod.entry };
     for (fns) |*f| try verifyBody(&program, f);
     for (fns) |*f| resolveSlots(f);
     {
         const seen = util.alloc(u8, fns.len);
         defer util.gpa.free(seen);
         @memset(seen, 0);
-        for (0..fns.len) |i| _ = stackNeeds(fns, seen, i);
+        for (0..fns.len) |i| stackNeeds(fns, seen, i);
     }
 
     // Pure functions must form an acyclic call graph.
@@ -368,12 +448,36 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
     return program;
 }
 
-fn checkAcyclic(fns: []const Function, state: []u8, i: usize) Invalid!void {
-    if (state[i] == 2) return;
-    if (state[i] == 1) return invalid("pure function {s} is recursive", .{fns[i].name});
-    state[i] = 1;
-    for (fns[i].code) |ins| if (ins.op == .call) try checkAcyclic(fns, state, ins.a);
-    state[i] = 2;
+/// A function on the chain of calls being followed, and how many of its calls have been.
+/// The chain is a list, not the native stack: every function of a module can call the next.
+const Caller = struct { func: usize, done: usize = 0, s: u32 = 0, r: u32 = 0, d: u32 = 0, known: bool = true };
+
+/// `state` is 0 for a function not yet visited, 1 while its callees are, and 2 once done.
+fn checkAcyclic(fns: []const Function, state: []u8, root: usize) Invalid!void {
+    if (state[root] != 0) return;
+    var chain: util.Vec(Caller) = .{};
+    defer chain.deinit();
+    state[root] = 1;
+    chain.push(.{ .func = root });
+    while (chain.len() > 0) {
+        const top = &chain.slice()[chain.len() - 1];
+        const calls = fns[top.func].calls;
+        if (top.done == calls.len) {
+            state[top.func] = 2;
+            _ = chain.pop();
+            continue;
+        }
+        const callee = calls[top.done].func;
+        top.done += 1;
+        switch (state[callee]) {
+            0 => {
+                state[callee] = 1;
+                chain.push(.{ .func = callee });
+            },
+            1 => return invalid("pure function {s} is recursive", .{fns[callee].name}),
+            else => {},
+        }
+    }
 }
 
 fn typeAt(tys: []const *const Ty, id: u32) Invalid!*const Ty {
@@ -504,7 +608,7 @@ const Body = struct {
     }
     /// A type the instruction produces implicitly must be declared by the module.
     fn declared(b: *Body, t: *const Ty) Invalid!*const Ty {
-        for (b.p.tys) |known| if (known == t) return t;
+        if (b.p.declared.contains(t)) return t;
         return b.err("type {s} is used implicitly but not declared", .{t.written()});
     }
     fn func(b: *Body, idx: u32) Invalid!*const Function {
@@ -904,39 +1008,47 @@ fn verifyBody(p: *const Program, f: *Function) Invalid!void {
     liveness(f, b.succ);
 }
 
-/// Fill in a function's stack needs from its callees'. `seen` is 0 for a
-/// function not yet visited, 1 while its callees are, and 2 once done.
-/// Returns whether the needs are known: false within or above a cycle.
-fn stackNeeds(fns: []Function, seen: []u8, i: usize) bool {
-    switch (seen[i]) {
-        1 => return false,
-        2 => return fns[i].depth != 0,
-        else => {},
-    }
-    seen[i] = 1;
-    const f = &fns[i];
-    var s: u32 = 0;
-    var r: u32 = 0;
-    var d: u32 = 0;
-    var known = true;
-    for (f.calls) |call| {
-        if (!stackNeeds(fns, seen, call.func)) {
-            known = false;
+/// Fill in a function's stack needs from its callees', and theirs first. `seen` is 0 for a
+/// function not yet visited, 1 while its callees are, and 2 once done. The needs of a
+/// function within or above a cycle are not known, and stay zero.
+fn stackNeeds(fns: []Function, seen: []u8, root: usize) void {
+    if (seen[root] != 0) return;
+    var chain: util.Vec(Caller) = .{};
+    defer chain.deinit();
+    seen[root] = 1;
+    chain.push(.{ .func = root });
+    while (chain.len() > 0) {
+        const top = &chain.slice()[chain.len() - 1];
+        const f = &fns[top.func];
+        if (top.done == f.calls.len) {
+            seen[top.func] = 2;
+            if (top.known) {
+                f.stack_s = f.scalar_locals + @max(f.max_s, top.s);
+                f.stack_r = f.ref_locals + @max(f.max_r, top.r);
+                f.depth = top.d + 1;
+            }
+            _ = chain.pop();
+            continue;
+        }
+        const call = f.calls[top.done];
+        if (seen[call.func] == 0) {
+            // Its needs first: this call is looked at again once they are known.
+            seen[call.func] = 1;
+            chain.push(.{ .func = call.func });
+            continue;
+        }
+        top.done += 1;
+        const g = &fns[call.func];
+        if (seen[call.func] == 1 or g.depth == 0) {
+            top.known = false;
             continue;
         }
         // The callee's frame starts where its arguments are, above the
         // caller's locals and the operands beneath them.
-        const g = &fns[call.func];
-        s = @max(s, call.s + g.stack_s);
-        r = @max(r, call.r + g.stack_r);
-        d = @max(d, g.depth);
+        top.s = @max(top.s, call.s + g.stack_s);
+        top.r = @max(top.r, call.r + g.stack_r);
+        top.d = @max(top.d, g.depth);
     }
-    seen[i] = 2;
-    if (!known) return false;
-    f.stack_s = f.scalar_locals + @max(f.max_s, s);
-    f.stack_r = f.ref_locals + @max(f.max_r, r);
-    f.depth = d + 1;
-    return true;
 }
 
 /// Backward dataflow over reference slots: a slot is live before an

@@ -461,6 +461,38 @@ test('verifier rejects invalid modules before execution', () => {
   check(asm(main(`${start} WAIT_EVENT t:0:done\ndone:\n UNIT\n RET`, '[["t",6]]'), timer));
 });
 
+test('the verifier follows a chain as long as the module without recursing', { timeout: 60000 }, () => {
+  // A module can build each type from the next, or have each function call the next, as many
+  // times as it has bytes. Followed on the native stack, such a chain overflows it.
+  const base = () => assemble(asm('.func pure valid [["s",4]] -> 1 locals [["deep",6]]\n BOOL 1\n RET\n.end\n.func task main [] -> 0 locals []\n UNIT\n RET\n.end'));
+  const OPTION = 0x14, MAP = 0x17, RECORD = 0x10, n = 100000;
+
+  // Each type is an Option of the one after it. The pure function's local asks whether the
+  // first can hold a reference, and the map whether it can be a key.
+  const options = base();
+  options.types = Array.from({ length: n }, (_, i) => ({ tag: OPTION, args: [i + 1 < n ? i + 7 : 3] }));
+  options.types.push({ tag: MAP, args: [6, 3] });
+  checkBytes(encodeModule(options));
+
+  // Each @wire record holds the one after it. Asking each in turn whether everything it
+  // holds has a wire schema must not walk the rest of the chain every time.
+  const records = base();
+  records.types = Array.from({ length: n }, (_, i) => ({ tag: RECORD, key: `app.R${i}`, flags: 1, fields: [{ name: 'next', type: i + 1 < n ? i + 7 : 3 }] }));
+  checkBytes(encodeModule(records));
+  records.types[n - 1].fields[0].type = n + 6;
+  records.types.push({ tag: MAP, args: [3, 3] });
+  assert.throws(() => checkBytes(encodeModule(records)), (e) => e instanceof VerifyError && /@wire type app\.R\d+ has a component without a wire schema/.test(e.message));
+
+  // Each function calls the one after it.
+  const calls = base();
+  calls.types = [{ tag: OPTION, args: [3] }];
+  calls.functions = Array.from({ length: n }, (_, i) => ({
+    name: `f${i}`, mode: i ? 0 : 1, params: [], result: 0, locals: [], code: i + 1 < n ? [['CALL', i + 1], ['RET']] : [['UNIT'], ['RET']], cleanups: [], masked: [],
+  }));
+  calls.entry = 0;
+  checkBytes(encodeModule(calls));
+});
+
 test('every example verifies and survives an assembly round trip', async () => {
   const fs = await import('node:fs');
   const dir = new URL('../examples/', import.meta.url);
