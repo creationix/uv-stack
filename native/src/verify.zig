@@ -140,8 +140,7 @@ const TypeResolver = struct {
         for (r.mod.types, 6..) |*d, id| {
             const ty = r.tys[id].?;
             if (r.own[id]) |p| {
-                if (p.wire and p.recursive) return invalid("@wire type {s} contains itself", .{p.sig});
-                if (p.wire and !types.hasChildWhere(p, types.isWire, true)) return invalid("@wire type {s} has a component without a wire schema", .{p.sig});
+                if (p.wire and !types.isWire(p)) return invalid("@wire type {s} has a component without a wire schema", .{p.sig});
             }
             if ((d.tag == tag.map or d.tag == tag.set) and !types.isHashable(ty.a.?)) return invalid("{s} cannot be a map or set key", .{ty.a.?.sig});
         }

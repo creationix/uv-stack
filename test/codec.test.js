@@ -22,6 +22,8 @@ fn valid_topic(s: String) -> Bool {
 @wire enum Command { Subscribe(Topic) = 1; Publish(Topic, Bytes) = 2; Unsubscribe(Topic) = 3; Ping = 4 }
 @wire enum Reply { Message(Topic, Bytes) = 1; Pong = 2 }
 @wire record Pair { name: String; size: Int }
+@wire record Node { value: Int; next: Option<Node> }
+@wire enum Chain { Nil = 0; Cons(Int, Chain) = 1 }
 fn shapes(a: List<Unit>, b: Option<Unit>, c: (Int, Int), d: List<Result<(Pair, Option<Unit>), Byte>>,
           e: Option<Int>, f: List<Int>, g: ${DEEP(64)}, h: List<Bool>, i: List<Command>) -> Unit {}
 task main() -> Unit {}`));
@@ -104,4 +106,33 @@ test('size limits', () => {
   assert.equal(codec('Bytes', 'binary', fits).slice(0, 12), 'ok e0dc2a000');
   assert.equal(codec(DEEP(64), 'binary', hex('01 '.repeat(63) + '00')).slice(0, 5), 'ok 01');
   assert.equal(codec(DEEP(64), 'binary', hex('01 '.repeat(64))), 'err LimitExceeded');
+});
+
+test('types that contain themselves', () => {
+  const NODES = 'ok 02010400 {"value":"1","next":{"Some":{"value":"2","next":"None"}}}';
+  assert.equal(codec('app.Node', 'binary', hex('02 01 04 00')), NODES);
+  assert.equal(codec('app.Node', 'json', text('{"next":{"Some":{"next":"None","value":"2"}},"value":"1"}')), NODES);
+  const CHAIN = 'ok 0102010400 {"Cons":["1",{"Cons":["2","Nil"]}]}';
+  assert.equal(codec('app.Chain', 'binary', hex('01 02 01 04 00')), CHAIN);
+  assert.equal(codec('app.Chain', 'json', text('{"Cons":["1",{"Cons":["2","Nil"]}]}')), CHAIN);
+  assert.equal(codec('app.Chain', 'binary', hex('00')), 'ok 00 "Nil"');
+  assert.equal(codec('app.Node', 'binary', hex('02 01 04')), 'err UnexpectedEnd');
+  assert.equal(codec('app.Node', 'binary', hex('02 02')), 'err InvalidTag');
+  assert.equal(codec('app.Chain', 'json', text('{"Cons":["1",{"Kons":["2","Nil"]}]}')), 'err InvalidTag');
+  assert.equal(codec('app.Chain', 'json', text('{"Cons":["1"]}')), 'err JsonShape');
+
+  // The depth limit is what bounds such a value. A link of Node is a record and an
+  // Option, two levels; a Cons is one, with its fields a level below it.
+  const nodes = (n) => hex('02 01 '.repeat(n - 1) + '02 00');
+  const conses = (n) => hex('01 02 '.repeat(n) + '00');
+  const jsonNodes = (n) => text('{"value":"1","next":{"Some":'.repeat(n - 1) + '{"value":"1","next":"None"}' + '}}'.repeat(n - 1));
+  const jsonConses = (n) => text('{"Cons":["1",'.repeat(n) + '"Nil"' + ']}'.repeat(n));
+  for (const [type, packet, json, most] of [['app.Node', nodes, jsonNodes, 32], ['app.Chain', conses, jsonConses, 63]]) {
+    assert.equal(codec(type, 'binary', packet(most)).slice(0, 3), 'ok ', `${type} binary ${most}`);
+    assert.equal(codec(type, 'binary', packet(most + 1)), 'err LimitExceeded', `${type} binary ${most + 1}`);
+    assert.equal(codec(type, 'json', json(most)).slice(0, 3), 'ok ', `${type} json ${most}`);
+    assert.equal(codec(type, 'json', json(most + 1)), 'err LimitExceeded', `${type} json ${most + 1}`);
+    // Either form of the longest value decodes to the same one.
+    assert.equal(codec(type, 'json', json(most)), codec(type, 'binary', packet(most)));
+  }
 });

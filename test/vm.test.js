@@ -590,6 +590,115 @@ task main() -> Unit {
   assert.deepEqual(out, ['0 1 2 true true', 'a,w0,w1,w2']);
 });
 
+test('a type that holds a recursive type may be numbered before it', async () => {
+  // count's parameter is the first type the compiler numbers, and numbering it leads back to itself.
+  const out = await runSource(`
+fn count(n: Option<Node>) -> Int {
+  match n { Some(x) => 1 + count(x.next)
+    None => 0 }
+}
+record Node { next: Option<Node> }
+task main() -> Unit { print("\\(count(Some(Node(next = Some(Node(next = None))))))") }`);
+  assert.deepEqual(out, ['2']);
+});
+
+test('checking a deeply nested type takes no longer than a shallow one', { timeout: 30000 }, async () => {
+  // append is a pure import, so the VM asks whether its item type can hold a reference.
+  // A walk that visited an Option's payload twice would take 2^64 steps here.
+  const deep = 'Option<'.repeat(64) + 'Unit' + '>'.repeat(64);
+  const out = await runSource(`
+task main() -> Unit {
+  let none: List<${deep}> = []
+  print("\\(none.append(None).len())")
+}`);
+  assert.deepEqual(out, ['1']);
+});
+
+test('checking a type built from shared parts takes no longer than its declarations', { timeout: 30000 }, async () => {
+  // Each record holds the next one twice, so the last is reached along 2^63 paths. The wire
+  // check, the key check and the reference check of a pure import each walk from the first.
+  const records = Array.from({ length: 64 }, (_, i) => {
+    const next = i < 63 ? `R${i + 1}` : 'Int';
+    return `@wire record R${i} { a: ${next}; b: ${next} }`;
+  }).join('\n');
+  const out = await runSource(`${records}
+task main() -> Unit {
+  let keyed = Set<R0>.new()
+  let none: List<R0> = []
+  print("\\(keyed.is_empty()) \\(none.slice(0, 0).len())")
+}`);
+  assert.deepEqual(out, ['true 0']);
+});
+
+test('a routine may take a newtype declared with a predicate below it', async () => {
+  const out = await runSource(`
+fn show(t: Option<Topic>) -> String {
+  match t { Some(topic) => topic.base()
+    None => "rejected" }
+}
+fn valid(s: String) -> Bool { !s.is_empty() }
+newtype Topic(String) where valid
+task main() -> Unit { print(show(Topic.from("news"))); print(show(Topic.from(""))) }`);
+  assert.deepEqual(out, ['news', 'rejected']);
+});
+
+test('a type that contains itself can be encoded and decoded', async () => {
+  const out = await runSource(`
+@wire record Node { value: Int; next: Option<Node> }
+@wire enum Json {
+  Null = 0
+  Flag(Bool) = 1
+  Num(Int) = 2
+  Str(String) = 3
+  Arr(List<Json>) = 4
+  Obj(List<(String, Json)>) = 5
+}
+fn chain(n: Int) -> Node {
+  let mut c = Node(value = n, next = None)
+  let mut i = n - 1
+  loop {
+    if i == 0 { break }
+    c = Node(value = i, next = Some(c))
+    i = i - 1
+  }
+  c
+}
+fn text(b: Bytes) -> String {
+  match String.from_utf8(b) { Some(s) => s
+    None => "not text" }
+}
+fn same_node(r: Result<Node, DecodeError>, n: Node) -> Bool {
+  match r { Ok(m) => m == n
+    Err(_) => false }
+}
+fn same_json(r: Result<Json, DecodeError>, j: Json) -> Bool {
+  match r { Ok(m) => m == j
+    Err(_) => false }
+}
+// Each link is a record and an Option, so link 33 would sit at depth 65.
+task too_deep() -> Unit { let b = chain(33).encode() }
+task main() -> Unit {
+  let two = chain(2)
+  print(text(two.encode_json()))
+  print("\\(two.encode() == b"\\x02\\x01\\x04\\x00") \\(same_node(Node.decode(two.encode()), two)) \\(same_node(Node.decode_json(two.encode_json()), two))")
+  let doc = Json.Obj([("a", Json.Arr([Json.Num(1), Json.Null])), ("b", Json.Flag(true)), ("c", Json.Str("x"))])
+  print(text(doc.encode_json()))
+  print("\\(same_json(Json.decode(doc.encode()), doc)) \\(same_json(Json.decode_json(doc.encode_json()), doc))")
+  let long = chain(32)
+  print("\\(long.encode().len()) \\(same_node(Node.decode(long.encode()), long)) \\(same_node(Node.decode_json(long.encode_json()), long))")
+  let t = spawn too_deep()
+  wait {
+    t.Done => print("encoded")
+    t.Error(e) => print(e.code)
+  }
+}`, { env: { UVSTACK_GC_STRESS: '1' } });
+  assert.deepEqual(out, [
+    '{"value":"1","next":{"Some":{"value":"2","next":"None"}}}', 'true true true',
+    '{"Obj":[["a",{"Arr":[{"Num":"1"},"Null"]}],["b",{"Flag":true}],["c",{"Str":"x"}]]}', 'true true',
+    '64 true true', 'EncodeLimit',
+  ]);
+});
+
 test('run outcome: failures, stalls and exhausted sources', async () => {
   const fails = async (src, code) => assert.rejects(runSource(src), (e) => e.code === code, code);
   await fails('task main() -> Unit { let z = 0; print("\\(1 / z)") }', 'DivideByZero');
@@ -653,11 +762,14 @@ test('static errors', () => {
   rejects(`task t() -> Unit {}\n${main('defer t()')}`, /defer/);
   rejects(`enum E { A = 1 }\n${main('')}`, /@wire/);
   rejects(`@wire enum E { A }\n${main('')}`, /explicit tag/);
+  rejects(`fn show(t: T) -> String { t.base() }\nfn valid(s: Int) -> Bool { true }\nnewtype T(String) where valid\n${main('')}`, /predicate valid must be a fn\(String\) -> Bool/);
   rejects(`@wire record R { m: Map<Int, Int> }\n${main('')}`, /wire schema/);
-  rejects(`@wire record R { next: Option<R> }\n${main('')}`, /R contains itself/);
-  rejects(`@wire enum E { A = 1\n B(List<E>) = 2 }\n${main('')}`, /E contains itself/);
+  rejects(`@wire record R { next: Option<R>\n m: Map<Int, Int> }\n${main('')}`, /wire schema/);
+  rejects(`@wire record A { b: Option<B> }\n@wire record B { a: Option<A>\n c: C }\nrecord C { n: Int }\n${main('')}`, /wire schema/);
+  rejects(`record R { next: Option<R> }\n${main('let b = R(next = None).encode()')}`, /no method encode/);
   rejects(`record R { next: Option<R> }\n@wire record W { r: R }\n${main('')}`, /wire schema/);
   rejects(`record R { next: Option<R> }\n${main('let m = Map<R, Int>.new()')}`, /key: app\.R contains itself/);
+  rejects(`@wire record R { next: Option<R> }\n${main('let m = Map<R, Int>.new()')}`, /key: app\.R contains itself/);
   rejects(`record R { next: Option<R> }\n${main('let s = Set<(Int, R)>.new()')}`, /key: app\.R contains itself/);
   rejects(`record R { kids: Set<R> }\n${main('')}`, /key: app\.R contains itself/);
   // D reaches itself only through C, A and B, which are resolved before it.

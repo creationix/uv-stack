@@ -9,9 +9,27 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 ### Language
 
-- A record or an enum may contain itself, directly or through other types: `enum Expr { Num(Int)  Add(Expr, Expr)  Sum(List<Expr>) }`, one case to a line, is a tree, where before every node had to live in a map and name its children by number. Values are still immutable and built from their parts, so they are trees, never cycles. Equality compares them however deep they go. A type that contains itself has no wire schema and cannot be a map or set key, and one that could never be built, such as `record Node { next: Node }`, is an error. The bytecode format is unchanged, but a module that uses such a type needs a VM from this version on: an older one rejects it as recursive.
+- A record or an enum may contain itself, directly or through other types. This is a tree, where before every node had to live in a map and name its children by number:
+
+  ```uvs
+  enum Expr {
+    Num(Int)
+    Add(Expr, Expr)
+    Sum(List<Expr>)
+  }
+  ```
+
+  Values are still immutable and built from their parts, so they are trees, never cycles. Equality compares them however deep they go. A type that contains itself cannot be a map or set key, and one that could never be built, such as `record Node { next: Node }`, is an error. The bytecode format is unchanged, but a module that uses such a type needs a VM from this version on: an older one rejects it as recursive.
+- A type that contains itself may be `@wire`, in both encodings. This encodes and decodes like any other record:
+
+  ```uvs
+  @wire record Node { value: Int; next: Option<Node> }
+  ```
+
+  The codec's limit of 64 levels is what bounds such a value, here at 32 nodes, so a long sequence belongs in a `List`.
 - `xs.append(x)` returns a new list with `x` at the end, leaving `xs` as it was. It copies the list.
 - A line may end in the `>` that closes type arguments, as a record's `items: List<Item>` does. The next field used to be read as part of that line.
+- A routine may take a newtype whose predicate is declared below it. The compiler used to stop with an internal error.
 
 ### Examples
 
@@ -26,6 +44,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 ### Compiler
 
 - The compiler works out which locals each instruction may still read, as the verifier does for the collector, including a trap's path to its cleanup handler. A store nothing reads again is removed, such as a wait arm's binding of a field that is used once from the stack, and locals of the same type that are never live together share a slot. Over the examples and the UVBox applets, modules shrink from 17,120 to 16,806 bytes and 2,955 to 2,863 instructions, and the locals they declare from 330 to 209. A parked task's frames are smaller by as much: the echo task's goes from 7 slots to 3. Run times are unchanged within measurement noise. No change to the language or the bytecode.
+- Checking whether a type has a wire schema, can be a map or set key, or can hold a reference takes time in proportion to the declarations. It used to double with each declaration that used another one twice, in the compiler and in the VM's verifier, so sixty such declarations never finished.
 
 ## 0.6 · 2026-12-09
 

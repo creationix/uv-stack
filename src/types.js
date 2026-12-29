@@ -27,8 +27,8 @@ export const GENERIC_ARITY = { Option: 1, Result: 2, List: 1, Map: 2, Set: 1, Ta
 
 
 // A record or enum is `recursive` when it contains itself, directly or through
-// other types. Its values nest without bound, so it has no wire schema and is
-// no key. While the compiler is still resolving declarations that is not yet
+// other types. Its values nest without bound, so it is no key. While the
+// compiler is still resolving declarations that is not yet
 // known: the type is `open`, and passes no check.
 
 /** fields: [[name, Ty]] */
@@ -69,30 +69,54 @@ export function children(ty) {
 }
 
 const isPrim = (ty) => PRIMS.includes(ty);
+
+// The three questions below walk everything a type holds. Each walk enters a type once:
+// a declared type can be reached along many paths, and one that contains itself along
+// a cycle, so a walk that followed every path would take time exponential in the number
+// of declarations, or never end. A type met again is skipped as if it had passed: if it
+// did not pass the first time, the walk has already stopped.
+
+/** True when a value of this type has a wire encoding. */
 export function isWire(ty) {
-  if (isPrim(ty)) return true;
-  switch (ty.k) {
-    case 'Option': case 'Result': case 'List': case 'Tuple': return children(ty).every(isWire);
-    case 'record': case 'enum': case 'newtype': return ty.wire && !ty.open && !ty.recursive && children(ty).every(isWire);
-    default: return false;
-  }
+  const seen = new Set();
+  const visit = (t) => {
+    if (isPrim(t)) return true;
+    switch (t.k) {
+      case 'Option': case 'Result': case 'List': case 'Tuple': break;
+      case 'record': case 'enum': case 'newtype': if (!t.wire || t.open) return false; break;
+      default: return false;
+    }
+    if (seen.has(t)) return true;
+    seen.add(t);
+    return children(t).every(visit);
+  };
+  return visit(ty);
 }
+/** True when a value of this type can be a Map or Set key. */
 export function isHashable(ty) {
-  if (isPrim(ty)) return true;
-  switch (ty.k) {
-    case 'Option': case 'Result': case 'Tuple': case 'record': case 'enum': case 'newtype':
-      return !ty.open && !ty.recursive && children(ty).every(isHashable);
-    default: return false;
-  }
+  const seen = new Set();
+  const visit = (t) => {
+    if (isPrim(t)) return true;
+    switch (t.k) {
+      case 'Option': case 'Result': case 'Tuple': case 'newtype': break;
+      case 'record': case 'enum': if (t.open || t.recursive) return false; break;
+      default: return false;
+    }
+    if (seen.has(t)) return true;
+    seen.add(t);
+    return children(t).every(visit);
+  };
+  return visit(ty);
 }
 /** True when a value of this type can contain a handle, task, source or mutable collection. */
 export function hasRef(ty) {
-  const seen = new Set(); // every cycle of types passes through a recursive one: enter each once
+  const seen = new Set();
   const visit = (t) => {
     switch (t.k) {
       case 'Map': case 'Set': case 'Task': case 'Source': case 'opaque': return true;
     }
-    if (t.recursive) { if (seen.has(t)) return false; seen.add(t); }
+    if (seen.has(t)) return false;
+    seen.add(t);
     return children(t).some(visit);
   };
   return visit(ty);
