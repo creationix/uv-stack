@@ -30,6 +30,12 @@ pub const Ty = struct {
     validator: u32 = 0,
     /// Record or tuple: bit i is set when item i is a reference (filled in when the type is interned).
     mask: u64 = 0,
+    /// A record or enum of a module that is still being resolved: it is not
+    /// yet known whether it contains itself, so it passes no check.
+    open: bool = false,
+    /// A record or enum that contains itself, directly or through other types.
+    /// Its values can be nested without bound, so it has no wire schema and is no key.
+    recursive: bool = false,
 
     pub fn isPrim(self: *const Ty) bool {
         return @backingInt(self.kind) <= @backingInt(Kind.bytes);
@@ -100,23 +106,40 @@ pub fn isWire(ty: *const Ty) bool {
     return switch (ty.kind) {
         .unit, .boolean, .byte, .int, .string, .bytes => true,
         .option, .result, .list, .tuple => hasChildWhere(ty, isWire, true),
-        .record, .enumeration, .newtype => ty.wire and hasChildWhere(ty, isWire, true),
+        .newtype => ty.wire,
+        .record, .enumeration => ty.wire and !ty.open and !ty.recursive and hasChildWhere(ty, isWire, true),
         else => false,
     };
 }
 pub fn isHashable(ty: *const Ty) bool {
     return switch (ty.kind) {
         .unit, .boolean, .byte, .int, .string, .bytes => true,
-        .option, .result, .tuple, .record, .enumeration, .newtype => hasChildWhere(ty, isHashable, true),
+        .option, .result, .tuple, .newtype => hasChildWhere(ty, isHashable, true),
+        .record, .enumeration => !ty.open and !ty.recursive and hasChildWhere(ty, isHashable, true),
         else => false,
     };
 }
 /// True when a value of this type can hold a handle, task, source or mutable collection.
 pub fn hasRef(ty: *const Ty) bool {
-    return switch (ty.kind) {
-        .map, .set, .task, .source, .handle => true,
-        else => hasChildWhere(ty, hasRef, false),
-    };
+    var seen: util.Vec(*const Ty) = .{};
+    defer seen.deinit();
+    return hasRefIn(ty, &seen);
+}
+/// `seen` holds the recursive types already entered: every cycle of types passes through one.
+fn hasRefIn(ty: *const Ty, seen: *util.Vec(*const Ty)) bool {
+    switch (ty.kind) {
+        .map, .set, .task, .source, .handle => return true,
+        else => {},
+    }
+    if (ty.recursive) {
+        for (seen.slice()) |t| if (t == ty) return false;
+        seen.push(ty);
+    }
+    if (ty.a) |a| if (hasRefIn(a, seen)) return true;
+    if (ty.b) |b| if (hasRefIn(b, seen)) return true;
+    for (ty.items) |t| if (hasRefIn(t, seen)) return true;
+    for (ty.cases) |c| for (c.fields) |t| if (hasRefIn(t, seen)) return true;
+    return false;
 }
 
 /// Do two nominal declarations have the same key, flags and layout?
@@ -162,6 +185,24 @@ pub const Store = struct {
     pub fn nominal(self: *Store, ty: Ty) ?*const Ty {
         if (self.by_sig.contains(ty.sig)) return null;
         return self.intern(ty);
+    }
+
+    /// Register a record or enum by its key before its fields are resolved,
+    /// so that they can refer to it. `finish` fills it in; it stays `open`
+    /// until the verifier knows which types contain themselves.
+    pub fn reserve(self: *Store, kind: Kind, sig: []const u8, wire: bool) *Ty {
+        const p = util.create(Ty);
+        p.* = .{ .kind = kind, .sig = sig, .wire = wire, .open = true };
+        self.by_sig.put(util.gpa, sig, p) catch util.oom();
+        return p;
+    }
+    pub fn finish(p: *Ty, names: []const []const u8, items: []const *const Ty, cases: []const Case) void {
+        p.names = names;
+        p.items = items;
+        p.mask = maskOf(items);
+        const own = util.dupe(Case, cases);
+        for (own) |*c| c.mask = maskOf(c.fields);
+        p.cases = own;
     }
 
     pub fn tuple(self: *Store, items: []const *const Ty) *const Ty {

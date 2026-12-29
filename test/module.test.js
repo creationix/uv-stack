@@ -427,7 +427,15 @@ test('verifier rejects invalid modules before execution', () => {
     'wrong purity': asm(main(' UNIT\n RET'), '.import [0,"core.print",[4],0,1]'),
     'altered event set': asm(main(' UNIT\n RET'), '.type [17,"uv.TimerEvent",0,[["Tock",0,[]]]]'),
     'redefined host type': asm(main(' UNIT\n RET'), '.type [16,"uv.Timer",0,[]]'),
-    'recursive type': asm(main(' UNIT\n RET'), '.type [20,7]\n.type [22,6]'),
+    'a type that contains itself with no record or enum between': asm(main(' UNIT\n RET'), '.type [20,7]\n.type [22,6]'),
+    'a wire record that contains itself': asm(main(' UNIT\n RET'), '.type [16,"app.R",1,[["next",7]]]\n.type [20,6]'),
+    'a wire record holding a recursive one': asm(main(' UNIT\n RET'), '.type [16,"app.R",0,[["next",7]]]\n.type [20,6]\n.type [16,"app.W",1,[["r",6]]]'),
+    'a recursive type as its own set key': asm(main(' UNIT\n RET'), '.type [16,"app.R",0,[["kids",7]]]\n.type [24,6]'),
+    'a recursive type as a map key': asm(main(' UNIT\n RET'), '.type [16,"app.R",0,[["next",7]]]\n.type [20,6]\n.type [23,6,3]'),
+    'a tuple holding a recursive type as a map key': asm(main(' UNIT\n RET'), '.type [17,"app.A",0,[["One",0,[7]]]]\n.type [17,"app.B",0,[["End",0,[]],["More",1,[6]]]]\n.type [27,[3,7]]\n.type [23,8,3]'),
+    // D (9) reaches itself only through C, A and B, which are numbered before it.
+    'a map key that reaches itself through types settled earlier': asm(main(' UNIT\n RET'), '.type [16,"app.A",0,[["b",7]]]\n.type [16,"app.B",0,[["c",10],["d",11]]]\n.type [16,"app.C",0,[["a",12]]]\n.type [16,"app.D",0,[["c",10]]]\n.type [20,8]\n.type [20,9]\n.type [20,6]\n.type [23,9,3]'),
+    'a reserved record declared with itself inside': asm(main(' UNIT\n RET'), '.type [16,"core.Error",0,[["code",4],["message",4],["native",7]]]\n.type [20,6]'),
     'unhashable map key': asm(main(' UNIT\n RET'), '.type [22,3]\n.type [23,6,3]'),
     'ordinary enum with wire tags': asm(main(' UNIT\n RET'), '.type [17,"app.E",0,[["A",5,[]]]]'),
     'non-task entry': asm('.func fn main [] -> 0 locals []\n UNIT\n RET\n.end'),
@@ -436,6 +444,9 @@ test('verifier rejects invalid modules before execution', () => {
   for (const [name, text] of Object.entries(cases)) {
     assert.throws(() => check(text), VerifyError, name);
   }
+  // A record or an enum may contain itself, directly or through other types, declared in any order.
+  check(asm(main(' UNIT\n RET'), '.type [16,"app.R",0,[["next",7]]]\n.type [20,6]'));
+  check(asm(main(' UNIT\n RET'), '.type [22,7]\n.type [17,"app.A",0,[["One",0,[8]],["Many",1,[6]]]]\n.type [17,"app.B",0,[["End",0,[]],["More",1,[7]]]]'));
   // sanity: the shared prefix itself is valid, so each case fails for its own reason
   check(asm(main(`${start} WAIT_EVENT t:0:done\ndone:\n UNIT\n RET`, '[["t",6]]'), timer));
 });

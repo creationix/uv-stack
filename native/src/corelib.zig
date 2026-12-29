@@ -123,6 +123,13 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             const to = @max(from, clamp(a[2].int, items.len));
             return heap.array(items[from..to], types.listMask(imp.binds.get('T')));
         },
+        .list_append => {
+            const items = a[0].array();
+            const out = heap.newArray(items.len + 1, types.listMask(imp.binds.get('T')));
+            @memcpy(out.items()[0..items.len], items);
+            out.items()[items.len] = a[1];
+            return .{ .obj = &out.obj };
+        },
 
         .map_new => return heap.map(imp.binds.get('K').isRef(), imp.binds.get('V').isRef()),
         .set_new => return heap.map(imp.binds.get('T').isRef(), false),

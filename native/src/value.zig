@@ -298,6 +298,7 @@ pub const Heap = struct {
 };
 
 pub fn equal(ty: *const Ty, a: Value, b: Value) bool {
+    if (ty.recursive) return equalDeep(ty, a, b);
     switch (ty.kind) {
         .unit => return true,
         .boolean => return a.boolean == b.boolean,
@@ -324,6 +325,57 @@ pub fn equal(ty: *const Ty, a: Value, b: Value) bool {
         },
         else => return a.obj == b.obj, // handles, tasks, sources and mutable collections: identity
     }
+}
+
+/// `equal` for a type that contains itself. Its values nest as deep as the
+/// heap allows, so the walk keeps its place in a list, not on the native stack.
+fn equalDeep(ty: *const Ty, a: Value, b: Value) bool {
+    const Frame = struct { ty: *const Ty, a: Value, b: Value, next: usize = 0 };
+    var stack: util.Vec(Frame) = .{};
+    defer stack.deinit();
+    stack.push(.{ .ty = ty, .a = a, .b = b });
+    while (stack.pop()) |f| {
+        if (f.a.obj == f.b.obj) continue; // one immutable value, such as a shared subtree
+        var tys: []const *const Ty = &.{};
+        var xs: []const Value = undefined;
+        var ys: []const Value = undefined;
+        switch (f.ty.kind) {
+            .record, .tuple => {
+                tys = f.ty.items;
+                xs = f.a.array();
+                ys = f.b.array();
+            },
+            .enumeration, .option, .result => {
+                const x = f.a.variant();
+                const y = f.b.variant();
+                if (x.tag != y.tag) return false;
+                tys = f.ty.cases[x.tag].fields;
+                xs = x.fields();
+                ys = y.fields();
+            },
+            .list => {
+                xs = f.a.array();
+                ys = f.b.array();
+                if (xs.len != ys.len) return false;
+            },
+            else => unreachable, // only values with parts are pushed
+        }
+        var i = f.next;
+        while (i < xs.len) : (i += 1) {
+            const t = if (f.ty.kind == .list) f.ty.a.? else tys[i];
+            switch (t.kind) {
+                .record, .tuple, .enumeration, .option, .result, .list => {},
+                else => {
+                    if (!equal(t, xs[i], ys[i])) return false;
+                    continue;
+                },
+            }
+            if (i + 1 < xs.len) stack.push(.{ .ty = f.ty, .a = f.a, .b = f.b, .next = i + 1 });
+            stack.push(.{ .ty = t, .a = xs[i], .b = ys[i] });
+            break;
+        }
+    }
+    return true;
 }
 
 /// Append a canonical key for a hashable value; equal values give equal keys.

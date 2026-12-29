@@ -13,7 +13,10 @@ export const KEYWORDS = new Set(('fn task enum record newtype where let mut if e
   'return break continue true false').split(' '));
 const PUNCT = ['->', '=>', '==', '!=', '<=', '>=', '&&', '||', ...'+-*/%<>=!.,:;(){}[]?@'];
 // A newline directly after one of these continues the current construct.
-const CONTINUES = new Set(['+', '-', '*', '/', '%', '==', '!=', '<', '<=', '>', '>=', '&&', '||', '!', ',', '->', '=>', '=', ':', '.']);
+// `>` is not among them: it also closes type arguments, as in a record's
+// `items: List<Item>`, where the line ends. The parser skips a newline after
+// any binary operator, so a comparison still continues.
+const CONTINUES = new Set(['+', '-', '*', '/', '%', '==', '!=', '<', '<=', '>=', '&&', '||', '!', ',', '->', '=>', '=', ':', '.']);
 const SIMPLE_ESC = { '\\': 92, '"': 34, n: 10, r: 13, t: 9, 0: 0 };
 
 export function lex(src, line0 = 1, col0 = 1) {

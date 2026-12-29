@@ -487,6 +487,109 @@ task main() -> Unit {
   assert.deepEqual(out, ['seen 500, last value 199']);
 });
 
+test('a record or an enum may contain itself', async () => {
+  // Directly, through a list or an option, and through each other. The
+  // collector's stress mode checks every edge of the trees as they are built.
+  const out = await runSource(`
+enum Expr {
+  Num(Int)
+  Neg(Expr)
+  Add(Expr, Expr)
+  Sum(List<Expr>)
+  Named(String, Option<Expr>)
+}
+record Stmt {
+  label: String
+  body: Block
+}
+record Block {
+  items: List<Stmt>
+  env: Map<String, Int>
+}
+fn eval(e: Expr) -> Int {
+  match e {
+    Num(n) => n
+    Neg(Num(n)) => 0 - n
+    Neg(x) => 0 - eval(x)
+    Add(a, b) => eval(a) + eval(b)
+    Sum(xs) => {
+      let mut total = 0
+      for x in xs { total = total + eval(x) }
+      total
+    }
+    Named(_, Some(x)) => eval(x)
+    Named(_, None) => 0
+  }
+}
+fn depth(s: Stmt) -> Int {
+  let mut most = 0
+  for inner in s.body.items {
+    let d = depth(inner)
+    if d > most { most = d }
+  }
+  most + 1
+}
+fn tree() -> Expr {
+  Expr.Add(Expr.Num(2), Expr.Neg(Expr.Sum([Expr.Num(3), Expr.Neg(Expr.Num(4)), Expr.Named("x", Some(Expr.Num(5)))])))
+}
+task main() -> Unit {
+  let e = tree()
+  print("\\(eval(e)) \\(e == tree()) \\(e == Expr.Add(Expr.Num(2), Expr.Num(2))) \\(Expr.Named("y", None) == Expr.Named("y", None))")
+  let none: List<Stmt> = []
+  let env = Map<String, Int>.new()
+  let leaf = Stmt(label = "leaf", body = Block(items = none, env = env))
+  let mid = Stmt(label = "mid", body = Block(items = [leaf, leaf], env = env))
+  let top = Stmt(label = "top", body = Block(items = none.append(mid).append(leaf), env = env))
+  let other = Stmt(label = "leaf", body = Block(items = none, env = Map<String, Int>.new()))
+  // Maps compare by identity, so a statement over another map differs.
+  print("\\(depth(top)) \\(top == top) \\(mid == leaf) \\(leaf == other)")
+}`, { env: { UVSTACK_GC_STRESS: '1' } });
+  assert.deepEqual(out, ['-2 true false true', '3 true false false']);
+});
+
+test('equality on a recursive type does not depend on how deep its values go', async () => {
+  // A million links: a walk that recursed for each would run out of native stack.
+  const out = await runSource(`
+enum Chain {
+  End
+  Link(Int, Chain)
+}
+fn chain(n: Int, last: Int) -> Chain {
+  let mut c = Chain.Link(last, Chain.End)
+  let mut i = 0
+  loop {
+    if i == n { break }
+    c = Chain.Link(i, c)
+    i = i + 1
+  }
+  c
+}
+task main() -> Unit {
+  let a = chain(1000000, 1)
+  print("\\(a == chain(1000000, 1)) \\(a == chain(1000000, 2)) \\(a == chain(999999, 1)) \\(a == a)")
+}`);
+  assert.deepEqual(out, ['true false false true']);
+});
+
+test('append returns a new list and leaves the old one as it was', async () => {
+  const out = await runSource(`
+task main() -> Unit {
+  let none: List<Int> = []
+  let one = none.append(7)
+  let two = one.append(8)
+  print("\\(none.len()) \\(one.len()) \\(two.len()) \\(two == [7, 8]) \\(one == [7])")
+  let mut words = ["a"]
+  let mut i = 0
+  loop {
+    if i == 3 { break }
+    words = words.append("w\\(i)")
+    i = i + 1
+  }
+  print(String.join(words, ","))
+}`, { env: { UVSTACK_GC_STRESS: '1' } });
+  assert.deepEqual(out, ['0 1 2 true true', 'a,w0,w1,w2']);
+});
+
 test('run outcome: failures, stalls and exhausted sources', async () => {
   const fails = async (src, code) => assert.rejects(runSource(src), (e) => e.code === code, code);
   await fails('task main() -> Unit { let z = 0; print("\\(1 / z)") }', 'DivideByZero');
@@ -551,7 +654,20 @@ test('static errors', () => {
   rejects(`enum E { A = 1 }\n${main('')}`, /@wire/);
   rejects(`@wire enum E { A }\n${main('')}`, /explicit tag/);
   rejects(`@wire record R { m: Map<Int, Int> }\n${main('')}`, /wire schema/);
-  rejects(`record R { next: Option<R> }\n${main('')}`, /contains itself/);
+  rejects(`@wire record R { next: Option<R> }\n${main('')}`, /R contains itself/);
+  rejects(`@wire enum E { A = 1\n B(List<E>) = 2 }\n${main('')}`, /E contains itself/);
+  rejects(`record R { next: Option<R> }\n@wire record W { r: R }\n${main('')}`, /wire schema/);
+  rejects(`record R { next: Option<R> }\n${main('let m = Map<R, Int>.new()')}`, /key: app\.R contains itself/);
+  rejects(`record R { next: Option<R> }\n${main('let s = Set<(Int, R)>.new()')}`, /key: app\.R contains itself/);
+  rejects(`record R { kids: Set<R> }\n${main('')}`, /key: app\.R contains itself/);
+  // D reaches itself only through C, A and B, which are resolved before it.
+  rejects(`record A { b: B }\nrecord B { c: Option<C>\n d: Option<D> }\nrecord C { a: Option<A> }\nrecord D { c: Option<C> }\n${main('let m = Map<D, Int>.new()')}`, /key: app\.D contains itself/);
+  rejects(`record A { b: B }\nrecord B { c: Option<C>\n d: Option<D>\n m: Map<D, Int> }\nrecord C { a: Option<A> }\nrecord D { c: Option<C> }\n${main('')}`, /key: app\.D contains itself/);
+  rejects(`record R { next: R }\n${main('')}`, /R can never be built/);
+  rejects(`enum E { A(E)\n B(Int, E) }\n${main('')}`, /E can never be built/);
+  rejects(`record A { b: B }\nrecord B { a: A }\n${main('')}`, /can never be built/);
+  rejects(`record W { r: R }\nrecord R { next: R }\n${main('')}`, /R can never be built/);
+  rejects(`fn p(s: String) -> Bool { true }\nnewtype N(N) where p\n${main('')}`, /must be String/);
   rejects(`fn p(s: String) -> Bool { print(s); true }\nnewtype N(String) where p\n${main('')}`, /validator/);
   rejects(main('let x = 1 < 2 < 3'), /chained/);
   rejects(main('let m = Map<List<Int>, Int>.new()'), /key/);
