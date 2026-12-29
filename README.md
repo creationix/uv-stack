@@ -120,6 +120,9 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 * Published limits: stream chunks up to 64 KiB, `fs.read` up to 1 MiB, accepted-connection queue of
   `min(backlog, 1024)`, UDP receive queue of 1024 datagrams or 4 MiB per socket, 5,000,000 instructions
   per refinement validation.
+* Verifying a module's bodies may take 33,554,432 units of work plus 32 for each byte of the module,
+  where a unit is one set of up to 64 locals copied, compared or kept. That allows a function several
+  thousand locals; the examples take under 2 units a byte. A module that needs more is refused.
 * The VM builds for Linux and macOS. Windows needs the libuv Windows source list in `native/build.zig`
   and has not been tried.
 * There is no extension-operation API yet: the VM links only the catalog it ships with.

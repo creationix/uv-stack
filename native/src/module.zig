@@ -158,6 +158,8 @@ pub const Range = struct { start: u32, end: u32 };
 /// A trap or cancellation at an instruction in `range` continues at `handler`.
 pub const Cleanup = struct { range: Range, handler: u32 };
 pub const Module = struct {
+    /// The module's length in bytes.
+    size: usize,
     types: []const TypeDef,
     imports: []const Import,
     functions: []Function,
@@ -432,7 +434,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
     var rent = &sections[5];
     const entry = try rent.uint();
     try done(rent, 6);
-    return .{ .types = types, .imports = imports, .functions = functions, .entry = entry };
+    return .{ .size = bytes.len, .types = types, .imports = imports, .functions = functions, .entry = entry };
 }
 
 /// Ranges are nonempty, in order, and do not overlap.

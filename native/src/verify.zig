@@ -103,6 +103,34 @@ const Refs = struct {
     }
 };
 
+/// What verifying the bodies of one module may cost. One unit is 64 locals' worth of a
+/// function's local sets, copied, compared or kept. A body costs a few units for each
+/// instruction, so a module is allowed a fixed number for each of its bytes, and some to
+/// start with for a function with many locals. Past that the module is refused: the cost
+/// of verifying it would otherwise grow with the square of its size.
+const Budget = struct {
+    left: u64,
+
+    const base = 1 << 25;
+    const per_byte = 32;
+
+    fn init(module_size: usize) Budget {
+        return .{ .left = base + per_byte * @as(u64, module_size) };
+    }
+    fn spend(b: *Budget, units: usize) Invalid!void {
+        if (units > b.left) return invalid("too many locals for a module of this size: checking its functions takes more than {d} units of work plus {d} for each of its bytes", .{ base, per_byte });
+        b.left -= units;
+    }
+};
+
+/// What the bodies of one module share while they are verified.
+const Shared = struct {
+    budget: Budget,
+    /// The types found to have a wire schema. A type without one ends the verification,
+    /// so one walk serves every instruction that asks.
+    wire: types.Walk = .{},
+};
+
 fn isIdent(s: []const u8, upper_first: bool) bool {
     if (s.len == 0) return false;
     for (s, 0..) |ch, i| {
@@ -183,7 +211,7 @@ const TypeResolver = struct {
 
     /// Once every type is resolved: find the records and enums that contain
     /// themselves, then make the checks that depend on knowing them.
-    fn settle(r: *TypeResolver) Invalid!void {
+    fn settle(r: *TypeResolver, wire: *types.Walk) Invalid!void {
         const n = r.tys.len;
         var walk: Cycles = .{ .r = r, .index = util.alloc(u32, n), .low = util.alloc(u32, n), .on = util.alloc(bool, n) };
         defer util.gpa.free(walk.index);
@@ -197,9 +225,8 @@ const TypeResolver = struct {
         for (r.own) |slot| if (slot) |p| {
             p.open = false;
         };
+        r.spreadRefs();
         // One walk for each question, over all the types: what one type holds, the next need not enter again.
-        var wire: types.Walk = .{};
-        defer wire.deinit();
         var keys: types.Walk = .{};
         defer keys.deinit();
         for (r.mod.types, 6..) |*d, id| {
@@ -209,6 +236,38 @@ const TypeResolver = struct {
             }
             if ((d.tag == tag.map or d.tag == tag.set) and keys.finds(ty.a.?, types.notKey)) return invalid("{s} cannot be a map or set key", .{ty.a.?.written()});
         }
+    }
+
+    /// A type that holds one which can hold a reference can hold one too. Each type knew
+    /// that of its parts when it was made, except where a part was a record or enum of the
+    /// module's own that was not yet filled in. So spread it from each type to its holders.
+    fn spreadRefs(r: *TypeResolver) void {
+        const n = r.tys.len;
+        // The holders of each type, one type after another.
+        const starts = util.alloc(usize, n + 1);
+        defer util.gpa.free(starts);
+        @memset(starts, 0);
+        for (r.refs.ids) |part| starts[part + 1] += 1;
+        for (1..n + 1) |i| starts[i] += starts[i - 1];
+        const holders = util.alloc(u32, r.refs.ids.len);
+        defer util.gpa.free(holders);
+        const fill = util.dupe(usize, starts[0..n]);
+        defer util.gpa.free(fill);
+        var work: util.Vec(u32) = .{};
+        defer work.deinit();
+        for (6..n) |id| {
+            for (r.refs.of(@intCast(id))) |part| {
+                holders[fill[part]] = @intCast(id);
+                fill[part] += 1;
+            }
+            if (r.tys[id].?.holds_ref) work.push(@intCast(id));
+        }
+        while (work.pop()) |id| for (holders[starts[id]..starts[id + 1]]) |holder| {
+            const ty = r.tys[holder].?;
+            if (ty.holds_ref) continue;
+            types.markHoldsRef(ty);
+            work.push(holder);
+        };
     }
 
     /// The strongly connected components of the type table, by Tarjan's
@@ -293,12 +352,15 @@ const TypeResolver = struct {
             tag.enumeration => {
                 if (d.cases.len == 0) return invalid("enum {s} has no cases", .{d.key});
                 const cases = util.alloc(types.Case, d.cases.len);
+                // An enum may have as many cases as the module has room for.
+                var names: std.StringHashMapUnmanaged(void) = .empty;
+                defer names.deinit(util.gpa);
+                var tags: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                defer tags.deinit(util.gpa);
                 for (d.cases, 0..) |cd, i| {
                     if (!isIdent(cd.name, true)) return invalid("invalid case name \"{s}\" in {s}", .{ cd.name, d.key });
-                    for (cases[0..i]) |prev| {
-                        if (std.mem.eql(u8, prev.name, cd.name)) return invalid("duplicate case {s} in {s}", .{ cd.name, d.key });
-                        if (prev.tag == cd.wire_tag) return invalid("duplicate wire tag {d} in {s}", .{ cd.wire_tag, d.key });
-                    }
+                    if ((names.getOrPut(util.gpa, cd.name) catch util.oom()).found_existing) return invalid("duplicate case {s} in {s}", .{ cd.name, d.key });
+                    if ((tags.getOrPut(util.gpa, cd.wire_tag) catch util.oom()).found_existing) return invalid("duplicate wire tag {d} in {s}", .{ cd.wire_tag, d.key });
                     if (d.flags == 0 and cd.wire_tag != i) return invalid("ordinary enum {s} must use declaration ordinals as tags", .{d.key});
                     if (cd.fields.len > types.max_fields) return invalid("case {s} of {s} has more than {d} fields", .{ cd.name, d.key, types.max_fields });
                     const fields = util.alloc(*const Ty, cd.fields.len);
@@ -382,19 +444,20 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
     };
     const tys = util.alloc(*const Ty, n_types);
     for (tys, 0..) |*t, id| t.* = try resolver.get(@intCast(id));
-    try resolver.settle();
+    var shared: Shared = .{ .budget = .init(mod.size) };
+    defer shared.wire.deinit();
+    try resolver.settle(&shared.wire);
 
     // ---- imports
     const imports = util.alloc(Import, mod.imports.len);
+    var instantiations: std.HashMapUnmanaged(Instantiation, void, Instantiation.Same, std.hash_map.default_max_load_percentage) = .empty;
+    defer instantiations.deinit(util.gpa);
     for (mod.imports, 0..) |m, i| {
         if (m.kind == 1 and m.pure == 1) return invalid("UV import {s} cannot be pure", .{m.key});
         const params = try typeList(tys, m.params);
         const result = try typeAt(tys, m.result);
-        for (imports[0..i]) |prev| {
-            if (prev.kind == m.kind and prev.result == result and std.mem.eql(u8, prev.key, m.key) and std.mem.eql(*const Ty, prev.params, params)) {
-                return invalid("duplicate import {s}", .{m.key});
-            }
-        }
+        const slot = instantiations.getOrPut(util.gpa, .{ .kind = m.kind, .key = m.key, .params = params, .result = result }) catch util.oom();
+        if (slot.found_existing) return invalid("duplicate import {s}", .{m.key});
         const found = catalog.resolve(m.kind, m.key, params, result) orelse
             return invalid("no host operation matches {s} {s} with this signature", .{ if (m.kind == 1) "UV" else "NATIVE", m.key });
         if (cat.Catalog.purityOf(found) != m.pure) return invalid("import {s} declares the wrong purity", .{m.key});
@@ -431,7 +494,7 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
     if (entry.mode != 1 or entry.params.len != 0 or entry.result != &types.unit_t) return invalid("entry must be a task with signature () -> Unit", .{});
 
     var program: Program = .{ .store = store, .catalog = catalog, .tys = tys, .declared = resolver.declared, .imports = imports, .functions = fns, .entry = mod.entry };
-    for (fns) |*f| try verifyBody(&program, f);
+    for (fns) |*f| try verifyBody(&program, &shared, f);
     for (fns) |*f| resolveSlots(f);
     {
         const seen = util.alloc(u8, fns.len);
@@ -480,6 +543,27 @@ fn checkAcyclic(fns: []const Function, state: []u8, root: usize) Invalid!void {
     }
 }
 
+/// What makes two imports the same one: an operation and its concrete types.
+const Instantiation = struct {
+    kind: u8,
+    key: []const u8,
+    params: []const *const Ty,
+    result: *const Ty,
+
+    const Same = struct {
+        pub fn hash(_: Same, x: Instantiation) u64 {
+            var h = std.hash.Wyhash.init(x.kind);
+            h.update(x.key);
+            h.update(std.mem.sliceAsBytes(x.params));
+            h.update(std.mem.asBytes(&x.result));
+            return h.final();
+        }
+        pub fn eql(_: Same, x: Instantiation, y: Instantiation) bool {
+            return x.kind == y.kind and x.result == y.result and std.mem.eql(u8, x.key, y.key) and std.mem.eql(*const Ty, x.params, y.params);
+        }
+    };
+};
+
 fn typeAt(tys: []const *const Ty, id: u32) Invalid!*const Ty {
     if (id >= tys.len) return invalid("type ID {d} is out of range", .{id});
     return tys[id];
@@ -513,10 +597,65 @@ fn resolveSlots(f: *Function) void {
 /// types on the reference stack, and which locals are definitely initialized.
 /// `cleanup` marks code reached by unwinding: a landing pad, which runs the
 /// deferred calls still pending and ends in RESUME.
-const State = struct { s: []const *const Ty, r: []const *const Ty, init: []u64, cleanup: bool };
+const State = struct { s: Stack, r: Stack, init: []u64, cleanup: bool };
+
+/// One operand as the verifier sees it: its type, and the operands beneath it.
+const Operand = struct { ty: *const Ty, below: ?*const Operand, depth: u32 };
+
+/// An operand stack, named by the operand on top. Pushing makes no copy of what is beneath,
+/// and two stacks that hold the same types are the same operand, so a body costs the same
+/// to verify however deep its stacks go: a list literal pushes every item before it makes
+/// the list.
+const Stack = struct {
+    top: ?*const Operand = null,
+
+    fn len(s: Stack) usize {
+        return if (s.top) |t| t.depth else 0;
+    }
+    fn pop(s: *Stack) ?*const Ty {
+        const t = s.top orelse return null;
+        s.top = t.below;
+        return t.ty;
+    }
+};
+
+/// The operands of one body, found by type and what is beneath.
+const Operands = struct {
+    known: std.HashMapUnmanaged(*const Operand, void, Same, std.hash_map.default_max_load_percentage) = .empty,
+
+    const Same = struct {
+        pub fn hash(_: Same, x: *const Operand) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(std.mem.asBytes(&x.ty));
+            h.update(std.mem.asBytes(&x.below));
+            return h.final();
+        }
+        pub fn eql(_: Same, x: *const Operand, y: *const Operand) bool {
+            return x.ty == y.ty and x.below == y.below;
+        }
+    };
+
+    fn deinit(o: *Operands) void {
+        var all = o.known.keyIterator();
+        while (all.next()) |operand| util.gpa.destroy(operand.*);
+        o.known.deinit(util.gpa);
+    }
+    fn push(o: *Operands, s: *Stack, ty: *const Ty) void {
+        const probe: Operand = .{ .ty = ty, .below = s.top, .depth = @intCast(s.len() + 1) };
+        if (o.known.getKey(&probe)) |known| {
+            s.top = known;
+            return;
+        }
+        const made = util.create(Operand);
+        made.* = probe;
+        o.known.put(util.gpa, made, {}) catch util.oom();
+        s.top = made;
+    }
+};
 
 const Body = struct {
     p: *const Program,
+    shared: *Shared,
     f: *Function,
     states: []?State,
     work: util.Vec(u32) = .{},
@@ -524,9 +663,10 @@ const Body = struct {
     max_stack: usize = 0,
     max_s: usize = 0,
     max_r: usize = 0,
+    operands: Operands = .{},
     // working copy for the instruction being checked
-    ss: util.Vec(*const Ty) = .{},
-    rs: util.Vec(*const Ty) = .{},
+    ss: Stack = .{},
+    rs: Stack = .{},
     init: []u64,
     cleanup: bool = false,
     /// Each instruction's successors on normal paths, recorded as they are
@@ -540,18 +680,17 @@ const Body = struct {
     }
 
     fn flow(b: *Body, target: u32) Invalid!void {
-        const s = b.ss.slice();
-        const r = b.rs.slice();
+        const s = b.ss;
+        const r = b.rs;
+        try b.shared.budget.spend(b.init.len);
         if (target >= b.states.len) {
             if (target == b.states.len) return b.err("control reaches the end of the body", .{});
             return b.err("branch target {d} is outside the body", .{target});
         }
-        if (b.recording) {
-            const out = &b.succ[b.pc];
-            if (std.mem.indexOfScalar(u32, out.slice(), target) == null) out.push(target);
-        }
+        // A target may be recorded twice, where a table names it twice.
+        if (b.recording) b.succ[b.pc].push(target);
         if (b.states[target]) |*known| {
-            if (!std.mem.eql(*const Ty, known.s, s) or !std.mem.eql(*const Ty, known.r, r)) return b.err("operand stacks disagree at join {d}", .{target});
+            if (known.s.top != s.top or known.r.top != r.top) return b.err("operand stacks disagree at join {d}", .{target});
             if (known.cleanup != b.cleanup) return b.err("cleanup and ordinary code join at {d}", .{target});
             var changed = false;
             for (known.init, b.init) |*have, new| {
@@ -561,11 +700,11 @@ const Body = struct {
             }
             if (changed) b.work.push(target);
         } else {
-            b.states[target] = .{ .s = util.dupe(*const Ty, s), .r = util.dupe(*const Ty, r), .init = util.dupe(u64, b.init), .cleanup = b.cleanup };
+            b.states[target] = .{ .s = s, .r = r, .init = util.dupe(u64, b.init), .cleanup = b.cleanup };
             b.work.push(target);
-            b.max_stack = @max(b.max_stack, s.len + r.len);
-            b.max_s = @max(b.max_s, s.len);
-            b.max_r = @max(b.max_r, r.len);
+            b.max_stack = @max(b.max_stack, s.len() + r.len());
+            b.max_s = @max(b.max_s, s.len());
+            b.max_r = @max(b.max_r, r.len());
         }
     }
     fn next(b: *Body) Invalid!void {
@@ -573,11 +712,11 @@ const Body = struct {
     }
     /// Flow to `target` with `extra` pushed, each value on the stack of its kind.
     fn flowWith(b: *Body, target: u32, extra: []const *const Ty) Invalid!void {
-        const s_depth = b.ss.len();
-        const r_depth = b.rs.len();
+        const s = b.ss;
+        const r = b.rs;
         for (extra) |t| b.put(t);
-        defer b.ss.list.shrinkRetainingCapacity(s_depth);
-        defer b.rs.list.shrinkRetainingCapacity(r_depth);
+        defer b.ss = s;
+        defer b.rs = r;
         return b.flow(target);
     }
 
@@ -593,7 +732,7 @@ const Body = struct {
     }
     /// Push without flowing on.
     fn put(b: *Body, t: *const Ty) void {
-        if (t.isRef()) b.rs.push(t) else b.ss.push(t);
+        b.operands.push(if (t.isRef()) &b.rs else &b.ss, t);
     }
     fn initialized(b: *Body, slot: u32) Invalid!void {
         if ((b.init[slot / 64] >> @intCast(slot % 64)) & 1 == 0) return b.err("local {d} may be uninitialized", .{slot});
@@ -641,25 +780,18 @@ const Body = struct {
     /// operand stacks empty and the locals as they are.
     fn flowHandler(b: *Body) Invalid!void {
         const c = handlerAt(b.f.cleanups, b.pc) orelse return;
-        const s_depth = b.ss.len();
-        const r_depth = b.rs.len();
-        const saved = util.dupe(*const Ty, b.ss.slice());
-        const saved_r = util.dupe(*const Ty, b.rs.slice());
-        defer util.gpa.free(saved);
-        defer util.gpa.free(saved_r);
+        const s = b.ss;
+        const r = b.rs;
         const was = b.cleanup;
-        b.ss.clear();
-        b.rs.clear();
+        b.ss = .{};
+        b.rs = .{};
         b.cleanup = true;
         b.recording = false;
         defer {
             b.recording = true;
             b.cleanup = was;
-            b.ss.clear();
-            b.ss.pushSlice(saved);
-            b.rs.clear();
-            b.rs.pushSlice(saved_r);
-            std.debug.assert(b.ss.len() == s_depth and b.rs.len() == r_depth);
+            b.ss = s;
+            b.rs = r;
         }
         try b.flow(c);
     }
@@ -672,7 +804,7 @@ const Body = struct {
     fn wire(b: *Body, id: u32) Invalid!*const Ty {
         try b.noPure();
         const t = try b.ty(id);
-        if (!types.isWire(t)) return b.err("{s} has no wire schema", .{t.written()});
+        if (b.shared.wire.finds(t, types.notWire)) return b.err("{s} has no wire schema", .{t.written()});
         return t;
     }
     fn push(b: *Body, t: *const Ty) Invalid!void {
@@ -742,24 +874,24 @@ const Body = struct {
             },
             .dup => {
                 const t = try b.popScalar();
-                b.ss.push(t);
+                b.put(t);
                 try b.push(t);
             },
             .dupr => {
                 const t = try b.popRef();
-                b.rs.push(t);
+                b.put(t);
                 try b.push(t);
             },
             .swap => {
                 const y = try b.popScalar();
                 const x = try b.popScalar();
-                b.ss.push(y);
+                b.put(y);
                 try b.push(x);
             },
             .swapr => {
                 const y = try b.popRef();
                 const x = try b.popRef();
-                b.rs.push(y);
+                b.put(y);
                 try b.push(x);
             },
             .iadd, .isub, .imul, .idiv, .irem => {
@@ -893,8 +1025,8 @@ const Body = struct {
                 try b.ordinary("RET");
                 const result = b.f.result;
                 if (result.isRef() != (ins.op == .retr)) return b.err("the result type is {s}: scalars use RET and references use RETR", .{result.written()});
-                const own = if (result.isRef()) b.rs.slice() else b.ss.slice();
-                if (b.ss.len() + b.rs.len() != 1 or own.len != 1 or own[0] != result) return b.err("RET needs exactly [{s}] on the stack", .{result.written()});
+                const own = if (result.isRef()) b.rs else b.ss;
+                if (b.ss.len() + b.rs.len() != 1 or own.len() != 1 or own.top.?.ty != result) return b.err("RET needs exactly [{s}] on the stack", .{result.written()});
             },
             .fail => {
                 try b.noPure();
@@ -933,12 +1065,14 @@ const Body = struct {
                 try b.suspends();
                 const arms = b.f.waits[ins.a];
                 if (arms.len == 0) return b.err("WAIT_EVENT needs at least one arm", .{});
-                for (arms, 0..) |arm, i| {
+                var seen: std.AutoHashMapUnmanaged([2]u32, void) = .empty;
+                defer seen.deinit(util.gpa);
+                for (arms) |arm| {
                     const owner = try b.local(arm.local);
                     try b.initialized(arm.local);
                     const kinds = b.p.catalog.eventCases(owner) orelse return b.err("local {d} has type {s}, which is not an event source", .{ arm.local, owner.written() });
                     if (arm.kind >= kinds.len) return b.err("{s} has no event kind {d}", .{ owner.written(), arm.kind });
-                    for (arms[0..i]) |prev| if (prev.local == arm.local and prev.kind == arm.kind) return b.err("duplicate (local, kind) arm", .{});
+                    if ((seen.getOrPut(util.gpa, .{ arm.local, arm.kind }) catch util.oom()).found_existing) return b.err("duplicate (local, kind) arm", .{});
                     // The arm's target starts with the kind's fields on the stack.
                     try b.flowWith(arm.target, kinds[arm.kind].fields);
                 }
@@ -949,28 +1083,34 @@ const Body = struct {
 };
 
 pub fn inRange(ranges: []const module.Range, pc: u32) bool {
-    for (ranges) |r| {
-        if (pc < r.start) return false;
-        if (pc < r.end) return true;
+    // The ranges are in order and apart: the first that ends past `pc` is the only one that can hold it.
+    var lo: usize = 0;
+    var hi = ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (ranges[mid].end <= pc) lo = mid + 1 else hi = mid;
     }
-    return false;
+    return lo < ranges.len and ranges[lo].start <= pc;
 }
 /// The handler for a trap at `pc`, if a cleanup range covers it.
 pub fn handlerAt(cleanups: []const module.Cleanup, pc: u32) ?u32 {
-    for (cleanups) |c| {
-        if (pc < c.range.start) return null;
-        if (pc < c.range.end) return c.handler;
+    var lo: usize = 0;
+    var hi = cleanups.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (cleanups[mid].range.end <= pc) lo = mid + 1 else hi = mid;
     }
-    return null;
+    return if (lo < cleanups.len and cleanups[lo].range.start <= pc) cleanups[lo].handler else null;
 }
 
-fn verifyBody(p: *const Program, f: *Function) Invalid!void {
+fn verifyBody(p: *const Program, shared: *Shared, f: *Function) Invalid!void {
     const words = f.locals.len / 64 + 1;
-    var b: Body = .{ .p = p, .f = f, .states = util.alloc(?State, f.code.len), .init = util.alloc(u64, words), .succ = util.alloc(util.Vec(u32), f.code.len) };
+    var b: Body = .{ .p = p, .shared = shared, .f = f, .states = util.alloc(?State, f.code.len), .init = util.alloc(u64, words), .succ = util.alloc(util.Vec(u32), f.code.len) };
     for (b.succ) |*v| v.* = .{};
     defer {
         for (b.succ) |*v| v.deinit();
         util.gpa.free(b.succ);
+        b.operands.deinit();
     }
     @memset(b.states, null);
     @memset(b.init, 0);
@@ -981,12 +1121,13 @@ fn verifyBody(p: *const Program, f: *Function) Invalid!void {
     while (b.work.pop()) |pc| {
         b.pc = pc;
         const s = b.states[pc].?;
-        b.ss.clear();
-        b.ss.pushSlice(s.s);
-        b.rs.clear();
-        b.rs.pushSlice(s.r);
+        try shared.budget.spend(words);
+        b.ss = s.s;
+        b.rs = s.r;
         @memcpy(b.init, s.init);
         b.cleanup = s.cleanup;
+        // Where this instruction leads is recorded afresh each time it is checked.
+        b.succ[pc].clear();
         try b.flowHandler();
         try b.step();
     }
@@ -1002,10 +1143,10 @@ fn verifyBody(p: *const Program, f: *Function) Invalid!void {
     var calls: util.Vec(Call) = .{};
     for (f.code, b.states) |ins, s| if (ins.op == .call) {
         const callee = &p.functions[ins.a];
-        calls.push(.{ .func = ins.a, .s = @intCast(s.?.s.len - callee.scalar_params), .r = @intCast(s.?.r.len - callee.ref_params) });
+        calls.push(.{ .func = ins.a, .s = @intCast(s.?.s.len() - callee.scalar_params), .r = @intCast(s.?.r.len() - callee.ref_params) });
     };
     f.calls = calls.toOwned();
-    liveness(f, b.succ);
+    try liveness(f, b.succ, &shared.budget);
 }
 
 /// Fill in a function's stack needs from its callees', and theirs first. `seen` is 0 for a
@@ -1057,10 +1198,11 @@ fn stackNeeds(fns: []Function, seen: []u8, root: usize) void {
 /// handler counts too, without the trapping instruction's write, since the
 /// instruction never completed. Instructions still name locals by
 /// declaration index here; the bits are reference slots.
-fn liveness(f: *Function, succ: []const util.Vec(u32)) void {
+fn liveness(f: *Function, succ: []const util.Vec(u32), budget: *Budget) Invalid!void {
     const words: usize = (f.ref_locals + 63) / 64;
     if (words == 0) return;
     const n = f.code.len;
+    try budget.spend(n * words);
     const live = util.alloc(u64, n * words);
     @memset(live, 0);
     const out = util.alloc(u64, words);
@@ -1073,35 +1215,66 @@ fn liveness(f: *Function, succ: []const util.Vec(u32)) void {
             set_[slot / 64] &= ~(@as(u64, 1) << @intCast(slot % 64));
         }
     };
-    var changed = true;
-    while (changed) {
-        changed = false;
-        var pc = n;
-        while (pc > 0) {
-            pc -= 1;
-            @memset(out, 0);
-            for (succ[pc].slice()) |s| for (out, live[s * words ..][0..words]) |*o, l| {
-                o.* |= l;
-            };
-            const ins = f.code[pc];
-            switch (ins.op) {
-                .setr, .teer => bit.clear(out, f.slots[ins.a]),
-                else => {},
-            }
-            if (handlerAt(f.cleanups, @intCast(pc))) |h| for (out, live[h * words ..][0..words]) |*o, l| {
-                o.* |= l;
-            };
-            switch (ins.op) {
-                .getr => bit.set(out, f.slots[ins.a]),
-                .wait_event => for (f.waits[ins.a]) |arm| bit.set(out, f.slots[arm.local]),
-                else => {},
-            }
-            const have = live[pc * words ..][0..words];
-            if (!std.mem.eql(u64, have, out)) {
-                @memcpy(have, out);
-                changed = true;
-            }
+
+    // The instructions that read each instruction's set: those that lead to it, and those
+    // whose trap it handles. Listed one instruction after another.
+    const starts = util.alloc(usize, n + 1);
+    defer util.gpa.free(starts);
+    @memset(starts, 0);
+    for (succ) |list| for (list.slice()) |s| {
+        starts[s + 1] += 1;
+    };
+    for (f.cleanups) |c| starts[c.handler + 1] += c.range.end - c.range.start;
+    for (1..n + 1) |i| starts[i] += starts[i - 1];
+    const readers = util.alloc(u32, starts[n]);
+    defer util.gpa.free(readers);
+    const fill = util.dupe(usize, starts[0..n]);
+    defer util.gpa.free(fill);
+    for (succ, 0..) |list, pc| for (list.slice()) |s| {
+        readers[fill[s]] = @intCast(pc);
+        fill[s] += 1;
+    };
+    for (f.cleanups) |c| for (c.range.start..c.range.end) |pc| {
+        readers[fill[c.handler]] = @intCast(pc);
+        fill[c.handler] += 1;
+    };
+
+    // Every instruction once, the last first, and then again whenever a set it reads has
+    // grown. A sweep over the whole body for each change would take a sweep for each block
+    // of a body laid out backwards.
+    var work: util.Vec(u32) = .{};
+    defer work.deinit();
+    const waiting = util.alloc(bool, n);
+    defer util.gpa.free(waiting);
+    @memset(waiting, true);
+    for (0..n) |pc| work.push(@intCast(pc));
+    while (work.pop()) |pc| {
+        waiting[pc] = false;
+        try budget.spend(words * (succ[pc].len() + 2));
+        @memset(out, 0);
+        for (succ[pc].slice()) |s| for (out, live[s * words ..][0..words]) |*o, l| {
+            o.* |= l;
+        };
+        const ins = f.code[pc];
+        switch (ins.op) {
+            .setr, .teer => bit.clear(out, f.slots[ins.a]),
+            else => {},
         }
+        if (handlerAt(f.cleanups, pc)) |h| for (out, live[h * words ..][0..words]) |*o, l| {
+            o.* |= l;
+        };
+        switch (ins.op) {
+            .getr => bit.set(out, f.slots[ins.a]),
+            .wait_event => for (f.waits[ins.a]) |arm| bit.set(out, f.slots[arm.local]),
+            else => {},
+        }
+        const have = live[pc * words ..][0..words];
+        if (std.mem.eql(u64, have, out)) continue;
+        @memcpy(have, out);
+        for (readers[starts[pc]..starts[pc + 1]]) |reader| if (!waiting[reader]) {
+            waiting[reader] = true;
+            work.push(reader);
+        };
     }
     f.live = live;
     f.live_words = @intCast(words);
