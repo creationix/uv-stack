@@ -106,7 +106,7 @@ const TypeResolver = struct {
         const d = &r.mod.types[id - 6];
         const ty = try r.build(d, null);
         r.visiting[id] = false;
-        for (r.tys[0..]) |other| if (other == ty) return invalid("type {s} is declared more than once", .{ty.sig});
+        for (r.tys[0..]) |other| if (other == ty) return invalid("type {s} is declared more than once", .{ty.written()});
         r.tys[id] = ty;
         return ty;
     }
@@ -140,9 +140,9 @@ const TypeResolver = struct {
         for (r.mod.types, 6..) |*d, id| {
             const ty = r.tys[id].?;
             if (r.own[id]) |p| {
-                if (p.wire and !types.isWire(p)) return invalid("@wire type {s} has a component without a wire schema", .{p.sig});
+                if (p.wire and !types.isWire(p)) return invalid("@wire type {s} has a component without a wire schema", .{p.name});
             }
-            if ((d.tag == tag.map or d.tag == tag.set) and !types.isHashable(ty.a.?)) return invalid("{s} cannot be a map or set key", .{ty.a.?.sig});
+            if ((d.tag == tag.map or d.tag == tag.set) and !types.isHashable(ty.a.?)) return invalid("{s} cannot be a map or set key", .{ty.a.?.written()});
         }
     }
 
@@ -208,7 +208,7 @@ const TypeResolver = struct {
                     Store.finish(p, names, items, &.{});
                     return p;
                 }
-                return r.nominal(.{ .kind = .record, .sig = d.key, .wire = d.flags == 1, .names = names, .items = items });
+                return r.nominal(.{ .kind = .record, .name = d.key, .wire = d.flags == 1, .names = names, .items = items });
             },
             tag.enumeration => {
                 if (d.cases.len == 0) return invalid("enum {s} has no cases", .{d.key});
@@ -229,7 +229,7 @@ const TypeResolver = struct {
                     Store.finish(p, &.{}, &.{}, cases);
                     return p;
                 }
-                return r.nominal(.{ .kind = .enumeration, .sig = d.key, .wire = d.flags == 1, .cases = cases });
+                return r.nominal(.{ .kind = .enumeration, .name = d.key, .wire = d.flags == 1, .cases = cases });
             },
             tag.newtype => {
                 if (d.base != 4) return invalid("refinement {s} must be based on String", .{d.key});
@@ -237,9 +237,9 @@ const TypeResolver = struct {
                 if (f.mode != 2 or f.params.len != 1 or f.params[0] != 4 or f.result != 1) {
                     return invalid("validator of {s} must be a pure (String) -> Bool function", .{d.key});
                 }
-                return r.nominal(.{ .kind = .newtype, .sig = d.key, .wire = d.flags == 1, .a = &types.string_t, .validator = d.validator });
+                return r.nominal(.{ .kind = .newtype, .name = d.key, .wire = d.flags == 1, .a = &types.string_t, .validator = d.validator });
             },
-            tag.handle => return r.nominal(.{ .kind = .handle, .sig = d.key }),
+            tag.handle => return r.nominal(.{ .kind = .handle, .name = d.key }),
             tag.tuple => {
                 if (d.args.len < 2) return invalid("a tuple needs at least two fields", .{});
                 if (d.args.len > types.max_fields) return invalid("a tuple has more than {d} fields", .{types.max_fields});
@@ -259,7 +259,7 @@ const TypeResolver = struct {
                     tag.task => .task,
                     else => .source,
                 };
-                if (kind == .source and a.kind != .enumeration) return invalid("Source<{s}>: event set must be an enum", .{a.sig});
+                if (kind == .source and a.kind != .enumeration) return invalid("Source<{s}>: event set must be an enum", .{a.written()});
                 return r.store.generic(kind, a, b);
             },
         }
@@ -267,13 +267,13 @@ const TypeResolver = struct {
 
     /// Reserved keys must match the catalog's descriptor; other keys are registered.
     fn nominal(r: *TypeResolver, ty: Ty) Invalid!*const Ty {
-        if (ty.wire and !types.hasChildWhere(&ty, types.isWire, true)) return invalid("@wire type {s} has a component without a wire schema", .{ty.sig});
-        if (r.store.find(ty.sig)) |known| {
-            if (!types.sameLayout(known, &ty)) return invalid("{s} does not match its reserved descriptor or is declared twice", .{ty.sig});
+        if (ty.wire and !types.hasChildWhere(&ty, types.isWire, true)) return invalid("@wire type {s} has a component without a wire schema", .{ty.name});
+        if (r.store.find(ty.name)) |known| {
+            if (!types.sameLayout(known, &ty)) return invalid("{s} does not match its reserved descriptor or is declared twice", .{ty.name});
             return known;
         }
-        if (isReserved(ty.sig)) return invalid("unknown reserved type {s}", .{ty.sig});
-        if (ty.kind == .handle) return invalid("opaque host type {s} has no provider", .{ty.sig});
+        if (isReserved(ty.name)) return invalid("unknown reserved type {s}", .{ty.name});
+        if (ty.kind == .handle) return invalid("opaque host type {s} has no provider", .{ty.name});
         return r.store.nominal(ty).?;
     }
 };
@@ -485,7 +485,7 @@ const Body = struct {
     }
     fn expect(b: *Body, want: *const Ty) Invalid!void {
         const got = if (want.isRef()) try b.popRef() else try b.popScalar();
-        if (got != want) return b.err("expected {s} on the stack, found {s}", .{ want.sig, got.sig });
+        if (got != want) return b.err("expected {s} on the stack, found {s}", .{ want.written(), got.written() });
     }
     /// Push without flowing on.
     fn put(b: *Body, t: *const Ty) void {
@@ -505,7 +505,7 @@ const Body = struct {
     /// A type the instruction produces implicitly must be declared by the module.
     fn declared(b: *Body, t: *const Ty) Invalid!*const Ty {
         for (b.p.tys) |known| if (known == t) return t;
-        return b.err("type {s} is used implicitly but not declared", .{t.sig});
+        return b.err("type {s} is used implicitly but not declared", .{t.written()});
     }
     fn func(b: *Body, idx: u32) Invalid!*const Function {
         if (idx >= b.p.functions.len) return b.err("function index {d} is out of range", .{idx});
@@ -568,7 +568,7 @@ const Body = struct {
     fn wire(b: *Body, id: u32) Invalid!*const Ty {
         try b.noPure();
         const t = try b.ty(id);
-        if (!types.isWire(t)) return b.err("{s} has no wire schema", .{t.sig});
+        if (!types.isWire(t)) return b.err("{s} has no wire schema", .{t.written()});
         return t;
     }
     fn push(b: *Body, t: *const Ty) Invalid!void {
@@ -589,13 +589,13 @@ const Body = struct {
             .bytes => try b.push(&T.bytes_t),
             .get, .getr => {
                 const t = try b.local(ins.a);
-                if (t.isRef() != (ins.op == .getr)) return b.err("local {d} has type {s}: scalars use GET and references use GETR", .{ ins.a, t.sig });
+                if (t.isRef() != (ins.op == .getr)) return b.err("local {d} has type {s}: scalars use GET and references use GETR", .{ ins.a, t.written() });
                 try b.initialized(ins.a);
                 try b.push(t);
             },
             .set, .setr => {
                 const t = try b.local(ins.a);
-                if (t.isRef() != (ins.op == .setr)) return b.err("local {d} has type {s}: scalars use SET and references use SETR", .{ ins.a, t.sig });
+                if (t.isRef() != (ins.op == .setr)) return b.err("local {d} has type {s}: scalars use SET and references use SETR", .{ ins.a, t.written() });
                 try b.expect(t);
                 b.init[ins.a / 64] |= @as(u64, 1) << @intCast(ins.a % 64);
                 try b.next();
@@ -603,7 +603,7 @@ const Body = struct {
             .tee, .teer => {
                 // SET then GET of the same local: store the top value and leave it there.
                 const t = try b.local(ins.a);
-                if (t.isRef() != (ins.op == .teer)) return b.err("local {d} has type {s}: scalars use TEE and references use TEER", .{ ins.a, t.sig });
+                if (t.isRef() != (ins.op == .teer)) return b.err("local {d} has type {s}: scalars use TEE and references use TEER", .{ ins.a, t.written() });
                 try b.expect(t);
                 b.init[ins.a / 64] |= @as(u64, 1) << @intCast(ins.a % 64);
                 try b.push(t);
@@ -691,7 +691,7 @@ const Body = struct {
             .eq_bytes => {
                 // Two values of one type that is represented as bytes: String, Bytes or a refinement.
                 const t = try b.popRef();
-                if (t.kind != .string and t.kind != .bytes and t.kind != .newtype) return b.err("EQ_BYTES is not defined for {s}", .{t.sig});
+                if (t.kind != .string and t.kind != .bytes and t.kind != .newtype) return b.err("EQ_BYTES is not defined for {s}", .{t.written()});
                 try b.expect(t);
                 try b.push(&T.bool_t);
             },
@@ -707,29 +707,29 @@ const Body = struct {
             },
             .record => {
                 const t = try b.ty(ins.a);
-                if (!t.isAggregate()) return b.err("{s} is not a record or tuple", .{t.sig});
+                if (!t.isAggregate()) return b.err("{s} is not a record or tuple", .{t.written()});
                 try b.popArgs(t.items);
                 try b.push(t);
             },
             .field, .fieldr => {
                 const t = try b.ty(ins.a);
-                if (!t.isAggregate()) return b.err("{s} is not a record or tuple", .{t.sig});
+                if (!t.isAggregate()) return b.err("{s} is not a record or tuple", .{t.written()});
                 if (ins.b >= t.items.len) return b.err("field ordinal {d} is out of range", .{ins.b});
                 const item = t.items[ins.b];
-                if (item.isRef() != (ins.op == .fieldr)) return b.err("field {d} has type {s}: scalars use FIELD and references use FIELDR", .{ ins.b, item.sig });
+                if (item.isRef() != (ins.op == .fieldr)) return b.err("field {d} has type {s}: scalars use FIELD and references use FIELDR", .{ ins.b, item.written() });
                 try b.expect(t);
                 try b.push(item);
             },
             .case => {
                 const t = try b.ty(ins.a);
-                if (!t.isSum()) return b.err("{s} is not a sum type", .{t.sig});
+                if (!t.isSum()) return b.err("{s} is not a sum type", .{t.written()});
                 if (ins.b >= t.cases.len) return b.err("case ordinal {d} is out of range", .{ins.b});
                 try b.popArgs(t.cases[ins.b].fields);
                 try b.push(t);
             },
             .@"switch" => {
                 const t = try b.ty(ins.a);
-                if (!t.isSum()) return b.err("{s} is not a sum type", .{t.sig});
+                if (!t.isSum()) return b.err("{s} is not a sum type", .{t.written()});
                 const targets = b.f.tables[ins.b];
                 if (targets.len != t.cases.len) return b.err("SWITCH needs exactly one target per case", .{});
                 try b.expect(t);
@@ -744,19 +744,19 @@ const Body = struct {
                 const t = try b.popRef();
                 if (t.kind != .list) return b.err("LIST_AT needs a List", .{});
                 const item = t.a.?;
-                if (item.isRef() != (ins.op == .list_atr)) return b.err("{s}: scalar elements use LIST_AT and references use LIST_ATR", .{t.sig});
+                if (item.isRef() != (ins.op == .list_atr)) return b.err("{s}: scalar elements use LIST_AT and references use LIST_ATR", .{t.written()});
                 try b.push(item);
             },
             .refine => {
                 try b.noPure();
                 const t = try b.ty(ins.a);
-                if (t.kind != .newtype) return b.err("{s} is not a refinement", .{t.sig});
+                if (t.kind != .newtype) return b.err("{s} is not a refinement", .{t.written()});
                 try b.expect(&T.string_t);
                 try b.push(try b.declared(store.option(t)));
             },
             .base => {
                 const t = try b.ty(ins.a);
-                if (t.kind != .newtype) return b.err("{s} is not a refinement", .{t.sig});
+                if (t.kind != .newtype) return b.err("{s} is not a refinement", .{t.written()});
                 try b.expect(t);
                 try b.push(&T.string_t);
             },
@@ -788,9 +788,9 @@ const Body = struct {
             .ret, .retr => {
                 try b.ordinary("RET");
                 const result = b.f.result;
-                if (result.isRef() != (ins.op == .retr)) return b.err("the result type is {s}: scalars use RET and references use RETR", .{result.sig});
+                if (result.isRef() != (ins.op == .retr)) return b.err("the result type is {s}: scalars use RET and references use RETR", .{result.written()});
                 const own = if (result.isRef()) b.rs.slice() else b.ss.slice();
-                if (b.ss.len() + b.rs.len() != 1 or own.len != 1 or own[0] != result) return b.err("RET needs exactly [{s}] on the stack", .{result.sig});
+                if (b.ss.len() + b.rs.len() != 1 or own.len != 1 or own[0] != result) return b.err("RET needs exactly [{s}] on the stack", .{result.written()});
             },
             .fail => {
                 try b.noPure();
@@ -832,8 +832,8 @@ const Body = struct {
                 for (arms, 0..) |arm, i| {
                     const owner = try b.local(arm.local);
                     try b.initialized(arm.local);
-                    const kinds = b.p.catalog.eventCases(owner) orelse return b.err("local {d} has type {s}, which is not an event source", .{ arm.local, owner.sig });
-                    if (arm.kind >= kinds.len) return b.err("{s} has no event kind {d}", .{ owner.sig, arm.kind });
+                    const kinds = b.p.catalog.eventCases(owner) orelse return b.err("local {d} has type {s}, which is not an event source", .{ arm.local, owner.written() });
+                    if (arm.kind >= kinds.len) return b.err("{s} has no event kind {d}", .{ owner.written(), arm.kind });
                     for (arms[0..i]) |prev| if (prev.local == arm.local and prev.kind == arm.kind) return b.err("duplicate (local, kind) arm", .{});
                     // The arm's target starts with the kind's fields on the stack.
                     try b.flowWith(arm.target, kinds[arm.kind].fields);

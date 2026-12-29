@@ -53,16 +53,16 @@ export function compile(source, { prefix = 'app', catalog = CATALOG } = {}) {
 class Builder {
   constructor() {
     this.mod = { types: [], imports: [], functions: [], entry: 0 };
-    this.sigIds = new Map(T.PRIMS.map((p, i) => [p.sig, i]));
+    this.ids = new Map(T.PRIMS.map((p, i) => [p, i]));
     this.importIds = new Map();
     this.fnIndex = new Map();
   }
   tid(ty) {
-    const known = this.sigIds.get(ty.sig);
+    const known = this.ids.get(ty);
     if (known !== undefined) return known;
     // A type that contains itself takes its ID first, so that its fields can
     // name it. Any other follows the types it uses.
-    const take = () => { const id = 6 + this.mod.types.length; this.mod.types.push(null); this.sigIds.set(ty.sig, id); return id; };
+    const take = () => { const id = 6 + this.mod.types.length; this.mod.types.push(null); this.ids.set(ty, id); return id; };
     const early = ty.recursive ? take() : undefined;
     let def;
     switch (ty.k) {
@@ -78,16 +78,18 @@ class Builder {
     }
     // Numbering what this type holds can come back round to it, when it holds a type
     // that contains itself and was reached first: then it already has its ID.
-    const id = early ?? this.sigIds.get(ty.sig) ?? take();
+    const id = early ?? this.ids.get(ty) ?? take();
     this.mod.types[id - 6] = def;
     return id;
   }
   importId(entry, params, result, binds) {
-    const id = `${entry.kind} ${entry.key}(${params.map((p) => p.sig)})${result.sig}`;
+    // An instantiation is named by the IDs of its types, taken in the order its entry lists them.
+    const types = { params: params.map((p) => this.tid(p)), result: this.tid(result) };
+    const id = `${entry.kind} ${entry.key}(${types.params})${types.result}`;
     let i = this.importIds.get(id);
     if (i === undefined) {
       i = this.mod.imports.length;
-      this.mod.imports.push({ kind: entry.kind, key: entry.key, params: params.map((p) => this.tid(p)), result: this.tid(result), pure: purityOf(entry, binds) });
+      this.mod.imports.push({ kind: entry.kind, key: entry.key, ...types, pure: purityOf(entry, binds) });
       this.importIds.set(id, i);
     }
     return i;
@@ -258,7 +260,7 @@ class Compiler {
     if (arity !== undefined) {
       if (t.args.length !== arity) fail(`${t.name} takes ${arity} type argument(s)`, t);
       const args = t.args.map((a) => this.type(a));
-      if (t.name === 'Map' || t.name === 'Set') this.whenSettled(() => { if (!T.isHashable(args[0])) fail(`${args[0].sig} cannot be a ${t.name} key${keyReason(args[0])}`, t); });
+      if (t.name === 'Map' || t.name === 'Set') this.whenSettled(() => { if (!T.isHashable(args[0])) fail(`${T.show(args[0])} cannot be a ${t.name} key${keyReason(args[0])}`, t); });
       if (t.name === 'Source' && args[0].k !== 'enum') fail('Source<E> needs an event-set enum', t);
       return T.GENERICS[t.name](...args);
     }
@@ -283,7 +285,7 @@ class Compiler {
 function keyReason(ty, seen = new Set()) {
   if (seen.has(ty)) return '';
   seen.add(ty);
-  if (ty.recursive) return `: ${ty.sig} contains itself`;
+  if (ty.recursive) return `: ${T.show(ty)} contains itself`;
   return T.children(ty).map((t) => keyReason(t, seen)).find(Boolean) ?? '';
 }
 
@@ -578,12 +580,12 @@ class FnGen {
   // ---- type helpers
 
   must(t, want, node, what = 'expression') {
-    if (t !== Never && t.sig !== want.sig) fail(`${what} has type ${t.sig}, expected ${want.sig}`, node);
+    if (t !== Never && t !== want) fail(`${what} has type ${T.show(t)}, expected ${T.show(want)}`, node);
   }
   join(a, b, node) {
     if (a === Never) return b;
     if (b === Never) return a;
-    if (a.sig !== b.sig) fail(`branches have different types: ${a.sig} and ${b.sig}`, node);
+    if (a !== b) fail(`branches have different types: ${T.show(a)} and ${T.show(b)}`, node);
     return a;
   }
   taskOnly(node, what) { if (!this.r.task) fail(`${what} is only allowed in a task`, node); }
@@ -627,7 +629,7 @@ class FnGen {
         const w = this.awaited(n, ty, rest);
         if (w) { w.awaitOf = ty; break; } // the wait that follows takes over the UV instruction just emitted
         if (Array.isArray(n.binding)) {
-          if (ty.k !== 'Tuple' || ty.items.length !== 2) fail(`cannot destructure ${ty.sig} as a pair`, n);
+          if (ty.k !== 'Tuple' || ty.items.length !== 2) fail(`cannot destructure ${T.show(ty)} as a pair`, n);
           const id = this.b.tid(ty);
           this.op(['DUP'], 1);
           this.op(['FIELD', id, 0], 0, ty.items[0]);
@@ -742,7 +744,7 @@ class FnGen {
       case 'return': {
         if (this.r.never) fail(`${this.r.decl.name} is declared -> Never and cannot return`, n);
         if (n.value) this.must(this.expr(n.value, this.r.ret), this.r.ret, n.value, 'returned value');
-        else { if (this.r.ret !== Unit) fail(`a bare return needs the function to return Unit, not ${this.r.ret.sig}`, n); this.op(['UNIT'], 1); }
+        else { if (this.r.ret !== Unit) fail(`a bare return needs the function to return Unit, not ${T.show(this.r.ret)}`, n); this.op(['UNIT'], 1); }
         this.ret();
         return Never;
       }
@@ -783,7 +785,7 @@ class FnGen {
       if (typeof part === 'string') this.op(['STRING', part], 1);
       else {
         const t = this.value(part);
-        if (!(t.k in TO_STRING)) fail(`cannot interpolate a value of type ${t.sig}`, part);
+        if (!(t.k in TO_STRING)) fail(`cannot interpolate a value of type ${T.show(t)}`, part);
         if (TO_STRING[t.k]) this.native(TO_STRING[t.k], [t], Str);
       }
       if (!first) this.native('core.string.concat', [Str, Str], Str);
@@ -842,7 +844,7 @@ class FnGen {
       if (op === '!=') this.op(['NOT'], 0);
       return Bool;
     }
-    if (lt !== Int && lt !== Byte) fail(`ordered comparison is not defined for ${lt.sig}`, n);
+    if (lt !== Int && lt !== Byte) fail(`ordered comparison is not defined for ${T.show(lt)}`, n);
     this.op([(lt === Int ? 'I' : 'B') + ORDER[op]], -1);
     return Bool;
   }
@@ -878,7 +880,7 @@ class FnGen {
 
   forLoop(n) {
     const listTy = this.value(n.iter);
-    if (listTy.k !== 'List') fail(`for needs a List, found ${listTy.sig}`, n.iter);
+    if (listTy.k !== 'List') fail(`for needs a List, found ${T.show(listTy)}`, n.iter);
     const list = this.temp(listTy), index = this.temp(Int);
     const head = this.label(true), next = this.label(), end = this.label();
     this.op(['SET', list], -1);
@@ -912,8 +914,8 @@ class FnGen {
 
   tryOp(n) {
     const t = this.value(n.value), ret = this.r.ret;
-    if (t.k !== 'Option' && t.k !== 'Result') fail(`? needs an Option or Result, found ${t.sig}`, n);
-    if (ret.k !== t.k || (t.k === 'Result' && ret.b.sig !== t.b.sig)) fail(`? on ${t.sig} cannot return early from a function returning ${ret.sig}`, n);
+    if (t.k !== 'Option' && t.k !== 'Result') fail(`? needs an Option or Result, found ${T.show(t)}`, n);
+    if (ret.k !== t.k || (t.k === 'Result' && ret.b !== t.b)) fail(`? on ${T.show(t)} cannot return early from a function returning ${T.show(ret)}`, n);
     const good = this.label(), bad = this.label();
     if (!this.dead) {
       // None arrives with nothing on the stack; Some, Ok and Err arrive with their one field.
@@ -941,23 +943,23 @@ class FnGen {
         names.add(p.name);
         p.ty = ty;
         return WILD;
-      case 'unit': if (ty !== Unit) fail(`() does not match ${ty.sig}`, p); return { id: '()', args: [] };
+      case 'unit': if (ty !== Unit) fail(`() does not match ${T.show(ty)}`, p); return { id: '()', args: [] };
       case 'tuple':
-        if (ty.k !== 'Tuple' || ty.items.length !== 2) fail(`a pair pattern does not match ${ty.sig}`, p);
+        if (ty.k !== 'Tuple' || ty.items.length !== 2) fail(`a pair pattern does not match ${T.show(ty)}`, p);
         p.ty = ty;
         return { id: 'tuple', args: p.args.map((a, i) => this.checkPattern(a, ty.items[i], names)) };
       case 'lit': {
         const litTy = { int: ty === Byte ? Byte : Int, bool: Bool, str: Str, bytes: Bytes }[p.lit];
-        if (litTy !== ty) fail(`this literal does not match ${ty.sig}`, p);
+        if (litTy !== ty) fail(`this literal does not match ${T.show(ty)}`, p);
         if (ty === Byte && (p.v < 0n || p.v > 255n)) fail(`${p.v} does not fit in a Byte`, p);
         if (ty === Bool) return { id: String(p.v), args: [] };
         return { id: `lit:${p.lit === 'bytes' ? toHex(p.v) : p.v}`, args: [] };
       }
       case 'case': {
-        const cases = T.casesOf(ty) ?? fail(`${ty.sig} has no cases to match`, p);
-        if (p.qualifier && this.c.typeOfName({ k: 'name', name: p.qualifier, pos: p.pos })?.sig !== ty.sig) fail(`${p.qualifier} is not the matched type ${ty.sig}`, p);
+        const cases = T.casesOf(ty) ?? fail(`${T.show(ty)} has no cases to match`, p);
+        if (p.qualifier && this.c.typeOfName({ k: 'name', name: p.qualifier, pos: p.pos }) !== ty) fail(`${p.qualifier} is not the matched type ${T.show(ty)}`, p);
         const ord = cases.findIndex((c) => c.name === p.name);
-        if (ord < 0) fail(`${ty.sig} has no case ${p.name}`, p);
+        if (ord < 0) fail(`${T.show(ty)} has no case ${p.name}`, p);
         const fields = cases[ord].fields;
         if (p.args.length !== fields.length) fail(`${p.name} has ${fields.length} field(s), the pattern has ${p.args.length}`, p);
         p.ty = ty; p.ord = ord;
@@ -1038,7 +1040,7 @@ class FnGen {
       if (!useful(rows, row, [subject])) fail('this arm can never match; earlier arms cover it', arm);
       rows.push(row);
     });
-    if (useful(rows, [WILD], [subject])) fail(`match on ${subject.sig} is not exhaustive`, n);
+    if (useful(rows, [WILD], [subject])) fail(`match on ${T.show(subject)} is not exhaustive`, n);
 
     const tmp = this.temp(subject), end = this.label();
     this.op(['SET', tmp], -1);
@@ -1065,9 +1067,9 @@ class FnGen {
     const seen = new Set();
     const arms = n.arms.map((arm) => {
       const v = n.awaitOf ? { ty: n.awaitOf } : this.lookup(arm.source) ?? fail(`wait arms name a local source; ${arm.source} is not a local`, arm);
-      const kinds = eventsFor(v.ty) ?? fail(`${arm.source} has type ${v.ty.sig}, which is not an event source`, arm);
+      const kinds = eventsFor(v.ty) ?? fail(`${arm.source} has type ${T.show(v.ty)}, which is not an event source`, arm);
       const ord = kinds.findIndex((e) => e.name === arm.kind);
-      if (ord < 0) fail(`${v.ty.sig} has no event kind ${arm.kind}`, arm);
+      if (ord < 0) fail(`${T.show(v.ty)} has no event kind ${arm.kind}`, arm);
       if (seen.has(`${arm.source}.${arm.kind}`)) fail(`${arm.source}.${arm.kind} appears twice in this wait`, arm);
       seen.add(`${arm.source}.${arm.kind}`);
       return { arm, slot: v.slot, ord, fields: kinds[ord].fields, label: this.label() };
@@ -1111,7 +1113,7 @@ class FnGen {
     if (ty) return this.construct(n.name, ty, [], exp, n);
     const rec = this.value(n.obj);
     const at = rec.k === 'record' ? rec.fields.findIndex((f) => f[0] === n.name) : -1;
-    if (at < 0) fail(`${rec.sig} has no field ${n.name}`, n);
+    if (at < 0) fail(`${T.show(rec)} has no field ${n.name}`, n);
     this.op(['FIELD', this.b.tid(rec), at], 0, rec.fields[at][1]);
     return rec.fields[at][1];
   }
@@ -1132,9 +1134,9 @@ class FnGen {
         ty = found[0];
       }
     }
-    const cases = T.casesOf(ty) ?? fail(`${ty.sig} has no cases`, node);
+    const cases = T.casesOf(ty) ?? fail(`${T.show(ty)} has no cases`, node);
     const ord = cases.findIndex((c) => c.name === name);
-    if (ord < 0) fail(`${ty.sig} has no case ${name}`, node);
+    if (ord < 0) fail(`${T.show(ty)} has no case ${name}`, node);
     const c = cases[ord];
     if (args.length !== c.fields.length) fail(`${name} takes ${c.fields.length} argument(s), found ${args.length}`, node);
     args.forEach((a, i) => {
@@ -1210,7 +1212,7 @@ class FnGen {
   }
 
   record(ty, n) {
-    if (n.args.length !== ty.fields.length) fail(`${ty.sig} has ${ty.fields.length} field(s), found ${n.args.length}`, n);
+    if (n.args.length !== ty.fields.length) fail(`${T.show(ty)} has ${ty.fields.length} field(s), found ${n.args.length}`, n);
     n.args.forEach((a, i) => {
       const [fname, fty] = ty.fields[i];
       if (a.name !== fname) fail(`record fields are written in declaration order as name = value; expected ${fname}`, n);
@@ -1227,7 +1229,7 @@ class FnGen {
     if (name === 'new' && (ty.k === 'Map' || ty.k === 'Set')) return this.importCall(`core.${ty.k.toLowerCase()}.new`, n.args, ty, n);
     if (name === 'decode' || name === 'decode_json') {
       this.impure(n, 'decoding');
-      if (!T.isWire(ty)) fail(`${ty.sig} has no wire schema`, n);
+      if (!T.isWire(ty)) fail(`${T.show(ty)} has no wire schema`, n);
       one(Bytes);
       const res = T.Result(ty, DECODE_ERROR);
       this.b.tid(res);
@@ -1246,7 +1248,7 @@ class FnGen {
     const key = VALUE_METHODS[ty.k] && `${VALUE_METHODS[ty.k]}.${name}`;
     const typeKey = ty === Int ? `core.int.${name}` : key;
     if (typeKey && this.c.catalog.some((e) => e.key === typeKey)) return this.importCall(typeKey, n.args, exp, n);
-    return fail(`${ty.sig} has no operation ${name}`, n);
+    return fail(`${T.show(ty)} has no operation ${name}`, n);
   }
 
   /** `value.method(args)` */
@@ -1276,7 +1278,7 @@ class FnGen {
     if (recv.k === 'opaque') key = name === 'close' || name === 'released' ? `handle.${name}` : `${HANDLE_FAMILY[recv.key] ?? 'handle'}.${name}`;
     else if (recv.k === 'Source' && name === 'dispose') key = 'source.dispose';
     else if (VALUE_METHODS[recv.k]) key = `${VALUE_METHODS[recv.k]}.${name}`;
-    if (!key || !this.c.catalog.some((e) => e.key === key)) fail(`${recv.sig} has no method ${name}`, n);
+    if (!key || !this.c.catalog.some((e) => e.key === key)) fail(`${T.show(recv)} has no method ${name}`, n);
     return this.importCall(key, n.args, exp, n, recv, defer);
   }
 
@@ -1301,10 +1303,10 @@ class FnGen {
         const a = argNodes[i - (recv ? 1 : 0)];
         if (!a.k && a.name) fail('named arguments are only for record construction', node);
         const wants = cands.map((c) => T.subst(c.params[i], c.binds));
-        ty = this.value(a.k ? a : a.value, wants.every((w) => w && w.sig === wants[0].sig) ? wants[0] : undefined);
+        ty = this.value(a.k ? a : a.value, wants.every((w) => w && w === wants[0]) ? wants[0] : undefined);
       }
       cands = cands.filter((c) => T.unify(c.params[i], ty, c.binds));
-      if (cands.length === 0) fail(`${key} does not accept ${ty.sig} as argument ${i + 1}`, node);
+      if (cands.length === 0) fail(`${key} does not accept ${T.show(ty)} as argument ${i + 1}`, node);
     }
     if (cands.length > 1) fail(`call to ${key} is ambiguous`, node);
     const { entry, params: pats, binds } = cands[0];

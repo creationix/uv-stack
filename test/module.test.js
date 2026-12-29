@@ -451,6 +451,12 @@ test('verifier rejects invalid modules before execution', () => {
   // Such a type may be @wire when everything it holds is, itself included.
   check(asm(main(' UNIT\n RET'), '.type [16,"app.R",1,[["next",7]]]\n.type [20,6]'));
   check(asm(main(' UNIT\n RET'), '.type [22,7]\n.type [17,"app.A",1,[["One",1,[8]],["Many",2,[6]]]]\n.type [17,"app.B",1,[["End",0,[]],["More",1,[7]]]]'));
+  // A tuple of two of the tuple before it, sixty times over, is sixty types. Written out the
+  // last is 2^61 Ints, so a message that names it stops spelling it out.
+  const pairs = Array.from({ length: 60 }, (_, i) => `.type [27,[${i ? i + 5 : 3},${i ? i + 5 : 3}]]`).join('\n');
+  check(asm(main(' UNIT\n RET'), pairs));
+  assert.throws(() => check(asm(main(' INT 1\n SET x\n UNIT\n RET', '[["x",65]]'), pairs)),
+    (e) => e instanceof VerifyError && e.message.length < 400 && /has type \(+Int,Int\)\S*\.\.\.: scalars use SET/.test(e.message));
   // sanity: the shared prefix itself is valid, so each case fails for its own reason
   check(asm(main(`${start} WAIT_EVENT t:0:done\ndone:\n UNIT\n RET`, '[["t",6]]'), timer));
 });

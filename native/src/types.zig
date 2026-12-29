@@ -1,5 +1,10 @@
 //! Resolved type descriptions. Every type is interned in a `Store`, so two
 //! types are the same exactly when their pointers are equal.
+//!
+//! A type built from others (an Option, a tuple and the like) is found by its
+//! kind and the pointers of its parts, never by a name spelled out from them.
+//! A tuple of two of the tuple before it, thirty times over, is thirty types,
+//! and its written form is a billion bytes.
 const std = @import("std");
 const util = @import("util.zig");
 
@@ -15,8 +20,9 @@ pub const Case = struct {
 
 pub const Ty = struct {
     kind: Kind,
-    /// Canonical signature; nominal types use their stable key.
-    sig: []const u8,
+    /// The name of a primitive or of a pattern variable, or the stable key of a nominal type.
+    /// A type built from others has none: `written` spells it out.
+    name: []const u8 = "",
     wire: bool = false,
     a: ?*const Ty = null,
     b: ?*const Ty = null,
@@ -51,6 +57,67 @@ pub const Ty = struct {
     pub fn isRef(self: *const Ty) bool {
         return @backingInt(self.kind) > @backingInt(Kind.int);
     }
+
+    /// The type as a message writes it, such as `Map<String,(Int,app.Item)>`. One too long to
+    /// be worth reading is cut short, which also keeps the work in proportion to what is
+    /// shown. The text is never freed: a message that names a type ends the load.
+    pub fn written(self: *const Ty) []const u8 {
+        var out: util.Vec(u8) = .{};
+        self.write(&out);
+        if (out.len() > shown) {
+            out.list.shrinkRetainingCapacity(shown);
+            out.pushSlice("...");
+        }
+        return out.toOwned();
+    }
+    fn write(self: *const Ty, out: *util.Vec(u8)) void {
+        if (out.len() > shown) return;
+        if (self.kind == .tuple) {
+            out.push('(');
+            for (self.items, 0..) |t, i| {
+                if (i > 0) out.push(',');
+                t.write(out);
+            }
+            out.push(')');
+        } else if (genericName(self.kind)) |generic| {
+            out.pushSlice(generic);
+            out.push('<');
+            self.a.?.write(out);
+            if (self.b) |b| {
+                out.push(',');
+                b.write(out);
+            }
+            out.push('>');
+        } else out.pushSlice(self.name);
+    }
+};
+
+/// The most bytes of a type that a message spells out.
+const shown = 200;
+
+const generics = .{ .{ "Option", Kind.option }, .{ "Result", Kind.result }, .{ "List", Kind.list }, .{ "Map", Kind.map }, .{ "Set", Kind.set }, .{ "Task", Kind.task }, .{ "Source", Kind.source } };
+fn genericName(kind: Kind) ?[]const u8 {
+    inline for (generics) |row| if (kind == row[1]) return row[0];
+    return null;
+}
+fn genericKind(name: []const u8) ?Kind {
+    inline for (generics) |row| if (std.mem.eql(u8, name, row[0])) return row[1];
+    return null;
+}
+
+/// Hashes and compares a type built from others by its kind and its parts. The parts are
+/// interned, so their pointers stand for them.
+const Parts = struct {
+    pub fn hash(_: Parts, ty: *const Ty) u64 {
+        var h = std.hash.Wyhash.init(@backingInt(ty.kind));
+        h.update(std.mem.asBytes(&ty.a));
+        h.update(std.mem.asBytes(&ty.b));
+        h.update(std.mem.sliceAsBytes(ty.items));
+        return h.final();
+    }
+    pub fn eql(_: Parts, x: *const Ty, y: *const Ty) bool {
+        return x.kind == y.kind and x.a == y.a and x.b == y.b and std.mem.eql(*const Ty, x.items, y.items);
+    }
 };
 
 /// The most fields a record, tuple or case may have: one mask bit each.
@@ -69,12 +136,12 @@ pub fn listMask(elem: *const Ty) u64 {
     return if (elem.isRef()) ~@as(u64, 0) else 0;
 }
 
-pub const unit_t: Ty = .{ .kind = .unit, .sig = "Unit" };
-pub const bool_t: Ty = .{ .kind = .boolean, .sig = "Bool" };
-pub const byte_t: Ty = .{ .kind = .byte, .sig = "Byte" };
-pub const int_t: Ty = .{ .kind = .int, .sig = "Int" };
-pub const string_t: Ty = .{ .kind = .string, .sig = "String" };
-pub const bytes_t: Ty = .{ .kind = .bytes, .sig = "Bytes" };
+pub const unit_t: Ty = .{ .kind = .unit, .name = "Unit" };
+pub const bool_t: Ty = .{ .kind = .boolean, .name = "Bool" };
+pub const byte_t: Ty = .{ .kind = .byte, .name = "Byte" };
+pub const int_t: Ty = .{ .kind = .int, .name = "Int" };
+pub const string_t: Ty = .{ .kind = .string, .name = "String" };
+pub const bytes_t: Ty = .{ .kind = .bytes, .name = "Bytes" };
 pub const prims = [6]*const Ty{ &unit_t, &bool_t, &byte_t, &int_t, &string_t, &bytes_t };
 
 /// Bindings of the catalog's pattern variables $T, $K, $V and $E.
@@ -178,7 +245,7 @@ fn hasRefIn(ty: *const Ty, seen: *Seen) bool {
 
 /// Do two nominal declarations have the same key, flags and layout?
 pub fn sameLayout(x: *const Ty, y: *const Ty) bool {
-    if (x.kind != y.kind or x.wire != y.wire or !std.mem.eql(u8, x.sig, y.sig)) return false;
+    if (x.kind != y.kind or x.wire != y.wire or !std.mem.eql(u8, x.name, y.name)) return false;
     if (x.a != y.a or x.items.len != y.items.len or x.cases.len != y.cases.len) return false;
     for (x.items, y.items) |p, q| if (p != q) return false;
     if (x.kind == .record) for (x.names, y.names) |p, q| if (!std.mem.eql(u8, p, q)) return false;
@@ -189,45 +256,58 @@ pub fn sameLayout(x: *const Ty, y: *const Ty) bool {
 }
 
 pub const Store = struct {
-    by_sig: std.StringHashMapUnmanaged(*const Ty) = .empty,
+    /// The primitives, the pattern variables and the nominal types, by name.
+    by_name: std.StringHashMapUnmanaged(*const Ty) = .empty,
+    /// The types built from others, by kind and parts.
+    built: std.HashMapUnmanaged(*const Ty, void, Parts, std.hash_map.default_max_load_percentage) = .empty,
     /// core.Error, once the catalog has defined it.
     error_t: ?*const Ty = null,
 
     pub fn init() Store {
         var s: Store = .{};
-        for (prims) |p| s.by_sig.put(util.gpa, p.sig, p) catch util.oom();
+        for (prims) |p| s.by_name.put(util.gpa, p.name, p) catch util.oom();
         return s;
     }
 
-    pub fn find(self: *const Store, sig: []const u8) ?*const Ty {
-        return self.by_sig.get(sig);
+    /// A primitive or a nominal type, by its name.
+    pub fn find(self: *const Store, name: []const u8) ?*const Ty {
+        return self.by_name.get(name);
     }
 
-    fn intern(self: *Store, ty: Ty) *const Ty {
-        if (self.by_sig.get(ty.sig)) |known| return known;
+    /// A copy of `ty` that lasts, with its masks filled in.
+    fn keep(ty: Ty) *const Ty {
         const p = util.create(Ty);
         p.* = ty;
         p.mask = maskOf(ty.items);
         const cases = util.dupe(Case, ty.cases);
         for (cases) |*c| c.mask = maskOf(c.fields);
         p.cases = cases;
-        self.by_sig.put(util.gpa, p.sig, p) catch util.oom();
+        return p;
+    }
+    fn named(self: *Store, ty: Ty) *const Ty {
+        const p = keep(ty);
+        self.by_name.put(util.gpa, p.name, p) catch util.oom();
+        return p;
+    }
+    fn fromParts(self: *Store, ty: Ty) *const Ty {
+        const p = keep(ty);
+        self.built.put(util.gpa, p, {}) catch util.oom();
         return p;
     }
 
     /// Register a nominal type; null when its key is already taken.
     pub fn nominal(self: *Store, ty: Ty) ?*const Ty {
-        if (self.by_sig.contains(ty.sig)) return null;
-        return self.intern(ty);
+        if (self.by_name.contains(ty.name)) return null;
+        return self.named(ty);
     }
 
     /// Register a record or enum by its key before its fields are resolved,
     /// so that they can refer to it. `finish` fills it in; it stays `open`
     /// until the verifier knows which types contain themselves.
-    pub fn reserve(self: *Store, kind: Kind, sig: []const u8, wire: bool) *Ty {
+    pub fn reserve(self: *Store, kind: Kind, key: []const u8, wire: bool) *Ty {
         const p = util.create(Ty);
-        p.* = .{ .kind = kind, .sig = sig, .wire = wire, .open = true };
-        self.by_sig.put(util.gpa, sig, p) catch util.oom();
+        p.* = .{ .kind = kind, .name = key, .wire = wire, .open = true };
+        self.by_name.put(util.gpa, key, p) catch util.oom();
         return p;
     }
     pub fn finish(p: *Ty, names: []const []const u8, items: []const *const Ty, cases: []const Case) void {
@@ -240,37 +320,24 @@ pub const Store = struct {
     }
 
     pub fn tuple(self: *Store, items: []const *const Ty) *const Ty {
-        var sig: util.Vec(u8) = .{};
-        sig.push('(');
-        for (items, 0..) |t, i| {
-            if (i > 0) sig.push(',');
-            sig.pushSlice(t.sig);
-        }
-        sig.push(')');
-        if (self.by_sig.get(sig.slice())) |known| {
-            sig.deinit();
-            return known;
-        }
-        return self.intern(.{ .kind = .tuple, .sig = sig.toOwned(), .items = util.dupe(*const Ty, items) });
+        return self.tupleOf(items, true).?;
+    }
+    /// The tuple of these types. With `make` unset it is only looked up: null when no such tuple is known.
+    fn tupleOf(self: *Store, items: []const *const Ty, make: bool) ?*const Ty {
+        const probe: Ty = .{ .kind = .tuple, .items = items };
+        if (self.built.getKey(&probe)) |known| return known;
+        if (!make) return null;
+        return self.fromParts(.{ .kind = .tuple, .items = util.dupe(*const Ty, items) });
     }
 
     pub fn generic(self: *Store, kind: Kind, a: *const Ty, b: ?*const Ty) *const Ty {
-        const name = switch (kind) {
-            .option => "Option",
-            .result => "Result",
-            .list => "List",
-            .map => "Map",
-            .set => "Set",
-            .task => "Task",
-            .source => "Source",
-            else => unreachable,
-        };
-        const sig = if (b) |bb| util.fmt("{s}<{s},{s}>", .{ name, a.sig, bb.sig }) else util.fmt("{s}<{s}>", .{ name, a.sig });
-        if (self.by_sig.get(sig)) |known| {
-            util.gpa.free(sig);
-            return known;
-        }
-        var ty: Ty = .{ .kind = kind, .sig = sig, .a = a, .b = b };
+        return self.genericOf(kind, a, b, true).?;
+    }
+    /// `kind<a>` or `kind<a,b>`. With `make` unset it is only looked up: null when it is not known.
+    fn genericOf(self: *Store, kind: Kind, a: *const Ty, b: ?*const Ty, make: bool) ?*const Ty {
+        var ty: Ty = .{ .kind = kind, .a = a, .b = b };
+        if (self.built.getKey(&ty)) |known| return known;
+        if (!make) return null;
         if (kind == .option) {
             const cases = util.alloc(Case, 2);
             cases[0] = .{ .name = "None", .tag = 0, .fields = &.{} };
@@ -288,61 +355,78 @@ pub const Store = struct {
             cases[1] = .{ .name = "Err", .tag = 1, .fields = util.dupe(*const Ty, &.{b.?}) };
             ty.cases = cases;
         }
-        return self.intern(ty);
+        return self.fromParts(ty);
     }
 
     pub fn option(self: *Store, a: *const Ty) *const Ty {
         return self.generic(.option, a, null);
     }
 
-    fn kindOfGeneric(name: []const u8) ?Kind {
-        const table = .{ .{ "Option", Kind.option }, .{ "Result", Kind.result }, .{ "List", Kind.list }, .{ "Map", Kind.map }, .{ "Set", Kind.set }, .{ "Task", Kind.task }, .{ "Source", Kind.source } };
-        inline for (table) |row| if (std.mem.eql(u8, name, row[0])) return row[1];
-        return null;
-    }
-
     /// Parse a signature such as `Option<(Bytes,Bytes)>`, `List<$T>` or `uv.Timer`.
     /// Used for the built-in catalog, so malformed text is a programming error.
     pub fn parse(self: *Store, text: []const u8) *const Ty {
-        var pos: usize = 0;
-        const ty = self.parseAt(text, &pos);
-        std.debug.assert(pos == text.len);
-        return ty;
+        var reader: Reader = .{ .store = self, .text = text, .make = true };
+        return reader.whole() orelse std.debug.panic("bad type {s} in the catalog", .{text});
     }
 
-    fn parseAt(self: *Store, text: []const u8, pos: *usize) *const Ty {
-        if (text[pos.*] == '(') {
-            var items: util.Vec(*const Ty) = .{};
-            defer items.deinit();
-            while (text[pos.*] != ')') {
-                pos.* += 1; // '(' or ','
-                items.push(self.parseAt(text, pos));
-            }
-            pos.* += 1;
-            return self.tuple(items.slice());
-        }
-        const start = pos.*;
-        while (pos.* < text.len and std.mem.indexOfScalar(u8, "<>(),", text[pos.*]) == null) pos.* += 1;
-        const name = text[start..pos.*];
-        if (name[0] == '$') return self.intern(.{ .kind = .variable, .sig = name });
-        if (kindOfGeneric(name)) |kind| {
-            pos.* += 1; // '<'
-            const a = self.parseAt(text, pos);
-            var b: ?*const Ty = null;
-            if (text[pos.*] == ',') {
-                pos.* += 1;
-                b = self.parseAt(text, pos);
-            }
-            pos.* += 1; // '>'
-            return self.generic(kind, a, b);
-        }
-        return self.by_sig.get(name) orelse std.debug.panic("unknown type {s} in catalog signature {s}", .{ name, text });
+    /// The type written as `text`, in the same form, when the store already holds it.
+    pub fn lookup(self: *Store, text: []const u8) ?*const Ty {
+        var reader: Reader = .{ .store = self, .text = text, .make = false };
+        return reader.whole();
     }
+
+    /// Reads a written type. Null when the text is not one, names a type that is not known
+    /// or, unless `make` is set, spells one out that the store does not hold.
+    const Reader = struct {
+        store: *Store,
+        text: []const u8,
+        make: bool,
+        pos: usize = 0,
+
+        fn whole(r: *Reader) ?*const Ty {
+            const ty = r.read() orelse return null;
+            return if (r.pos == r.text.len) ty else null;
+        }
+        /// Step over `ch` when it is next.
+        fn eat(r: *Reader, ch: u8) bool {
+            if (r.pos >= r.text.len or r.text[r.pos] != ch) return false;
+            r.pos += 1;
+            return true;
+        }
+        fn read(r: *Reader) ?*const Ty {
+            if (r.eat('(')) {
+                var items: util.Vec(*const Ty) = .{};
+                defer items.deinit();
+                items.push(r.read() orelse return null);
+                while (r.eat(',')) items.push(r.read() orelse return null);
+                if (!r.eat(')') or items.len() < 2) return null;
+                return r.store.tupleOf(items.slice(), r.make);
+            }
+            const start = r.pos;
+            while (r.pos < r.text.len and std.mem.indexOfScalar(u8, "<>(),", r.text[r.pos]) == null) r.pos += 1;
+            const name = r.text[start..r.pos];
+            if (name.len == 0) return null;
+            if (genericKind(name)) |kind| {
+                if (!r.eat('<')) return null;
+                const a = r.read() orelse return null;
+                var b: ?*const Ty = null;
+                if (kind == .result or kind == .map) {
+                    if (!r.eat(',')) return null;
+                    b = r.read() orelse return null;
+                }
+                if (!r.eat('>')) return null;
+                return r.store.genericOf(kind, a, b, r.make);
+            }
+            if (r.store.by_name.get(name)) |known| return known;
+            if (name[0] == '$' and r.make) return r.store.named(.{ .kind = .variable, .name = util.dupe(u8, name) });
+            return null;
+        }
+    };
 
     /// Match a pattern (which may contain variables) against a concrete type.
     pub fn unify(pat: *const Ty, ty: *const Ty, binds: *Binds) bool {
         if (pat.kind == .variable) {
-            const slot = &binds.slots[Binds.index(pat.sig)];
+            const slot = &binds.slots[Binds.index(pat.name)];
             if (slot.*) |bound| return bound == ty;
             slot.* = ty;
             return true;

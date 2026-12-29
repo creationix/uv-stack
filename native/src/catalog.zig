@@ -188,7 +188,7 @@ pub const Catalog = struct {
         while (lines.next()) |line| {
             if (!std.mem.startsWith(u8, line, "handle ")) continue;
             var w = splitTop(line, ' ');
-            if (w.len() >= 2 and std.mem.eql(u8, w.slice()[0], "handle")) _ = store.nominal(.{ .kind = .handle, .sig = w.slice()[1] }).?;
+            if (w.len() >= 2 and std.mem.eql(u8, w.slice()[0], "handle")) _ = store.nominal(.{ .kind = .handle, .name = w.slice()[1] }).?;
             w.deinit();
         }
         lines.reset();
@@ -224,7 +224,7 @@ pub const Catalog = struct {
                 const fields: []const *const Ty = if (open) |o| util.dupe(*const Ty, &.{c.store.parse(cs[o + 1 .. cs.len - 1])}) else &.{};
                 out.* = .{ .name = cs[0 .. open orelse cs.len], .tag = @intCast(i), .fields = fields };
             }
-            _ = c.store.nominal(.{ .kind = .enumeration, .sig = w[1], .cases = cases }).?;
+            _ = c.store.nominal(.{ .kind = .enumeration, .name = w[1], .cases = cases }).?;
         } else if (std.mem.eql(u8, what, "record")) {
             const names = util.alloc([]const u8, w.len - 2);
             const items = util.alloc(*const Ty, w.len - 2);
@@ -233,7 +233,7 @@ pub const Catalog = struct {
                 name.* = f[0..colon];
                 item.* = c.store.parse(f[colon + 1 ..]);
             }
-            const ty = c.store.nominal(.{ .kind = .record, .sig = w[1], .names = names, .items = items }).?;
+            const ty = c.store.nominal(.{ .kind = .record, .name = w[1], .names = names, .items = items }).?;
             if (std.mem.eql(u8, w[1], "core.Error")) c.store.error_t = ty; // Task<T> event sets need it
         } else if (std.mem.eql(u8, what, "handle")) {
             if (w.len == 3) c.handle_events.push(.{ .handle = c.store.find(w[1]).?, .set = c.store.find(w[2]).? });
