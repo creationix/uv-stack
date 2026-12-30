@@ -571,6 +571,36 @@ task main() -> Unit {
   assert.deepEqual(out, ['true false false true']);
 });
 
+test('a map gives its keys and values in the order the keys were first set', async () => {
+  const out = await runSource(`
+task main() -> Unit {
+  let m = Map<String, Int>.new()
+  print("\\(m.keys().len()) \\(m.values().len())")
+  m.set("one", 1)
+  m.set("two", 2)
+  m.set("three", 3)
+  m.set("one", 10)
+  m.remove("two")
+  m.set("two", 20)
+  let keys = m.keys()
+  m.set("four", 4)
+  print(String.join(keys, " "))
+  let mut sum = ""
+  for v in m.values() { sum = "\\(sum) \\(v)" }
+  print(sum)
+  // A Map<Int, T> filled in order builds a long list without copying it each time.
+  let parts = Map<Int, Bytes>.new()
+  let mut i = 0
+  loop {
+    if i == 50000 { break }
+    parts.set(i, b"ab")
+    i = i + 1
+  }
+  print("\\(Bytes.concat(parts.values()).len())")
+}`);
+  assert.deepEqual(out, ['0 0', 'one three two', ' 10 3 20 4', '100000']);
+});
+
 test('append returns a new list and leaves the old one as it was', async () => {
   const out = await runSource(`
 task main() -> Unit {

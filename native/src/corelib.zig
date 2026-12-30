@@ -177,6 +177,21 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             return .{ .obj = &list.obj };
         },
 
+        // Snapshots in the order the keys were first set; a key removed and
+        // set again goes to the end.
+        .map_keys => {
+            const entries = a[0].map().entries.values();
+            const list = heap.newArray(entries.len, types.listMask(imp.binds.get('K')));
+            for (entries, list.items()) |e, *slot| slot.* = e.key;
+            return .{ .obj = &list.obj };
+        },
+        .map_values => {
+            const entries = a[0].map().entries.values();
+            const list = heap.newArray(entries.len, types.listMask(imp.binds.get('V')));
+            for (entries, list.items()) |e, *slot| slot.* = e.val;
+            return .{ .obj = &list.obj };
+        },
+
         .equal => return boolean(value.equal(imp.binds.get('T'), a[0], a[1])),
 
         .exit => {

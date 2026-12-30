@@ -28,6 +28,14 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
   The codec's limit of 64 levels is what bounds such a value, here at 32 nodes, so a long sequence belongs in a `List`.
 - `xs.append(x)` returns a new list with `x` at the end, leaving `xs` as it was. It copies the list.
+- `m.keys()` and `m.values()` on a `Map` return its keys and its values as lists, in the order the keys were first set. Before, a program could look a key up but not walk a map. A `Map<Int, T>` filled in order also builds a long list in time in proportion to its length, where `append` takes the square:
+
+  ```uvs
+  let parts = Map<Int, Bytes>.new()
+  parts.set(0, b"UVSB")
+  parts.set(1, b"\x00\x04")
+  let module = Bytes.concat(parts.values())
+  ```
 - A line may end in the `>` that closes type arguments, as a record's `items: List<Item>` does. The next field used to be read as part of that line.
 - A routine may take a newtype whose predicate is declared below it. The compiler used to stop with an internal error.
 
