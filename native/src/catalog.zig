@@ -90,6 +90,8 @@ pub const NativeOp = enum {
     eprint,
     list_slice,
     list_append,
+    map_keys,
+    map_values,
     program_name,
     string_join,
     int_parse,
