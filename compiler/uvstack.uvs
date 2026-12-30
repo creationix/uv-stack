@@ -1,7 +1,9 @@
-// The UVStack compiler, in UVStack. So far it reads a source, checks it, and
-// generates the code of its functions: a port of src/compiler/lexer.js,
-// parser.js and compile.js, that gives the same results and the same errors.
+// The UVStack compiler, in UVStack: a port of src/compiler/*.js and of the
+// writer in src/module.js, that makes the same modules, byte for byte, and gives
+// the same errors. It compiles itself. It does not verify what it makes: the VM
+// does that when it loads a module.
 //
+//   uvstack build FILE OUT compile FILE to a module
 //   uvstack tokens FILE    print each token of FILE as a line of JSON
 //   uvstack tree FILE      print the syntax tree, a node to a line
 //   uvstack types FILE     print what its declarations resolve to
@@ -2461,6 +2463,18 @@ fn part_at(parts: List<Int>, i: Int) -> Int {
   }
 }
 
+fn generate_all(c: Compiler) -> Result<List<Function>, CompileError> {
+  let functions = Map<Int, Function>.new()
+  for name in c.routines.keys() {
+    match (c.routines.get(name), c.signatures.get(name)) {
+      (Some(routine), Some(signature)) => functions.set(functions.len(), generate(c, name, routine, signature)?)
+      _ => {}
+    }
+  }
+  for ty in c.user_types.values() { type_id(c, ty) } // whether they are used or not
+  Ok(functions.values())
+}
+
 fn generate(c: Compiler, name: String, routine: Routine, signature: Signature) -> Result<Function, CompileError> {
   let g = Gen(
     c = c, name = name, result = signature.result, never = signature.never, is_task = routine.is_task,
@@ -2683,10 +2697,11 @@ fn branch(g: Gen, op: String, label: Int) -> Unit {
 }
 
 fn place(g: Gen, label: Int) -> Unit {
-  // A jump to the very next instruction is no code at all.
+  // A jump to the very next instruction is no code at all. It stays where another
+  // label is placed right after it, which would then be one instruction off.
   let last = g.code.len() - 1
   match g.code.get(last) {
-    Some(before) => if before.op == "JMP" && before.with == Operand.Jump(label) {
+    Some(before) => if before.op == "JMP" && before.with == Operand.Jump(label) && cell(g, Cell.Marked) != last + 1 {
       g.code.remove(last)
       let was = label_at(g, label)
       g.labels.set(label, Label(refs = was.refs - 1, at = was.at, stack = was.stack, back = was.back))
@@ -4607,20 +4622,722 @@ fn wanted(t: Types, candidates: List<Candidate>, i: Int) -> Int {
   want
 }
 
+// ---- improving the code
+//
+// Local rewrites that keep the verifier's view of the stacks intact, made over
+// and over until none applies. An instruction with the name "" is gone. Where a
+// range of a table begins or ends counts as a jump target, so that no rewrite
+// joins instructions that unwind differently.
+
+fn optimise(function: Function) -> Function {
+  let mut best = function
+  for _ in up_to(20) {
+    match improve(best) {
+      Some(better) => { best = better }
+      None => return best
+    }
+  }
+  best
+}
+
+/// One round of rewrites, or None if there is nothing to do.
+fn improve(function: Function) -> Option<Function> {
+  let mut now = function
+  let mut code = numbered(now.code)
+  let mut changed = thread_jumps(code)
+  if remove_unreached(code, now.cleanups) {
+    now = compact(now, code)
+    code = numbered(now.code)
+    changed = true
+  }
+  if remove_dead_stores(code, now.cleanups) {
+    now = compact(now, code)
+    code = numbered(now.code)
+    changed = true
+  }
+  let targeted = Set<Int>.new()
+  for ins in code.values() { for to in targets(ins) { targeted.insert(to) } }
+  for range in now.cleanups {
+    targeted.insert(range.start)
+    targeted.insert(range.end)
+    targeted.insert(range.handler)
+  }
+  for range in now.masked {
+    targeted.insert(range.start)
+    targeted.insert(range.end)
+  }
+  for i in up_to(code.len()) { if rewrite(code, targeted, i) { changed = true } }
+  if changed { Some(compact(now, code)) } else { None }
+}
+
+fn numbered(code: List<Instruction>) -> Map<Int, Instruction> {
+  let made = Map<Int, Instruction>.new()
+  for ins in code { made.set(made.len(), ins) }
+  made
+}
+
+fn instruction(op: String, with: Operand) -> Instruction {
+  Instruction(op = op, with = with, handler = -1, masked = false, unit = false)
+}
+
+fn gone() -> Instruction { instruction("", Operand.Nothing) }
+
+fn instruction_at(code: Map<Int, Instruction>, i: Int) -> Instruction {
+  match code.get(i) {
+    Some(ins) => ins
+    None => gone()
+  }
+}
+
+/// Where an instruction can jump to.
+fn targets(ins: Instruction) -> List<Int> {
+  match ins.with {
+    Jump(to) => [to]
+    Cases(_, all) => all
+    Events(events) => {
+      let all = Map<Int, Int>.new()
+      for event in events { all.set(all.len(), event.to) }
+      all.values()
+    }
+    _ => []
+  }
+}
+
+/// The instruction with each target replaced by what `moved` has for it.
+fn retarget(ins: Instruction, moved: Map<Int, Int>) -> Instruction {
+  match ins.with {
+    Jump(to) => instruction(ins.op, Operand.Jump(number_at(moved, to)))
+    Cases(of, all) => {
+      let made = Map<Int, Int>.new()
+      for to in all { made.set(made.len(), number_at(moved, to)) }
+      instruction(ins.op, Operand.Cases(of, made.values()))
+    }
+    Events(events) => {
+      let made = Map<Int, Event>.new()
+      for event in events {
+        made.set(made.len(), Event(slot = event.slot, kind = event.kind, to = number_at(moved, event.to)))
+      }
+      instruction(ins.op, Operand.Events(made.values()))
+    }
+    _ => ins
+  }
+}
+
+/// Does control never go on to the instruction after this one?
+fn ends(op: String) -> Bool {
+  match op {
+    "JMP" => true
+    "RET" => true
+    "RETR" => true
+    "RET_UNIT" => true
+    "FAIL" => true
+    "SWITCH" => true
+    "AWAIT" => true
+    "WAIT_EVENT" => true
+    "RESUME" => true
+    _ => false
+  }
+}
+
+/// Leave out the instructions that are gone. A jump to one goes to the next
+/// that stays, and a range that lost all of its own goes too.
+fn compact(function: Function, code: Map<Int, Instruction>) -> Function {
+  let moved = Map<Int, Int>.new()
+  let kept = Map<Int, Instruction>.new()
+  for i in up_to(code.len()) {
+    moved.set(i, kept.len())
+    let ins = instruction_at(code, i)
+    if !ins.op.is_empty() { kept.set(kept.len(), ins) }
+  }
+  moved.set(code.len(), kept.len())
+  let made = Map<Int, Instruction>.new()
+  for ins in kept.values() { made.set(made.len(), retarget(ins, moved)) }
+  Function(
+    name = function.name, mode = function.mode, params = function.params, result = function.result,
+    slots = function.slots, code = made.values(), cleanups = moved_ranges(function.cleanups, moved),
+    masked = moved_ranges(function.masked, moved)
+  )
+}
+
+fn moved_ranges(ranges: List<Range>, moved: Map<Int, Int>) -> List<Range> {
+  let made = Map<Int, Range>.new()
+  for range in ranges {
+    let (start, end) = (number_at(moved, range.start), number_at(moved, range.end))
+    if start < end { made.set(made.len(), Range(start = start, end = end, handler = number_at(moved, range.handler))) }
+  }
+  made.values()
+}
+
+/// A jump to a JMP goes straight to where that one goes.
+fn thread_jumps(code: Map<Int, Instruction>) -> Bool {
+  let mut changed = false
+  for i in up_to(code.len()) {
+    let ins = instruction_at(code, i)
+    let moved = Map<Int, Int>.new()
+    let mut differs = false
+    for to in targets(ins) {
+      let end = follow(code, to)
+      moved.set(to, end)
+      if end != to { differs = true }
+    }
+    if differs {
+      code.set(i, retarget(ins, moved))
+      changed = true
+    }
+  }
+  changed
+}
+
+fn follow(code: Map<Int, Instruction>, from: Int) -> Int {
+  let mut at = from
+  let mut hops = 0
+  loop {
+    let ins = instruction_at(code, at)
+    let to = jump_target(ins)
+    if ins.op != "JMP" || to == at || hops >= code.len() { return at }
+    at = to
+    hops = hops + 1
+  }
+}
+
+fn jump_target(ins: Instruction) -> Int {
+  match ins.with {
+    Jump(to) => to
+    _ => -1
+  }
+}
+
+fn remove_unreached(code: Map<Int, Instruction>, cleanups: List<Range>) -> Bool {
+  let reached = Set<Int>.new()
+  let queue = Map<Int, Int>.new()
+  visit(0, reached, queue)
+  for range in cleanups { visit(range.handler, reached, queue) }
+  let mut next = 0
+  loop {
+    if next >= queue.len() { break }
+    let i = number_at(queue, next)
+    let ins = instruction_at(code, i)
+    for to in targets(ins) { visit(to, reached, queue) }
+    if !ends(ins.op) && i + 1 < code.len() { visit(i + 1, reached, queue) }
+    next = next + 1
+  }
+  let mut changed = false
+  for i in up_to(code.len()) {
+    if !reached.contains(i) {
+      code.set(i, gone())
+      changed = true
+    }
+  }
+  changed
+}
+
+/// Put a number in the queue, the first time it is met.
+fn visit(number: Int, met: Set<Int>, queue: Map<Int, Int>) -> Unit {
+  if met.contains(number) { return }
+  met.insert(number)
+  queue.set(queue.len(), number)
+}
+
+/// Try each rewrite on the instructions that begin at `i`.
+fn rewrite(code: Map<Int, Instruction>, targeted: Set<Int>, i: Int) -> Bool {
+  let a = instruction_at(code, i)
+  if a.op.is_empty() { return false }
+  if a.op == "JMP" && jump_target(a) == i + 1 {
+    code.set(i, gone())
+    return true
+  }
+  let b = instruction_at(code, i + 1)
+  let alone = !b.op.is_empty() && !targeted.contains(i + 1) // `b` is only reached from `a`
+  // A conditional jump over a JMP is the opposite jump.
+  if b.op == "JMP" && alone && jump_target(a) == i + 2 && !inverse(a.op).is_empty() {
+    return fuse(code, i, 2, instruction(inverse(a.op), b.with))
+  }
+  let tests = b.op == "JTRUE" || b.op == "JFALSE"
+  if a.op == "NOT" && tests && alone { return fuse(code, i, 2, instruction(inverse(b.op), b.with)) }
+  // A pure push that is dropped at once, or right after a jump, is no code at all.
+  let undo = undo_of(a.op)
+  if !undo.is_empty() {
+    if b.op == undo {
+      if alone { return fuse(code, i, 2, gone()) }
+      targeted.insert(i + 2)
+      return fuse(code, i, 1, instruction("JMP", Operand.Jump(i + 2)))
+    }
+    if b.op == "JMP" && alone && instruction_at(code, jump_target(b)).op == undo {
+      let after = jump_target(b) + 1
+      targeted.insert(after)
+      code.set(i, gone())
+      return fuse(code, i + 1, 1, instruction("JMP", Operand.Jump(after)))
+    }
+  }
+  if !alone { return false }
+  match (a.op, b.op) {
+    ("SET", "GET") => if a.with == b.with { return fuse(code, i, 2, instruction("TEE", a.with)) }
+    ("SETR", "GETR") => if a.with == b.with { return fuse(code, i, 2, instruction("TEER", a.with)) }
+    ("INT", "IADD") => return fuse(code, i, 2, instruction("IADDI", a.with))
+    ("INT", "ISUB") => match a.with {
+      One(value) => if value >= -0x7fff_ffff_ffff_ffff { return fuse(code, i, 2, instruction("IADDI", Operand.One(-value))) }
+      _ => {}
+    }
+    ("GET", "IADDI") => {
+      let c = instruction_at(code, i + 2)
+      match (a.with, b.with) {
+        (One(slot), One(value)) => if c.op == "SET" && c.with == a.with && !targeted.contains(i + 2) {
+          return fuse(code, i, 3, instruction("INC", Operand.Two(slot, value)))
+        }
+        _ => {}
+      }
+    }
+    ("UNIT", "RET") => return fuse(code, i, 2, instruction("RET_UNIT", Operand.Nothing))
+    _ => if tests {
+      let fused = compare_and_jump(a.op, b.op == "JTRUE")
+      if !fused.is_empty() { return fuse(code, i, 2, instruction(fused, b.with)) }
+    }
+  }
+  false
+}
+
+/// Put one instruction in the place of `count`.
+fn fuse(code: Map<Int, Instruction>, i: Int, count: Int, with: Instruction) -> Bool {
+  for k in up_to(count) { code.set(i + k, if k == 0 { with } else { gone() }) }
+  true
+}
+
+/// The conditional jump that goes when this one does not, or "".
+fn inverse(op: String) -> String {
+  match op {
+    "JTRUE" => "JFALSE"
+    "JFALSE" => "JTRUE"
+    "JILT" => "JIGE"
+    "JIGE" => "JILT"
+    "JIGT" => "JILE"
+    "JILE" => "JIGT"
+    "JIEQ" => "JINE"
+    "JINE" => "JIEQ"
+    _ => ""
+  }
+}
+
+/// The drop that undoes a push without side effects, or "".
+fn undo_of(op: String) -> String {
+  match op {
+    "UNIT" => "DROP"
+    "BOOL" => "DROP"
+    "BYTE" => "DROP"
+    "INT" => "DROP"
+    "GET" => "DROP"
+    "STRING" => "DROPR"
+    "BYTES" => "DROPR"
+    "GETR" => "DROPR"
+    _ => ""
+  }
+}
+
+/// A comparison, and a jump when it holds or when it does not, as one, or "".
+fn compare_and_jump(op: String, holds: Bool) -> String {
+  let jump = match op {
+    "ILT" => "JILT"
+    "IGT" => "JIGT"
+    "ILE" => "JILE"
+    "IGE" => "JIGE"
+    "EQ_INT" => "JIEQ"
+    _ => ""
+  }
+  if holds { jump } else { inverse(jump) }
+}
+
+// ---- which locals are live
+//
+// A local is live before an instruction if some path from there reads it before
+// writing it. The path of a trap to its cleanup handler counts, so that what a
+// defer keeps in slots stays live wherever unwinding could need it.
+
+/// The slots that an instruction reads.
+fn reads(ins: Instruction) -> List<Int> {
+  match (ins.op, ins.with) {
+    ("GET", One(slot)) => [slot]
+    ("GETR", One(slot)) => [slot]
+    ("INC", Two(slot, _)) => [slot] // it can trap, so it always stays
+    ("WAIT_EVENT", Events(events)) => {
+      let slots = Map<Int, Int>.new()
+      for event in events { slots.set(slots.len(), event.slot) }
+      slots.values()
+    }
+    _ => []
+  }
+}
+
+/// The slot that an instruction writes, or -1.
+fn writes(ins: Instruction) -> Int {
+  match (ins.op, ins.with) {
+    ("INC", Two(slot, _)) => slot
+    (_, One(slot)) => if is_store(ins.op) { slot } else { -1 }
+    _ => -1
+  }
+}
+
+fn is_store(op: String) -> Bool { op == "SET" || op == "SETR" || op == "TEE" || op == "TEER" }
+
+/// The instructions that can come after instruction `i`, unless it traps.
+fn successors(code: Map<Int, Instruction>, i: Int) -> List<Int> {
+  let ins = instruction_at(code, i)
+  if ends(ins.op) || i + 1 >= code.len() { targets(ins) } else { targets(ins).append(i + 1) }
+}
+
+/// The slots live before each instruction. This goes back from each read to
+/// the writes that it can see, so it meets each slot once at an instruction.
+fn liveness(code: Map<Int, Instruction>, cleanups: List<Range>) -> Map<Int, Set<Int>> {
+  let live = Map<Int, Set<Int>>.new()
+  let before = Map<Int, List<Int>>.new()
+  let written = Map<Int, Int>.new()
+  for i in up_to(code.len()) {
+    live.set(i, Set<Int>.new())
+    written.set(i, writes(instruction_at(code, i)))
+    for next in successors(code, i) { before.set(next, list_at(before, next).append(i)) }
+  }
+  let queue = Map<Int, (Int, Int)>.new()
+  for i in up_to(code.len()) {
+    for slot in reads(instruction_at(code, i)) { make_live(live, queue, i, slot) }
+  }
+  let mut next = 0
+  loop {
+    let (i, slot) = match queue.get(next) {
+      Some(pair) => pair
+      None => return live
+    }
+    for from in list_at(before, i) { if number_at(written, from) != slot { make_live(live, queue, from, slot) } }
+    for range in cleanups {
+      if range.handler == i {
+        for k in up_to(range.end - range.start) { make_live(live, queue, range.start + k, slot) }
+      }
+    }
+    next = next + 1
+  }
+}
+
+fn list_at(lists: Map<Int, List<Int>>, i: Int) -> List<Int> {
+  match lists.get(i) {
+    Some(list) => list
+    None => []
+  }
+}
+
+fn make_live(live: Map<Int, Set<Int>>, queue: Map<Int, (Int, Int)>, i: Int, slot: Int) -> Unit {
+  let slots = live_at(live, i)
+  if slots.contains(slot) { return }
+  slots.insert(slot)
+  queue.set(queue.len(), (i, slot))
+}
+
+fn live_at(live: Map<Int, Set<Int>>, i: Int) -> Set<Int> {
+  match live.get(i) {
+    Some(slots) => slots
+    None => Set<Int>.new()
+  }
+}
+
+/// A store that nothing reads again only drops its value.
+fn remove_dead_stores(code: Map<Int, Instruction>, cleanups: List<Range>) -> Bool {
+  let live = liveness(code, cleanups)
+  let mut changed = false
+  for i in up_to(code.len()) {
+    let ins = instruction_at(code, i)
+    if is_store(ins.op) {
+      let mut read = false
+      for next in successors(code, i) { read = read || live_at(live, next).contains(writes(ins)) }
+      if !read {
+        code.set(i, match ins.op {
+          "SET" => instruction("DROP", Operand.Nothing)
+          "SETR" => instruction("DROPR", Operand.Nothing)
+          _ => gone()
+        })
+        changed = true
+      }
+    }
+  }
+  changed
+}
+
+/// Give locals of one type the same slot where they are never live at the same
+/// time, and leave out those that nothing names. Parameters keep their slots,
+/// which a later local can share.
+fn share_slots(function: Function) -> Function {
+  let code = numbered(function.code)
+  let live = liveness(code, function.cleanups)
+  let clashes = Set<(Int, Int)>.new() // one is written while the other is live
+  let named = Set<Int>.new()
+  for i in up_to(code.len()) {
+    let ins = instruction_at(code, i)
+    for slot in reads(ins) { named.insert(slot) }
+    let slot = writes(ins)
+    if slot >= 0 {
+      named.insert(slot)
+      let mut after = successors(code, i)
+      for range in function.cleanups { if range.start <= i && i < range.end { after = after.append(range.handler) } }
+      for next in after {
+        for other in live_at(live, next).values() {
+          clashes.insert((slot, other))
+          clashes.insert((other, slot))
+        }
+      }
+    }
+  }
+  let moved = Map<Int, Int>.new()
+  let sharing = Map<Int, List<Int>>.new() // the locals of each new slot
+  let types = Map<Int, Int>.new()
+  let mut slot = 0
+  for ty in function.slots {
+    if slot < function.params || named.contains(slot) {
+      let mut to = sharing.len()
+      if slot >= function.params {
+        for i in down_from(sharing.len()) {
+          if number_at(types, i) == ty && fits_with(clashes, slot, list_at(sharing, i)) { to = i }
+        }
+      }
+      types.set(to, ty)
+      sharing.set(to, list_at(sharing, to).append(slot))
+      moved.set(slot, to)
+    }
+    slot = slot + 1
+  }
+  let made = Map<Int, Instruction>.new()
+  for ins in function.code { made.set(made.len(), move_slots(ins, moved)) }
+  Function(
+    name = function.name, mode = function.mode, params = function.params, result = function.result,
+    slots = types.values(), code = made.values(), cleanups = function.cleanups, masked = function.masked
+  )
+}
+
+fn fits_with(clashes: Set<(Int, Int)>, slot: Int, others: List<Int>) -> Bool {
+  for other in others { if clashes.contains((slot, other)) { return false } }
+  true
+}
+
+fn move_slots(ins: Instruction, moved: Map<Int, Int>) -> Instruction {
+  match (ins.op, ins.with) {
+    ("INC", Two(slot, value)) => instruction(ins.op, Operand.Two(number_at(moved, slot), value))
+    ("WAIT_EVENT", Events(events)) => {
+      let made = Map<Int, Event>.new()
+      for event in events {
+        made.set(made.len(), Event(slot = number_at(moved, event.slot), kind = event.kind, to = event.to))
+      }
+      instruction(ins.op, Operand.Events(made.values()))
+    }
+    (_, One(slot)) => if is_store(ins.op) || ins.op == "GET" || ins.op == "GETR" {
+      instruction(ins.op, Operand.One(number_at(moved, slot)))
+    } else { ins }
+    _ => ins
+  }
+}
+
+// ---- writing the module
+
+/// The bytes of a section, and the pool of strings that all sections share.
+record Writer { bytes: Map<Int, Byte>; pool: Map<String, Int> }
+
+fn section(pool: Map<String, Int>) -> Writer { Writer(bytes = Map<Int, Byte>.new(), pool = pool) }
+
+fn put(w: Writer, byte: Int) -> Unit { w.bytes.set(w.bytes.len(), byte.low_byte()) }
+
+/// A number from 0 up, seven bits to a byte.
+fn put_number(w: Writer, number: Int) -> Unit {
+  let mut rest = number
+  loop {
+    if rest < 128 { break }
+    put(w, rest % 128 + 128)
+    rest = rest / 128
+  }
+  put(w, rest)
+}
+
+/// Any Int, seven bits to a byte. The top bit of the last seven is its sign.
+fn put_signed(w: Writer, number: Int) -> Unit {
+  let mut rest = number
+  loop {
+    let low = (rest % 128 + 128) % 128
+    rest = (rest - low) / 128
+    if (rest == 0 && low < 64) || (rest == -1 && low >= 64) {
+      put(w, low)
+      return
+    }
+    put(w, low + 128)
+  }
+}
+
+fn put_bytes(w: Writer, bytes: Bytes) -> Unit {
+  put_number(w, bytes.len())
+  for byte in bytes.to_list() { w.bytes.set(w.bytes.len(), byte) }
+}
+
+fn put_text(w: Writer, chars: String) -> Unit {
+  put_number(w, match w.pool.get(chars) {
+    Some(number) => number
+    None => {
+      let number = w.pool.len()
+      w.pool.set(chars, number)
+      number
+    }
+  })
+}
+
+fn put_flag(w: Writer, flag: Bool) -> Unit { put(w, if flag { 1 } else { 0 }) }
+
+fn put_numbers(w: Writer, numbers: List<Int>) -> Unit {
+  put_number(w, numbers.len())
+  for number in numbers { put_number(w, number) }
+}
+
+fn encode_module(c: Compiler, functions: List<Function>) -> Bytes {
+  let pool = Map<String, Int>.new()
+  let types = section(pool)
+  put_number(types, c.module.types.len())
+  for def in c.module.types.values() { put_type(types, def) }
+  let imports = section(pool)
+  put_number(imports, c.module.imports.len())
+  for made in c.module.imports.values() {
+    put_flag(imports, made.host)
+    put_text(imports, made.key)
+    put_numbers(imports, made.params)
+    put_number(imports, made.result)
+    put_flag(imports, made.pure)
+  }
+  let headers = section(pool)
+  put_number(headers, functions.len())
+  for function in functions {
+    put_text(headers, function.name)
+    put(headers, function.mode)
+    put_numbers(headers, function.slots.slice(0, function.params))
+    put_number(headers, function.result)
+    put_numbers(headers, function.slots.slice(function.params, function.slots.len()))
+  }
+  let bodies = section(pool)
+  let codes = opcodes()
+  put_number(bodies, functions.len())
+  for function in functions { put_body(bodies, codes, function) }
+  let entry = section(pool)
+  put_number(entry, match c.routines.get("main") {
+    Some(main) => main.index
+    None => 0
+  })
+  let strings = section(pool) // now that every section has put its own in the pool
+  put_number(strings, pool.len())
+  for chars in pool.keys() { put_bytes(strings, chars.bytes()) }
+  let all = section(pool)
+  let mut number = 1
+  for each in [strings, types, imports, headers, bodies, entry] {
+    put(all, number)
+    put_bytes(all, Bytes.from_list(each.bytes.values()))
+    number = number + 1
+  }
+  Bytes.concat([b"UVSB\x00\x04", Bytes.from_list(all.bytes.values())])
+}
+
+fn put_type(w: Writer, def: TypeDef) -> Unit {
+  match def {
+    Reserved => {}
+    Record(key, wire, slots) => {
+      put(w, 0x10)
+      put_text(w, key)
+      put_flag(w, wire)
+      put_number(w, slots.len())
+      for slot in slots { put_text(w, slot.name); put_number(w, slot.of) }
+    }
+    Enum(key, wire, cases) => {
+      put(w, 0x11)
+      put_text(w, key)
+      put_flag(w, wire)
+      put_number(w, cases.len())
+      for case in cases {
+        put_text(w, case.name)
+        put_number(w, case.tag)
+        put_numbers(w, case.fields)
+      }
+    }
+    Newtype(key, wire, predicate) => {
+      put(w, 0x12)
+      put_text(w, key)
+      put_flag(w, wire)
+      put_number(w, string_type())
+      put_number(w, predicate)
+    }
+    Opaque(key) => { put(w, 0x13); put_text(w, key) }
+    Built(0x1b, parts) => { put(w, 0x1b); put_numbers(w, parts) } // a tuple
+    Built(tag, parts) => {
+      put(w, tag)
+      for part in parts { put_number(w, part) }
+    }
+  }
+}
+
+fn put_body(w: Writer, codes: Map<String, Int>, function: Function) -> Unit {
+  put_number(w, function.code.len())
+  for ins in function.code {
+    put(w, match codes.get(ins.op) {
+      Some(code) => code
+      None => 0xff // no instruction has this code
+    })
+    match ins.with {
+      Nothing => {}
+      One(value) => match ins.op {
+        "BOOL" => put(w, value)
+        "BYTE" => put(w, value)
+        "INT" => put_signed(w, value)
+        "IADDI" => put_signed(w, value)
+        _ => put_number(w, value)
+      }
+      Two(first, second) => {
+        put_number(w, first)
+        if ins.op == "INC" { put_signed(w, second) } else { put_number(w, second) }
+      }
+      Chars(chars) => put_text(w, chars)
+      Data(data) => put_bytes(w, data)
+      Jump(to) => put_number(w, to)
+      Cases(of, all) => { put_number(w, of); put_numbers(w, all) }
+      Events(events) => {
+        put_number(w, events.len())
+        for event in events {
+          put_number(w, event.slot)
+          put_number(w, event.kind)
+          put_number(w, event.to)
+        }
+      }
+    }
+  }
+  put_number(w, function.cleanups.len())
+  for range in function.cleanups {
+    put_number(w, range.start)
+    put_number(w, range.end)
+    put_number(w, range.handler)
+  }
+  put_number(w, function.masked.len())
+  for range in function.masked { put_number(w, range.start); put_number(w, range.end) }
+}
+
+/// The code of each instruction, sixteen to a row. A `-` is a code with no instruction.
+fn opcodes() -> Map<String, Int> {
+  let codes = Map<String, Int>.new()
+  let mut code = 0
+  for row in [
+    "UNIT BOOL BYTE INT STRING BYTES GET SET DROP DUP SWAP GETR SETR DROPR DUPR SWAPR",
+    "IADD ISUB IMUL IDIV IREM NOT - - ILT IGT ILE IGE BLT BGT BLE BGE",
+    "EQ_INT EQ_BOOL EQ_BYTE EQ_BYTES - - - - JMP JTRUE JFALSE SWITCH - - - -",
+    "RECORD FIELD CASE LIST_LEN LIST_AT FIELDR LIST_ATR - REFINE BASE ENCODE DECODE ENCODE_JSON DECODE_JSON - -",
+    "CALL SPAWN RET FAIL RESUME - CANCEL UV NATIVE WAIT_EVENT RETR AWAIT - - - -",
+    "TEE TEER IADDI INC RET_UNIT - - - JILT JIGT JILE JIGE JIEQ JINE - -"
+  ] {
+    for name in split(row.bytes(), 32) {
+      if name != b"-" { codes.set(text(name), code) }
+      code = code + 1
+    }
+  }
+  codes
+}
+
 // ---- printing the code
 
 /// Print each function as it is generated, before any optimising pass, and
 /// then the operations and the types that the module uses.
-fn show_code(c: Compiler) -> Result<Unit, CompileError> {
-  let functions = Map<Int, Function>.new()
-  for name in c.routines.keys() {
-    match (c.routines.get(name), c.signatures.get(name)) {
-      (Some(routine), Some(signature)) => functions.set(functions.len(), generate(c, name, routine, signature)?)
-      _ => {}
-    }
-  }
-  for ty in c.user_types.values() { type_id(c, ty) } // whether they are used or not
-  for function in functions.values() {
+fn show_code(c: Compiler, functions: List<Function>) -> Unit {
+  for function in functions {
     print("function \(function.name) \(function.mode) \(function.params) \(function.result) \(numbers_text(function.slots))")
     for range in function.cleanups { print(" cleanup \(range.start) \(range.end) \(range.handler)") }
     for range in function.masked { print(" masked \(range.start) \(range.end)") }
@@ -4634,7 +5351,6 @@ fn show_code(c: Compiler) -> Result<Unit, CompileError> {
     print("import \(made.host) \(made.key)(\(numbers_text(made.params))) \(made.result) \(made.pure)")
   }
   show_type_table(c)
-  Ok(())
 }
 
 fn operand_text(with: Operand) -> String {
@@ -4812,7 +5528,15 @@ task main() -> Unit {
     (Some(command), Some(path)) => (command, path)
     _ => usage()
   }
-  if command != "tokens" && command != "tree" && command != "types" && command != "code" { usage() }
+  let known = match command {
+    "tokens" => true
+    "tree" => true
+    "types" => true
+    "code" => true
+    "build" => given.get(2) != None
+    _ => false
+  }
+  if !known { usage() }
   let src = read(path)
   if String.from_utf8(src) == None { fail("\(path): not UTF-8") }
   let toks = match lex(src, Pos(line = 1, col = 1), keywords()) {
@@ -4839,9 +5563,19 @@ task main() -> Unit {
     show_types(c)
     return
   }
-  match show_code(c) {
-    Ok(_) => {}
+  let functions = match generate_all(c) {
+    Ok(functions) => functions
     Err(err) => refuse(err)
+  }
+  if command == "code" {
+    show_code(c, functions)
+    return
+  }
+  let done = Map<Int, Function>.new()
+  for function in functions { done.set(done.len(), share_slots(optimise(function))) }
+  match given.get(2) {
+    Some(out) => write(out, encode_module(c, done.values()))
+    None => usage()
   }
 }
 
@@ -4851,7 +5585,7 @@ fn refuse(err: CompileError) -> Never {
 }
 
 fn usage() -> Never {
-  eprint("usage: uvstack tokens|tree|types|code FILE")
+  eprint("usage: uvstack build FILE OUT, or uvstack tokens|tree|types|code FILE")
   exit(2)
 }
 
@@ -4878,4 +5612,19 @@ task read(path: String) -> Bytes {
     }
   }
   Bytes.concat(chunks.values())
+}
+
+/// Make a file with these bytes, or replace what it holds.
+task write(path: String, bytes: Bytes) -> Unit {
+  let opening = fs.open(path, CreateTruncate)
+  let file = wait {
+    opening.Opened(file) => file
+    opening.Error(err) => { log(err); exit(1) }
+  }
+  defer file.close()
+  let writing = file.write_all(bytes)
+  wait {
+    writing.Written(_) => {}
+    writing.Error(err) => { log(err); exit(1) }
+  }
 }

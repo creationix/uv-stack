@@ -859,6 +859,16 @@ test('a loop that always breaks goes on after it', async () => {
   assert.throws(() => compile(`${main}fn f() -> Never { loop { break } }`), /its body can complete$/);
 });
 
+test('continue can be the last thing in a loop', async () => {
+  assert.deepEqual(await runSource(`task main() -> Unit {
+  for x in [1, 2, 3] { print("\\(x)"); if x == 2 { continue } }
+  for x in [4, 5] { if x == 4 { if true { continue } }; print("\\(x)") }
+  let mut n = 0
+  loop { n = n + 1; if n == 3 { break }; if n == 1 { continue } }
+  print("n \\(n)")
+}`), ['1', '2', '3', '5', 'n 3']);
+});
+
 test('a local called endpoint does not get in the way of udp.bind', () => {
   compile('task main() -> Unit { let endpoint = 1; let s = udp.bind("127.0.0.1", 0); s.close() }');
 });
