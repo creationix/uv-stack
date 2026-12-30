@@ -847,6 +847,22 @@ task main() -> Unit {
 }`), ['DivideByZero']);
 });
 
+test('a loop that always breaks goes on after it', async () => {
+  assert.deepEqual(await runSource(`task main() -> Unit {
+  loop { break }
+  loop { print("in"); break }
+  let nothing = loop { loop { break }; break }
+  print("after \\(nothing == ())")
+}`), ['in', 'after true']);
+  const main = 'task main() -> Unit {}\n';
+  assert.throws(() => compile(`${main}fn f() -> Int { loop { break } }`), /2:15: function body has type Unit, expected Int$/);
+  assert.throws(() => compile(`${main}fn f() -> Never { loop { break } }`), /its body can complete$/);
+});
+
+test('a local called endpoint does not get in the way of udp.bind', () => {
+  compile('task main() -> Unit { let endpoint = 1; let s = udp.bind("127.0.0.1", 0); s.close() }');
+});
+
 test('a name that JavaScript objects inherit is a name like any other', () => {
   const main = 'task main() -> Unit {}\n';
   compile(`${main}record toString { constructor: Int }\nfn valueOf(a: toString) -> Int { a.constructor }\nfn f(a: toString) -> Int { valueOf(a) }`);

@@ -1,11 +1,11 @@
-// The UVStack compiler, in UVStack. So far it reads a source, and
-// resolves and checks its declarations: a port of src/compiler/lexer.js and
-// parser.js, and of the first part of compile.js, that gives the same results
-// and the same errors.
+// The UVStack compiler, in UVStack. So far it reads a source, checks it, and
+// generates the code of its functions: a port of src/compiler/lexer.js,
+// parser.js and compile.js, that gives the same results and the same errors.
 //
 //   uvstack tokens FILE    print each token of FILE as a line of JSON
 //   uvstack tree FILE      print the syntax tree, a node to a line
 //   uvstack types FILE     print what its declarations resolve to
+//   uvstack code FILE      print the code of its functions, before it is optimised
 
 // ---- tokens
 
@@ -1614,6 +1614,9 @@ record Compiler {
   signatures: Map<String, Signature>
   pure: Set<String> // the routines a newtype's predicate can reach
   waiting: Map<Int, Check>
+  settled: Set<Unit> // holds () once every declaration is resolved
+  operations: Map<String, List<Operation>>
+  events: Map<Int, Int>
   module: Module
 }
 
@@ -1639,7 +1642,11 @@ fn declare(decls: List<Decl>) -> Result<Compiler, CompileError> {
     types = types, standard = standard_types(types), type_decls = Map<String, Decl>.new(),
     user_types = Map<String, Int>.new(), routines = Map<String, Routine>.new(),
     signatures = Map<String, Signature>.new(), pure = Set<String>.new(), waiting = Map<Int, Check>.new(),
-    module = Module(types = Map<Int, TypeDef>.new(), ids = Map<Int, Int>.new())
+    settled = Set<Unit>.new(), operations = standard_operations(types), events = handle_events(types),
+    module = Module(
+      types = Map<Int, TypeDef>.new(), ids = Map<Int, Int>.new(),
+      imports = Map<Int, Import>.new(), import_ids = Map<String, Int>.new()
+    )
   )
   for decl in decls {
     let name = decl.name
@@ -1718,7 +1725,7 @@ fn resolve(c: Compiler, of: TypeExpr) -> Result<Int, CompileError> {
     let made = Map<Int, Int>.new()
     for arg in args { made.set(made.len(), resolve(c, arg)?) }
     let first = number_at(made, 0)
-    if name == "Map" || name == "Set" { c.waiting.set(c.waiting.len(), Check.Key(first, name, of.pos)) }
+    if name == "Map" || name == "Set" { when_settled(c, Check.Key(first, name, of.pos))? }
     if name == "Source" {
       match declared_at(c.types, first).shape {
         Cases(_) => {}
@@ -1781,13 +1788,13 @@ fn user_type(c: Compiler, decl: Decl) -> Result<Int, CompileError> {
       }
       // A routine above the predicate may take this newtype, and then the
       // predicate's own signature is not resolved yet.
-      c.waiting.set(c.waiting.len(), Check.Predicate(predicate, decl.pos))
+      when_settled(c, Check.Predicate(predicate, decl.pos))?
       Shape.Checked(predicate)
     }
     Routine(_, _, _, _) => Shape.Opaque // never asked for
   }
   let ty = declare_type(c.types, Declared(key = key, wire = decl.wire, shape = shape, recursive = false))
-  if decl.wire { c.waiting.set(c.waiting.len(), Check.Wire(name, ty, decl.pos)) }
+  if decl.wire { when_settled(c, Check.Wire(name, ty, decl.pos))? }
   c.user_types.set(name, ty)
   Ok(ty)
 }
@@ -1831,16 +1838,21 @@ fn enum_cases(c: Compiler, wire: Bool, variants: List<Variant>) -> Result<List<C
   Ok(cases.values())
 }
 
-/// The value of a number token, or None if it does not fit an Int.
+/// The value of a number token, or None if it does not fit an Int. It can have
+/// a `-` before it.
 fn number_value(digits: String) -> Option<Int> {
   let src = digits.bytes()
-  if src.slice(0, 2) != b"0x" { return Int.parse(digits) }
-  let mut value = 0
-  for digit in src.slice(2, src.len()).to_list() {
-    if value >= 0x800_0000_0000_0000 { return None } // sixteen times this is 2^63
-    value = value * 16 + hex_digit(digit.to_int())
+  let negative = byte(src, 0) == 45
+  let from = if negative { 1 } else { 0 }
+  if src.slice(from, from + 2) != b"0x" { return Int.parse(digits) }
+  let mut value = 0 // less than 0, where there is room for one more
+  for digit in src.slice(from + 2, src.len()).to_list() {
+    let next = hex_digit(digit.to_int())
+    if value < -0x800_0000_0000_0000 || (value == -0x800_0000_0000_0000 && next > 0) { return None } // sixteen times this is -2^63
+    value = value * 16 - next
   }
-  Some(value)
+  if negative { return Some(value) }
+  if value < -0x7fff_ffff_ffff_ffff { None } else { Some(-value) }
 }
 
 /// Once every declared type is resolved: find those that contain themselves,
@@ -1851,8 +1863,16 @@ fn settle(c: Compiler) -> Result<Unit, CompileError> {
     let recursive = reaches(c.types, ty, ty, Set<Int>.new())
     declare_type(c.types, Declared(key = declared.key, wire = declared.wire, shape = declared.shape, recursive = recursive))
   }
+  c.settled.insert(())
   for check in c.waiting.values() { run_check(c, check)? }
   check_buildable(c)
+}
+
+/// Make a check now, or once it is known which types contain themselves.
+fn when_settled(c: Compiler, check: Check) -> Result<Unit, CompileError> {
+  if c.settled.contains(()) { return run_check(c, check) }
+  c.waiting.set(c.waiting.len(), check)
+  Ok(())
 }
 
 fn run_check(c: Compiler, check: Check) -> Result<Unit, CompileError> {
@@ -2020,7 +2040,15 @@ fn inside(e: Expr) -> List<Expr> {
 
 /// `ids` has the ID in the module of each type that it uses, by its number.
 /// The definition of the type with ID 6 + n is number n of `types`.
-record Module { types: Map<Int, TypeDef>; ids: Map<Int, Int> }
+record Module {
+  types: Map<Int, TypeDef>
+  ids: Map<Int, Int>
+  imports: Map<Int, Import>
+  import_ids: Map<String, Int> // by its key and the IDs of its types
+}
+
+/// An operation of the host, with the types it is used at.
+record Import { host: Bool; key: String; params: List<Int>; result: Int; pure: Bool }
 
 enum TypeDef {
   Reserved // its ID is taken, and its definition is being made
@@ -2060,6 +2088,23 @@ fn type_id(c: Compiler, ty: Int) -> Int {
   }
   c.module.types.set(id - 6, def)
   id
+}
+
+/// The number of an operation in the module, which adds it if it is new.
+fn import_id(c: Compiler, of: Import) -> Int {
+  let params = Map<Int, Int>.new()
+  for param in of.params { params.set(params.len(), type_id(c, param)) }
+  let result = type_id(c, of.result)
+  let name = "\(of.key)(\(numbers_text(params.values())))\(result)"
+  match c.module.import_ids.get(name) {
+    Some(id) => id
+    None => {
+      let id = c.module.imports.len()
+      c.module.imports.set(id, Import(host = of.host, key = of.key, params = params.values(), result = result, pure = of.pure))
+      c.module.import_ids.set(name, id)
+      id
+    }
+  }
 }
 
 fn take_id(c: Compiler, ty: Int) -> Int {
@@ -2131,6 +2176,10 @@ fn show_types(c: Compiler) -> Unit {
     }
   }
   for ty in c.user_types.values() { type_id(c, ty) }
+  show_type_table(c)
+}
+
+fn show_type_table(c: Compiler) -> Unit {
   for id in c.module.types.keys() {
     match c.module.types.get(id) {
       Some(def) => print("\(id + 6) \(def_text(def))")
@@ -2162,6 +2211,2447 @@ fn numbers_text(numbers: List<Int>) -> String {
   let parts = Map<Int, String>.new()
   for number in numbers { parts.set(parts.len(), number.to_string()) }
   String.join(parts.values(), ",")
+}
+
+// ---- operations of the host
+
+/// A line `import` of the catalog. Its parameters and its result can hold
+/// type variables. A variadic one takes any number of its one parameter.
+record Operation { host: Bool; key: String; params: List<Int>; variadic: Bool; result: Int; pure: Bool }
+
+/// Read the operations of the catalog, by key. Those of one key are overloads.
+fn standard_operations(t: Types) -> Map<String, List<Operation>> {
+  let operations = Map<String, List<Operation>>.new()
+  for line in catalog() {
+    let words = split(line.bytes(), 32)
+    if word_at(words, 0) == b"import" {
+      let pure = word_at(words, 2) == b"pure"
+      let src = word_at(words, if pure { 3 } else { 2 })
+      let (name, _) = cut(src, 40) // '('
+      let key = text(name)
+      let params = Map<Int, Int>.new()
+      let mut end = name.len() + 1
+      loop {
+        if byte(src, end) == 41 || byte(src, end) == 46 { break } // ')' or '...'
+        if byte(src, end) == 44 { end = end + 1 } // ','
+        let param = signature_type(t, src, end)
+        params.set(params.len(), param.ty)
+        end = param.end
+      }
+      let result = signature_type(t, word_at(words, words.len() - 3), 0).ty
+      let operation = Operation(
+        host = word_at(words, 1) == b"uv", key = key, params = params.values(),
+        variadic = byte(src, end) == 46, result = result, pure = pure
+      )
+      operations.set(key, operations_of(operations, key).append(operation))
+    }
+  }
+  operations
+}
+
+fn operations_of(operations: Map<String, List<Operation>>, key: String) -> List<Operation> {
+  match operations.get(key) {
+    Some(found) => found
+    None => []
+  }
+}
+
+/// The event sets of the handles that are event sources, by handle.
+fn handle_events(t: Types) -> Map<Int, Int> {
+  let events = Map<Int, Int>.new()
+  for line in catalog() {
+    let words = split(line.bytes(), 32)
+    if word_at(words, 0) == b"handle" && words.len() > 2 {
+      events.set(signature_type(t, word_at(words, 1), 0).ty, signature_type(t, word_at(words, 2), 0).ty)
+    }
+  }
+  events
+}
+
+/// Match a type that can hold variables against one that does not, and bind
+/// the variables to what they stand for.
+fn unify(t: Types, pattern: Int, ty: Int, binds: Map<Int, Int>) -> Bool {
+  match (type_at(t, pattern), type_at(t, ty)) {
+    (Variable(_), _) => match binds.get(pattern) {
+      Some(bound) => bound == ty
+      None => { binds.set(pattern, ty); true }
+    }
+    (Tuple(first, second), Tuple(one, two)) => unify(t, first, one, binds) && unify(t, second, two, binds)
+    (Built(name, first, second), Built(other, one, two)) =>
+      name == other && unify(t, first, one, binds) && (second < 0 || unify(t, second, two, binds))
+    _ => pattern == ty
+  }
+}
+
+/// A type with its variables replaced, or `none()` if one is not bound.
+fn substitute(t: Types, pattern: Int, binds: Map<Int, Int>) -> Int {
+  match type_at(t, pattern) {
+    Variable(_) => match binds.get(pattern) {
+      Some(bound) => bound
+      None => none()
+    }
+    Tuple(first, second) => {
+      let (one, two) = (substitute(t, first, binds), substitute(t, second, binds))
+      if one == none() || two == none() { none() } else { type_number(t, Type.Tuple(one, two)) }
+    }
+    Built(name, first, second) => {
+      let one = substitute(t, first, binds)
+      let two = if second < 0 { second } else { substitute(t, second, binds) }
+      if one == none() || two == none() { none() } else { type_number(t, Type.Built(name, one, two)) }
+    }
+    _ => pattern
+  }
+}
+
+/// Can a value of this type hold a handle, a task, a source or a collection
+/// that changes?
+fn has_reference(t: Types, ty: Int, seen: Set<Int>) -> Bool {
+  let itself = match type_at(t, ty) {
+    Built(name, _, _) => name == "Map" || name == "Set" || name == "Task" || name == "Source"
+    _ => is_handle(t, ty)
+  }
+  if itself { return true }
+  if seen.contains(ty) { return false }
+  seen.insert(ty)
+  for part in parts_of(t, ty) { if has_reference(t, part, seen) { return true } }
+  false
+}
+
+fn is_handle(t: Types, ty: Int) -> Bool {
+  match type_at(t, ty) {
+    Nominal(_) => declared_at(t, ty).shape == Shape.Opaque
+    _ => false
+  }
+}
+
+/// Whether an operation is pure with these types: comparing two maps, say, is not.
+fn is_pure(t: Types, operation: Operation, binds: Map<Int, Int>) -> Bool {
+  if !operation.pure || operation.host { return false }
+  for bound in binds.values() { if has_reference(t, bound, Set<Int>.new()) { return false } }
+  true
+}
+
+// ---- code
+
+/// `handler` is the label that a trap in the instruction unwinds to, or -1. A
+/// masked one runs while cancellation waits. `unit` marks a DROP of a Unit.
+record Instruction { op: String; with: Operand; handler: Int; masked: Bool; unit: Bool }
+
+/// A jump names a label while a function is generated, and an instruction by
+/// its index once it is done.
+enum Operand {
+  Nothing
+  One(Int)
+  Two(Int, Int)
+  Chars(String)
+  Data(Bytes)
+  Jump(Int)
+  Cases(Int, List<Int>) // a type or an operation, and where each case goes
+  Events(List<Event>)
+}
+
+/// An arm of a wait: the local that holds its source, the event's number
+/// among those of the source, and where it goes.
+record Event { slot: Int; kind: Int; to: Int }
+
+/// A place in the code. `stack` is what is on the stacks there, once that is
+/// known. `back` marks the head of a loop, which is jumped to from below.
+record Label { refs: Int; at: Int; stack: Option<List<Int>>; back: Bool }
+
+record Function {
+  name: String
+  mode: Int // 0 for a fn, 1 for a task, 2 for a predicate's code
+  params: Int
+  result: Int
+  slots: List<Int> // types by ID, of the parameters and then the other locals
+  code: List<Instruction>
+  cleanups: List<Range>
+  masked: List<Range>
+}
+
+/// The instructions from `start` up to `end`.
+record Range { start: Int; end: Int; handler: Int }
+
+// ---- generating a function
+
+/// What is known while the code of one function is made. The compiler works
+/// with one logical stack of types, though each value physically lives on the
+/// scalar stack or the reference stack.
+record Gen {
+  c: Compiler
+  name: String
+  result: Int
+  never: Bool
+  is_task: Bool
+  is_pure: Bool
+  code: Map<Int, Instruction>
+  stack: Map<Unit, List<Int>>
+  labels: Map<Int, Label>
+  slots: Map<Int, Int>
+  scopes: Map<Int, Scope>
+  loops: Map<Int, Loop>
+  owned: Map<Int, Owned> // by slot
+  cells: Map<Cell, Int>
+}
+
+/// The single values among them. One that is not set reads as -1.
+enum Cell {
+  Dead // 1 after an unconditional transfer, until a label that is jumped to
+  Marked // the index of the last jump target placed
+  Override // the handler for what is emitted now, less 1, when it is not that of the scopes
+  Masking // 1 while deferred calls are made inline
+  Imported // the index after the last call of an operation
+  Borrowed // 1 if that operation gave a view of a handle that has an owner
+  Awaited // the type of the source that the next wait takes over
+}
+
+record Scope { names: Map<String, Local>; defers: Map<Int, Deferred> }
+
+record Local { slot: Int; ty: Int; mutable: Bool }
+
+/// A handle that a `let` opened, and how often it was used, and used as the
+/// receiver of a method or the source of a wait.
+record Owned { name: String; pos: Pos; uses: Int; receiver: Int; closed: Bool }
+
+/// Where `break` and `continue` go, with the heights to return to.
+record Loop { done: Int; next: Int; depth: Int; scopes: Int }
+
+/// A call to make later: its arguments wait in slots, and a trap unwinds to `pad`.
+record Deferred { target: Target; slots: List<Int>; pad: Int }
+
+/// A resolved call, whose arguments are on the stack.
+record Target { op: String; index: Int; params: List<Int>; result: Int }
+
+/// The type of what never completes.
+fn never() -> Int { -1 }
+
+/// No type, where one is expected or known only sometimes.
+fn none() -> Int { -2 }
+
+fn byte_type() -> Int { 2 }
+
+fn int_type() -> Int { 3 }
+
+fn bytes_type() -> Int { 5 }
+
+fn problem(pos: Pos, message: String) -> CompileError { CompileError(message = message, pos = pos) }
+
+/// Every number from 0 up to `n`.
+fn up_to(n: Int) -> List<Int> {
+  let numbers = Map<Int, Int>.new()
+  loop {
+    if numbers.len() >= n { return numbers.values() }
+    numbers.set(numbers.len(), numbers.len())
+  }
+}
+
+/// The same numbers, from the last to the first.
+fn down_from(n: Int) -> List<Int> {
+  let numbers = Map<Int, Int>.new()
+  loop {
+    if numbers.len() >= n { return numbers.values() }
+    numbers.set(numbers.len(), n - 1 - numbers.len())
+  }
+}
+
+fn part_at(parts: List<Int>, i: Int) -> Int {
+  match parts.get(i) {
+    Some(part) => part
+    None => none()
+  }
+}
+
+fn generate(c: Compiler, name: String, routine: Routine, signature: Signature) -> Result<Function, CompileError> {
+  let g = Gen(
+    c = c, name = name, result = signature.result, never = signature.never, is_task = routine.is_task,
+    is_pure = c.pure.contains(name), code = Map<Int, Instruction>.new(), stack = Map<Unit, List<Int>>.new(),
+    labels = Map<Int, Label>.new(), slots = Map<Int, Int>.new(), scopes = Map<Int, Scope>.new(),
+    loops = Map<Int, Loop>.new(), owned = Map<Int, Owned>.new(), cells = Map<Cell, Int>.new()
+  )
+  open_scope(g)
+  for param in routine.params { bind(g, param.name, part_at(signature.params, g.slots.len()), false, param.pos)? }
+  let body = routine.body
+  let ty = gen_expr(g, body, if signature.never { none() } else { signature.result })?
+  if signature.never && ty != never() {
+    return Err(problem(body.pos, "\(name) is declared -> Never but its body can complete"))
+  }
+  if ty != never() {
+    must(g, ty, signature.result, body.pos, "function body")?
+    gen_return(g)
+  }
+  let code = Map<Int, Instruction>.new()
+  for ins in g.code.values() {
+    let handler = if ins.handler < 0 { -1 } else { label_at(g, ins.handler).at }
+    code.set(code.len(), Instruction(
+      op = ins.op, with = placed(g, ins.with), handler = handler, masked = ins.masked, unit = ins.unit
+    ))
+  }
+  let slots = Map<Int, Int>.new()
+  for slot in g.slots.values() { slots.set(slots.len(), type_id(c, slot)) }
+  Ok(Function(
+    name = name, mode = if g.is_pure { 2 } else if g.is_task { 1 } else { 0 }, params = signature.params.len(),
+    result = type_id(c, signature.result), slots = slots.values(), code = code.values(),
+    cleanups = handler_ranges(code.values()), masked = masked_ranges(code.values())
+  ))
+}
+
+/// An operand with the places of its labels.
+fn placed(g: Gen, with: Operand) -> Operand {
+  match with {
+    Jump(label) => Operand.Jump(label_at(g, label).at)
+    Cases(id, labels) => {
+      let targets = Map<Int, Int>.new()
+      for label in labels { targets.set(targets.len(), label_at(g, label).at) }
+      Operand.Cases(id, targets.values())
+    }
+    Events(events) => {
+      let made = Map<Int, Event>.new()
+      for event in events {
+        made.set(made.len(), Event(slot = event.slot, kind = event.kind, to = label_at(g, event.to).at))
+      }
+      Operand.Events(made.values())
+    }
+    _ => with
+  }
+}
+
+/// Which instructions unwind to which landing pad.
+fn handler_ranges(code: List<Instruction>) -> List<Range> {
+  let ranges = Map<Int, Range>.new()
+  let mut at = 0
+  for ins in code {
+    if ins.handler >= 0 { extend(ranges, at, ins.handler) }
+    at = at + 1
+  }
+  ranges.values()
+}
+
+fn masked_ranges(code: List<Instruction>) -> List<Range> {
+  let ranges = Map<Int, Range>.new()
+  let mut at = 0
+  for ins in code {
+    if ins.masked { extend(ranges, at, -1) }
+    at = at + 1
+  }
+  ranges.values()
+}
+
+/// Add one instruction to the last range, or begin a new one.
+fn extend(ranges: Map<Int, Range>, at: Int, handler: Int) -> Unit {
+  let last = ranges.len() - 1
+  match ranges.get(last) {
+    Some(range) => if range.end == at && range.handler == handler {
+      ranges.set(last, Range(start = range.start, end = at + 1, handler = handler))
+      return
+    }
+    None => {}
+  }
+  ranges.set(ranges.len(), Range(start = at, end = at + 1, handler = handler))
+}
+
+// ---- emitting
+
+fn cell(g: Gen, of: Cell) -> Int {
+  match g.cells.get(of) {
+    Some(value) => value
+    None => -1
+  }
+}
+
+fn is_dead(g: Gen) -> Bool { cell(g, Cell.Dead) == 1 }
+
+fn set_dead(g: Gen, dead: Bool) -> Unit { g.cells.set(Cell.Dead, if dead { 1 } else { 0 }) }
+
+fn stack(g: Gen) -> List<Int> {
+  match g.stack.get(()) {
+    Some(types) => types
+    None => []
+  }
+}
+
+/// The stack without its top `n`.
+fn below(g: Gen, n: Int) -> List<Int> {
+  let types = stack(g)
+  types.slice(0, types.len() - n)
+}
+
+fn is_reference(ty: Int) -> Bool { ty > int_type() }
+
+/// Emit an instruction that takes `pops` values off the stack, and then pushes
+/// one of type `pushed`, unless that is `none()`. Some instructions have a twin
+/// for the reference stack, named with an R, which is picked here.
+fn op(g: Gen, name: String, with: Operand, pops: Int, pushed: Int) -> Unit {
+  if is_dead(g) { return }
+  let types = stack(g)
+  let top = part_at(types, types.len() - 1)
+  let push = if name == "DUP" { top } else { pushed }
+  let decides = match name {
+    "SET" => top
+    "DROP" => top
+    "DUP" => top
+    "RET" => top
+    "GET" => push
+    "FIELD" => push
+    "LIST_AT" => push
+    _ => none()
+  }
+  let rest = below(g, pops)
+  g.stack.set((), if push == none() { rest } else { rest.append(push) })
+  // A value pushed without side effects and dropped at once is no code at all,
+  // and neither is dropping a Unit and pushing another. Not across a label, and
+  // not where the two unwind differently.
+  let last = g.code.len() - 1
+  let undone = match g.code.get(last) {
+    Some(before) =>
+      if cell(g, Cell.Marked) == last + 1 || before.handler != handler(g) || before.masked != is_masking(g) { false }
+      else if name == "DROP" { only_pushes(before.op) }
+      else { name == "UNIT" && before.unit }
+    None => false
+  }
+  if undone { g.code.remove(last); return }
+  emit(g, if is_reference(decides) { "\(name)R" } else { name }, with, name == "DROP" && top == unit_type())
+}
+
+fn only_pushes(op: String) -> Bool {
+  match op {
+    "UNIT" => true
+    "BOOL" => true
+    "BYTE" => true
+    "INT" => true
+    "STRING" => true
+    "BYTES" => true
+    "GET" => true
+    "DUP" => true
+    "GETR" => true
+    "DUPR" => true
+    _ => false
+  }
+}
+
+fn emit(g: Gen, op: String, with: Operand, unit: Bool) -> Unit {
+  g.code.set(g.code.len(), Instruction(op = op, with = with, handler = handler(g), masked = is_masking(g), unit = unit))
+}
+
+fn push_unit(g: Gen) -> Unit { op(g, "UNIT", Operand.Nothing, 0, unit_type()) }
+
+fn push_int(g: Gen, value: Int) -> Unit { op(g, "INT", Operand.One(value), 0, int_type()) }
+
+fn load(g: Gen, slot: Int, ty: Int) -> Unit { op(g, "GET", Operand.One(slot), 0, ty) }
+
+fn store(g: Gen, slot: Int) -> Unit { op(g, "SET", Operand.One(slot), 1, none()) }
+
+fn drop(g: Gen) -> Unit { op(g, "DROP", Operand.Nothing, 1, none()) }
+
+fn field_of(g: Gen, id: Int, at: Int, ty: Int) -> Unit { op(g, "FIELD", Operand.Two(id, at), 1, ty) }
+
+fn call_target(g: Gen, target: Target) -> Unit {
+  op(g, target.op, Operand.One(target.index), target.params.len(), target.result)
+}
+
+fn new_label(g: Gen, back: Bool) -> Int {
+  g.labels.set(g.labels.len(), Label(refs = 0, at = -1, stack = None, back = back))
+  g.labels.len() - 1
+}
+
+fn label_at(g: Gen, label: Int) -> Label {
+  match g.labels.get(label) {
+    Some(found) => found
+    None => Label(refs = 0, at = -1, stack = None, back = false)
+  }
+}
+
+/// Count a jump to a label, which is entered with this stack.
+fn refer(g: Gen, label: Int, types: List<Int>) -> Unit {
+  let was = label_at(g, label)
+  let entered = if was.stack == None { Some(types) } else { was.stack }
+  g.labels.set(label, Label(refs = was.refs + 1, at = was.at, stack = entered, back = was.back))
+}
+
+fn jump(g: Gen, label: Int) -> Unit {
+  if is_dead(g) { return }
+  refer(g, label, stack(g))
+  emit(g, "JMP", Operand.Jump(label), false)
+  set_dead(g, true)
+}
+
+/// Jump on the Bool on top of the stack: `op` is JTRUE or JFALSE.
+fn branch(g: Gen, op: String, label: Int) -> Unit {
+  if is_dead(g) { return }
+  g.stack.set((), below(g, 1))
+  refer(g, label, stack(g))
+  emit(g, op, Operand.Jump(label), false)
+}
+
+fn place(g: Gen, label: Int) -> Unit {
+  // A jump to the very next instruction is no code at all.
+  let last = g.code.len() - 1
+  match g.code.get(last) {
+    Some(before) => if before.op == "JMP" && before.with == Operand.Jump(label) {
+      g.code.remove(last)
+      let was = label_at(g, label)
+      g.labels.set(label, Label(refs = was.refs - 1, at = was.at, stack = was.stack, back = was.back))
+      set_dead(g, false)
+      enter(g, was.stack)
+    }
+    None => {}
+  }
+  let was = label_at(g, label)
+  if was.refs > 0 {
+    set_dead(g, false)
+    enter(g, was.stack)
+  }
+  let types = if was.refs == 0 && !is_dead(g) { Some(stack(g)) } else { was.stack }
+  g.labels.set(label, Label(refs = was.refs, at = g.code.len(), stack = types, back = was.back))
+  // A label that nothing jumps to yet is a jump target only if it is the head of a loop.
+  if was.refs > 0 || was.back { mark(g) }
+}
+
+fn enter(g: Gen, types: Option<List<Int>>) -> Unit {
+  match types {
+    Some(types) => g.stack.set((), types)
+    None => {}
+  }
+}
+
+fn mark(g: Gen) -> Unit { g.cells.set(Cell.Marked, g.code.len()) }
+
+/// A task may suspend only with nothing on the stacks. Move what is below the
+/// top `keep` into slots, and return those with their types, for `unspill`.
+fn spill(g: Gen, keep: Int) -> List<(Int, Int)> {
+  let types = stack(g)
+  if is_dead(g) || types.len() == keep { return [] }
+  let all = Map<Int, (Int, Int)>.new()
+  for ty in types { all.set(all.len(), (new_slot(g, ty), ty)) }
+  let saved = all.values()
+  for i in down_from(saved.len()) {
+    match saved.get(i) {
+      Some((slot, _)) => store(g, slot)
+      None => {}
+    }
+  }
+  load_all(g, saved.slice(saved.len() - keep, saved.len()))
+  saved.slice(0, saved.len() - keep)
+}
+
+fn load_all(g: Gen, saved: List<(Int, Int)>) -> Unit {
+  for each in saved {
+    let (slot, ty) = each
+    load(g, slot, ty)
+  }
+}
+
+/// Push what was spilled again, under a result of type `result` if there is one.
+fn unspill(g: Gen, saved: List<(Int, Int)>, result: Int) -> Unit {
+  if is_dead(g) || saved.len() == 0 { return }
+  let slot = if result == none() { -1 } else { new_slot(g, result) }
+  if slot >= 0 { store(g, slot) }
+  load_all(g, saved)
+  if slot >= 0 { load(g, slot, result) }
+}
+
+/// Return the value on top of the stack, without what is beneath it.
+fn gen_return(g: Gen) -> Unit {
+  if is_dead(g) { return }
+  if stack(g).len() > 1 {
+    let slot = new_slot(g, g.result)
+    store(g, slot)
+    for _ in stack(g) { drop(g) }
+    load(g, slot, g.result)
+  }
+  run_defers(g, 0)
+  let was = under(g, handler_below(g, 0), false)
+  op(g, "RET", Operand.Nothing, 1, none())
+  restore(g, was)
+  set_dead(g, true)
+}
+
+/// End code that is never reached.
+fn trap(g: Gen, message: String) -> Unit {
+  if is_dead(g) { return }
+  if g.is_pure { // where FAIL is not allowed
+    let label = new_label(g, false)
+    place(g, label)
+    jump(g, label)
+    return
+  }
+  op(g, "STRING", Operand.Chars(message), 0, string_type())
+  op(g, "FAIL", Operand.Nothing, 1, none())
+  set_dead(g, true)
+}
+
+// ---- scopes and locals
+
+fn new_slot(g: Gen, ty: Int) -> Int {
+  g.slots.set(g.slots.len(), ty)
+  g.slots.len() - 1
+}
+
+fn open_scope(g: Gen) -> Unit {
+  g.scopes.set(g.scopes.len(), Scope(names = Map<String, Local>.new(), defers = Map<Int, Deferred>.new()))
+}
+
+fn scope_at(g: Gen, depth: Int) -> Scope {
+  match g.scopes.get(depth) {
+    Some(scope) => scope
+    None => Scope(names = Map<String, Local>.new(), defers = Map<Int, Deferred>.new())
+  }
+}
+
+fn top_scope(g: Gen) -> Scope { scope_at(g, g.scopes.len() - 1) }
+
+/// Leave a scope. A handle that a `let` owns must be closed in its block, or
+/// handed on: used other than as the receiver of a method or a wait's source.
+fn end_scope(g: Gen) -> Result<Unit, CompileError> {
+  for local in top_scope(g).names.values() {
+    match g.owned.get(local.slot) {
+      Some(owned) => if !owned.closed && owned.uses == owned.receiver {
+        return Err(problem(owned.pos, "\(owned.name) is opened and never closed: add `defer \(owned.name).close()` after it"))
+      }
+      None => {}
+    }
+  }
+  g.scopes.remove(g.scopes.len() - 1)
+  Ok(())
+}
+
+/// Give a value of this type a name in the scope, and return its slot.
+fn bind(g: Gen, name: String, ty: Int, mutable: Bool, pos: Pos) -> Result<Int, CompileError> {
+  if name == "_" { return Ok(new_slot(g, ty)) }
+  if is_upper(name) { return Err(problem(pos, "binding names begin with a lowercase letter or underscore")) }
+  let names = top_scope(g).names
+  if names.get(name) != None { return Err(problem(pos, "\(name) is already defined in this scope")) }
+  let slot = new_slot(g, ty)
+  names.set(name, Local(slot = slot, ty = ty, mutable = mutable))
+  Ok(slot)
+}
+
+fn lookup(g: Gen, name: String) -> Option<Local> {
+  for depth in down_from(g.scopes.len()) {
+    let found = scope_at(g, depth).names.get(name)
+    if found != None { return found }
+  }
+  None
+}
+
+// ---- deferred calls
+//
+// A defer belongs to its block. Its arguments are evaluated where it stands and
+// kept in slots, and the call is made when control leaves the block. On a normal
+// exit the pending calls are made inline, innermost first. A trap or a
+// cancellation finds the landing pad of the instruction it stopped at: each
+// block with defers has one, which makes the calls in reverse order and ends in
+// RESUME, to go on unwinding outward. A deferred call that fails goes on at the
+// calls still to make, so each is made once.
+
+/// The landing pad for a trap here, or -1.
+fn handler(g: Gen) -> Int {
+  match g.cells.get(Cell.Override) {
+    Some(pad) => if pad > -2 { return pad }
+    None => {}
+  }
+  handler_below(g, g.scopes.len())
+}
+
+/// The landing pad for a trap outside the scopes from `depth` up.
+fn handler_below(g: Gen, depth: Int) -> Int {
+  for i in down_from(depth) {
+    let defers = scope_at(g, i).defers
+    match defers.get(defers.len() - 1) {
+      Some(deferred) => return deferred.pad
+      None => {}
+    }
+  }
+  -1
+}
+
+fn is_masking(g: Gen) -> Bool { cell(g, Cell.Masking) == 1 }
+
+/// Emit under this handler from here on. Returns what to `restore`.
+fn under(g: Gen, handler: Int, masking: Bool) -> (Int, Int) {
+  let was = (match g.cells.get(Cell.Override) {
+    Some(pad) => pad
+    None => -2
+  }, cell(g, Cell.Masking))
+  g.cells.set(Cell.Override, handler)
+  g.cells.set(Cell.Masking, if masking { 1 } else { 0 })
+  was
+}
+
+fn restore(g: Gen, was: (Int, Int)) -> Unit {
+  let (pad, masking) = was
+  g.cells.set(Cell.Override, pad)
+  g.cells.set(Cell.Masking, masking)
+}
+
+fn load_arguments(g: Gen, deferred: Deferred) -> Unit {
+  let mut i = 0
+  for slot in deferred.slots {
+    load(g, slot, part_at(deferred.target.params, i))
+    i = i + 1
+  }
+}
+
+/// The handler once defer `k` of a scope is done: the one before it, or that outside.
+fn pad_before(g: Gen, depth: Int, k: Int) -> Int {
+  match scope_at(g, depth).defers.get(k - 1) {
+    Some(deferred) => deferred.pad
+    None => handler_below(g, depth)
+  }
+}
+
+/// Make the pending calls of every scope from `depth` up, innermost first. What
+/// leaves those scopes comes after, under `handler_below(g, depth)`.
+fn run_defers(g: Gen, depth: Int) -> Unit {
+  if is_dead(g) { return }
+  for i in down_from(g.scopes.len()) {
+    if i < depth { return }
+    let defers = scope_at(g, i).defers
+    for k in down_from(defers.len()) {
+      match defers.get(k) {
+        Some(deferred) => {
+          // Until it is called a trap goes to its own pad, and from then on to the rest.
+          let was = under(g, deferred.pad, true)
+          load_arguments(g, deferred)
+          under(g, pad_before(g, i, k), true)
+          call_target(g, deferred.target)
+          drop(g)
+          restore(g, was)
+        }
+        None => {}
+      }
+    }
+  }
+}
+
+/// The end of a block: make its deferred calls, and emit its landing pad.
+fn end_defers(g: Gen) -> Unit {
+  let depth = g.scopes.len() - 1
+  let defers = scope_at(g, depth).defers
+  if defers.len() == 0 { return }
+  let after = new_label(g, false)
+  let outside = handler_below(g, depth)
+  run_defers(g, depth)
+  let was = under(g, outside, false)
+  jump(g, after)
+  set_dead(g, false)
+  g.stack.set((), [])
+  for k in down_from(defers.len()) {
+    match defers.get(k) {
+      Some(deferred) => {
+        g.labels.set(deferred.pad, Label(refs = 0, at = g.code.len(), stack = None, back = false))
+        mark(g)
+        under(g, pad_before(g, depth, k), false)
+        load_arguments(g, deferred)
+        call_target(g, deferred.target)
+        drop(g)
+      }
+      None => {}
+    }
+  }
+  under(g, outside, false)
+  op(g, "RESUME", Operand.Nothing, 0, none())
+  set_dead(g, true)
+  place(g, after)
+  restore(g, was)
+}
+
+// ---- checks
+
+fn shown(g: Gen, ty: Int) -> String { if ty == never() { "!" } else { type_text(g.c.types, ty) } }
+
+fn must(g: Gen, ty: Int, want: Int, pos: Pos, what: String) -> Result<Unit, CompileError> {
+  if ty == never() || ty == want { return Ok(()) }
+  Err(problem(pos, "\(what) has type \(shown(g, ty)), expected \(shown(g, want))"))
+}
+
+/// The type of a value that comes from one of two branches.
+fn join(g: Gen, a: Int, b: Int, pos: Pos) -> Result<Int, CompileError> {
+  if a == never() || a == b { return Ok(b) }
+  if b == never() { return Ok(a) }
+  Err(problem(pos, "branches have different types: \(shown(g, a)) and \(shown(g, b))"))
+}
+
+fn task_only(g: Gen, pos: Pos, what: String) -> Result<Unit, CompileError> {
+  if g.is_task { Ok(()) } else { Err(problem(pos, "\(what) is only allowed in a task")) }
+}
+
+fn not_in_predicates(g: Gen, pos: Pos, what: String) -> Result<Unit, CompileError> {
+  if g.is_pure { Err(problem(pos, "\(what) is not allowed in validator code")) } else { Ok(()) }
+}
+
+/// The type to expect of a branch, from what is expected of all of them or
+/// from the branches before it.
+fn expected_type(exp: Int, so_far: Int) -> Int {
+  if exp != none() { exp } else if so_far == never() { none() } else { so_far }
+}
+
+// ---- code for statements
+
+fn gen_block(g: Gen, items: List<Expr>, discard: Bool, exp: Int) -> Result<Int, CompileError> {
+  open_scope(g)
+  let mut result = none()
+  let mut i = 0
+  for item in items {
+    i = i + 1
+    result = gen_item(g, item, i == items.len() && !discard, exp, items.slice(i, items.len()))?
+  }
+  if result == none() {
+    push_unit(g)
+    result = unit_type()
+  }
+  end_defers(g)
+  end_scope(g)?
+  Ok(if is_dead(g) { never() } else { result })
+}
+
+/// Generate an item of a block. Returns the type of its value, if it is the
+/// last and has one. Any other leaves nothing on the stack.
+fn gen_item(g: Gen, e: Expr, last: Bool, exp: Int, rest: List<Expr>) -> Result<Int, CompileError> {
+  match e.node {
+    Let(mutable, names, of, value) => gen_let(g, e, rest)?
+    Assign(name, value) => match lookup(g, name) {
+      Some(local) => {
+        if !local.mutable { return Err(problem(e.pos, "\(name) is not declared with `let mut`")) }
+        let ty = gen_expr(g, value, local.ty)?
+        must(g, ty, local.ty, value.pos, "expression")?
+        store(g, local.slot)
+      }
+      None => return Err(problem(e.pos, "unknown variable \(name)"))
+    }
+    Defer(call) => {
+      not_in_predicates(g, e.pos, "defer")?
+      let target = deferred_target(g, call, e.pos)?
+      if is_dead(g) { return Ok(none()) }
+      let slots = Map<Int, Int>.new()
+      for param in target.params { slots.set(slots.len(), new_slot(g, param)) }
+      for i in down_from(slots.len()) { store(g, number_at(slots, i)) }
+      let defers = top_scope(g).defers
+      defers.set(defers.len(), Deferred(target = target, slots = slots.values(), pad = new_label(g, false)))
+    }
+    _ => {
+      let ty = gen_expr(g, e, if last { exp } else { none() })?
+      if last { return Ok(ty) }
+      if ty != never() { drop(g) }
+    }
+  }
+  Ok(none())
+}
+
+fn gen_let(g: Gen, e: Expr, rest: List<Expr>) -> Result<Unit, CompileError> {
+  let (mutable, names) = match e.node {
+    Let(mutable, names, _, _) => (mutable, names)
+    _ => return Ok(())
+  }
+  let (of, value) = match e.node {
+    Let(_, _, of, value) => (of, value)
+    _ => return Ok(())
+  }
+  let want = match of {
+    Some(of) => resolve(g.c, of)?
+    None => none()
+  }
+  let made = gen(g, value, want)?
+  if want != none() { must(g, made, want, value.pos, "expression")? }
+  let mut ty = if want == none() { made } else { want }
+  if ty == never() {
+    if !is_dead(g) { return Err(problem(e.pos, "this binding can never receive a value")) }
+    ty = unit_type()
+  }
+  let is_call = match value.node {
+    Call(_, _) => true
+    _ => false
+  }
+  match (names.get(0), names.get(1)) {
+    (Some(first), Some(second)) => match type_at(g.c.types, ty) {
+      Tuple(one, two) => {
+        let id = type_id(g.c, ty)
+        op(g, "DUP", Operand.Nothing, 0, none())
+        field_of(g, id, 0, one)
+        store(g, bind(g, first, one, mutable, e.pos)?)
+        field_of(g, id, 1, two)
+        store(g, bind(g, second, two, mutable, e.pos)?)
+      }
+      _ => return Err(problem(e.pos, "cannot destructure \(shown(g, ty)) as a pair"))
+    }
+    (Some(name), None) => {
+      if is_call && !mutable && awaits(g, name, ty, rest) {
+        g.cells.set(Cell.Awaited, ty) // the wait that follows takes over the UV instruction just emitted
+        return Ok(())
+      }
+      let view = is_call && cell(g, Cell.Imported) == g.code.len() && cell(g, Cell.Borrowed) == 1
+      let is_name = match value.node {
+        Name(_, _) => true
+        _ => false
+      }
+      let slot = bind(g, name, ty, mutable, e.pos)?
+      store(g, slot)
+      if is_handle(g.c.types, ty) && !mutable && name != "_" && !is_name && !view {
+        g.owned.set(slot, Owned(name = name, pos = e.pos, uses = 0, receiver = 0, closed = false))
+      }
+    }
+    _ => {}
+  }
+  Ok(())
+}
+
+/// Is `let name = operation(...)` directly followed by a wait on every kind of
+/// event of `name`, with nothing else that mentions `name`? Then the two are one
+/// AWAIT instruction, and the request never becomes a value.
+fn awaits(g: Gen, name: String, ty: Int, rest: List<Expr>) -> Bool {
+  if is_dead(g) || !g.is_task || !is_source(g, ty) { return false }
+  let last = g.code.len() - 1
+  let submits = match g.code.get(last) {
+    Some(ins) => ins.op == "UV"
+    None => false
+  }
+  if !submits || cell(g, Cell.Marked) == last + 1 || stack(g).len() != 1 { return false }
+  if top_scope(g).names.get(name) != None { return false }
+  let next = match rest.get(0) {
+    Some(next) => match next.node {
+      Let(_, _, _, value) => value.node
+      Assign(_, value) => value.node
+      node => node
+    }
+    None => return false
+  }
+  let arms = match next {
+    Wait(arms) => arms
+    _ => return false
+  }
+  let kinds = match events_of(g, ty) {
+    Some(kinds) => kinds
+    None => return false
+  }
+  if arms.len() != kinds.len() { return false }
+  for arm in arms { if arm.source != name || mentions(arm.body, name) { return false } }
+  for kind in kinds {
+    let mut handled = false
+    for arm in arms { handled = handled || arm.kind == kind.name }
+    if !handled { return false }
+  }
+  for later in rest.slice(1, rest.len()) { if mentions(later, name) { return false } }
+  true
+}
+
+fn is_source(g: Gen, ty: Int) -> Bool {
+  match type_at(g.c.types, ty) {
+    Built(name, _, _) => name == "Source"
+    _ => false
+  }
+}
+
+fn mentions(e: Expr, name: String) -> Bool {
+  match e.node {
+    Name(other, _) => { if other == name { return true } }
+    Wait(arms) => { for arm in arms { if arm.source == name { return true } } }
+    _ => {}
+  }
+  for inner in inside(e) { if mentions(inner, name) { return true } }
+  false
+}
+
+// ---- code for expressions
+
+/// Generate code that leaves a value on the stack, and return its type, or
+/// `never()`. `exp` is the type that is expected, or `none()`.
+fn gen_expr(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
+  let ty = gen(g, e, exp)?
+  Ok(if is_dead(g) { never() } else { ty })
+}
+
+/// Generate an expression that must have a value.
+fn gen_value(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
+  let ty = gen(g, e, exp)?
+  if ty != never() { return Ok(ty) }
+  if !is_dead(g) { return Err(problem(e.pos, "expression never produces a value")) }
+  Ok(if exp == none() { unit_type() } else { exp })
+}
+
+/// Generate a value of this type.
+fn gen_as(g: Gen, e: Expr, want: Int, what: String) -> Result<Unit, CompileError> {
+  let ty = gen_value(g, e, want)?
+  must(g, ty, want, e.pos, what)
+}
+
+fn gen_bool(g: Gen, e: Expr) -> Result<Unit, CompileError> {
+  let ty = gen_expr(g, e, bool_type())?
+  must(g, ty, bool_type(), e.pos, "expression")
+}
+
+fn gen(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
+  match e.node {
+    UnitValue => { push_unit(g); Ok(unit_type()) }
+    Literal(lit) => gen_literal(g, lit, exp, e.pos)
+    Text(pieces) => gen_text(g, pieces)
+    Name(name, types) => gen_name(g, e, exp)
+    Block(items, discard) => gen_block(g, items, discard, exp)
+    Pair(first, second) => {
+      let (one, two) = match type_at(g.c.types, exp) {
+        Tuple(one, two) => (one, two)
+        _ => (none(), none())
+      }
+      let left = gen_value(g, first, one)?
+      let ty = type_number(g.c.types, Type.Tuple(left, gen_value(g, second, two)?))
+      op(g, "RECORD", Operand.One(type_id(g.c, ty)), 2, ty)
+      Ok(ty)
+    }
+    Items(items) => {
+      let fits = match type_at(g.c.types, exp) {
+        Built(name, _, _) => name == "List"
+        _ => false
+      }
+      if items.len() == 0 && !fits { return Err(problem(e.pos, "an empty list needs a type annotation")) }
+      let args = Map<Int, Arg>.new()
+      for item in items { args.set(args.len(), Arg(name = None, value = item)) }
+      call_operation(g, "core.list.new", args.values(), exp, e.pos, none())
+    }
+    Unary("!", value) => {
+      gen_bool(g, value)?
+      op(g, "NOT", Operand.Nothing, 1, bool_type())
+      Ok(bool_type())
+    }
+    Unary(_, value) => {
+      match value.node {
+        Literal(Number(digits)) => return gen_literal(g, Lit.Number("-\(digits)"), exp, e.pos)
+        _ => {}
+      }
+      push_int(g, 0)
+      let ty = gen_expr(g, value, int_type())?
+      must(g, ty, int_type(), value.pos, "expression")?
+      op(g, "ISUB", Operand.Nothing, 2, int_type())
+      Ok(int_type())
+    }
+    Binary(name, left, right) => gen_binary(g, name, left, right, e.pos)
+    If(test, then, otherwise) => gen_if(g, e, exp)
+    Loop(body) => gen_loop(g, body, e.pos)
+    For(name, list, body) => gen_for(g, name, list, body, e.pos)
+    Match(subject, arms) => gen_match(g, subject, arms, exp, e.pos)
+    Wait(arms) => gen_wait(g, arms, exp, e.pos)
+    Member(of, name) => gen_member(g, of, name, exp, e.pos)
+    Call(callee, args) => gen_call(g, callee, args, exp, e.pos)
+    Try(value) => gen_try(g, value, e.pos)
+    Spawn(call) => gen_spawn(g, call, e.pos)
+    Return(value) => {
+      if g.never { return Err(problem(e.pos, "\(g.name) is declared -> Never and cannot return")) }
+      match value {
+        Some(value) => {
+          let ty = gen_expr(g, value, g.result)?
+          must(g, ty, g.result, value.pos, "returned value")?
+        }
+        None => {
+          if g.result != unit_type() {
+            return Err(problem(e.pos, "a bare return needs the function to return Unit, not \(shown(g, g.result))"))
+          }
+          push_unit(g)
+        }
+      }
+      gen_return(g)
+      Ok(never())
+    }
+    Break => gen_leave(g, true, e.pos)
+    Continue => gen_leave(g, false, e.pos)
+    Let(_, _, _, _) => Err(problem(e.pos, "let is not an expression"))
+    Assign(_, _) => Err(problem(e.pos, "assign is not an expression"))
+    Defer(_) => Err(problem(e.pos, "defer is not an expression"))
+  }
+}
+
+/// `break` or `continue`.
+fn gen_leave(g: Gen, breaks: Bool, pos: Pos) -> Result<Int, CompileError> {
+  match g.loops.get(g.loops.len() - 1) {
+    Some(inner) => {
+      if is_dead(g) { return Ok(never()) }
+      for _ in up_to(stack(g).len() - inner.depth) { drop(g) }
+      run_defers(g, inner.scopes)
+      let was = under(g, handler_below(g, inner.scopes), false)
+      jump(g, if breaks { inner.done } else { inner.next })
+      restore(g, was)
+      Ok(never())
+    }
+    None => Err(problem(pos, "\(if breaks { "break" } else { "continue" }) outside a loop"))
+  }
+}
+
+fn gen_literal(g: Gen, lit: Lit, exp: Int, pos: Pos) -> Result<Int, CompileError> {
+  match lit {
+    Number(digits) => {
+      let value = number_value(digits)
+      if exp == byte_type() {
+        match value {
+          Some(value) => if value >= 0 && value <= 255 {
+            op(g, "BYTE", Operand.One(value), 0, byte_type())
+            return Ok(byte_type())
+          }
+          None => {}
+        }
+        return Err(problem(pos, "\(decimal(digits)) does not fit in a Byte"))
+      }
+      match value {
+        Some(value) => { push_int(g, value); Ok(int_type()) }
+        None => Err(problem(pos, "\(decimal(digits)) does not fit in an Int"))
+      }
+    }
+    Chars(chars) => { op(g, "STRING", Operand.Chars(chars), 0, string_type()); Ok(string_type()) }
+    Data(data) => { op(g, "BYTES", Operand.Data(data), 0, bytes_type()); Ok(bytes_type()) }
+    Truth(truth) => { op(g, "BOOL", Operand.One(if truth { 1 } else { 0 }), 0, bool_type()); Ok(bool_type()) }
+  }
+}
+
+/// A number token in decimal, however large it is.
+fn decimal(number: String) -> String {
+  let negative = byte(number.bytes(), 0) == 45 // '-'
+  let src = if negative { number.bytes().slice(1, number.bytes().len()) } else { number.bytes() }
+  let hex = src.slice(0, 2) == b"0x"
+  let digits = Map<Int, Int>.new() // the last comes first
+  for digit in (if hex { src.slice(2, src.len()) } else { src }).to_list() {
+    let mut carry = hex_digit(digit.to_int())
+    for i in up_to(digits.len()) {
+      let value = number_at(digits, i) * (if hex { 16 } else { 10 }) + carry
+      digits.set(i, value % 10)
+      carry = value / 10
+    }
+    loop {
+      if carry == 0 { break }
+      digits.set(digits.len(), carry % 10)
+      carry = carry / 10
+    }
+  }
+  if digits.len() == 0 { return "0" }
+  let parts = Map<Int, String>.new()
+  if negative { parts.set(0, "-") }
+  for i in down_from(digits.len()) { parts.set(parts.len(), number_at(digits, i).to_string()) }
+  String.join(parts.values(), "")
+}
+
+fn gen_text(g: Gen, pieces: List<Piece>) -> Result<Int, CompileError> {
+  if pieces.len() == 0 { op(g, "STRING", Operand.Chars(""), 0, string_type()) }
+  let mut first = true
+  for piece in pieces {
+    match piece {
+      Chars(chars) => op(g, "STRING", Operand.Chars(chars), 0, string_type())
+      Value(value) => {
+        let ty = gen_value(g, value, none())?
+        let convert = match type_at(g.c.types, ty) {
+          Basic("String") => ""
+          Basic("Int") => "core.int.to_string"
+          Basic("Byte") => "core.byte.to_string"
+          Basic("Bool") => "core.bool.to_string"
+          _ => return Err(problem(value.pos, "cannot interpolate a value of type \(shown(g, ty))"))
+        }
+        if !convert.is_empty() { gen_native(g, convert, [ty], string_type())? }
+      }
+    }
+    if !first { gen_native(g, "core.string.concat", [string_type(), string_type()], string_type())? }
+    first = false
+  }
+  Ok(string_type())
+}
+
+/// Call an operation that has no overloads, with its arguments on the stack already.
+fn gen_native(g: Gen, key: String, params: List<Int>, result: Int) -> Result<Unit, CompileError> {
+  match operations_of(g.c.operations, key).get(0) {
+    Some(operation) => {
+      let binds = Map<Int, Int>.new()
+      let mut i = 0
+      for param in operation.params {
+        unify(g.c.types, param, part_at(params, i), binds)
+        i = i + 1
+      }
+      let pure = is_pure(g.c.types, operation, binds)
+      if g.is_pure && !pure { return Err(problem(Pos(line = 0, col = 0), "\(key) is not allowed in validator code")) }
+      let index = import_id(g.c, Import(host = operation.host, key = key, params = params, result = result, pure = pure))
+      call_target(g, Target(op = operation_op(operation), index = index, params = params, result = result))
+    }
+    None => {}
+  }
+  Ok(())
+}
+
+fn operation_op(operation: Operation) -> String { if operation.host { "UV" } else { "NATIVE" } }
+
+fn gen_name(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
+  let name = match e.node {
+    Name(name, None) => name
+    Name(name, _) => return Err(problem(e.pos, "unknown name \(name)"))
+    _ => ""
+  }
+  match lookup(g, name) {
+    Some(local) => {
+      count_use(g, local.slot, 1, 0, false)
+      load(g, local.slot, local.ty)
+      Ok(local.ty)
+    }
+    None => {
+      if is_upper(name) { return construct(g, name, none(), [], exp, e.pos) }
+      Err(problem(e.pos, "unknown name \(name)"))
+    }
+  }
+}
+
+/// Count uses of a slot, if it holds a handle that a `let` owns.
+fn count_use(g: Gen, slot: Int, uses: Int, receiver: Int, closes: Bool) -> Unit {
+  match g.owned.get(slot) {
+    Some(owned) => g.owned.set(slot, Owned(
+      name = owned.name, pos = owned.pos, uses = owned.uses + uses, receiver = owned.receiver + receiver,
+      closed = owned.closed || closes
+    ))
+    None => {}
+  }
+}
+
+fn gen_binary(g: Gen, name: String, left: Expr, right: Expr, pos: Pos) -> Result<Int, CompileError> {
+  if name == "&&" || name == "||" {
+    let (short, end) = (new_label(g, false), new_label(g, false))
+    gen_bool(g, left)?
+    branch(g, if name == "&&" { "JFALSE" } else { "JTRUE" }, short)
+    gen_bool(g, right)?
+    jump(g, end)
+    place(g, short)
+    op(g, "BOOL", Operand.One(if name == "&&" { 0 } else { 1 }), 0, bool_type())
+    place(g, end)
+    return Ok(bool_type())
+  }
+  let arithmetic = match name {
+    "+" => "IADD"
+    "-" => "ISUB"
+    "*" => "IMUL"
+    "/" => "IDIV"
+    "%" => "IREM"
+    _ => ""
+  }
+  if !arithmetic.is_empty() {
+    if g.is_pure && (name == "/" || name == "%") {
+      return Err(problem(pos, "division can trap and is not allowed in validator code"))
+    }
+    gen_as(g, left, int_type(), "expression")?
+    gen_as(g, right, int_type(), "expression")?
+    op(g, arithmetic, Operand.Nothing, 2, int_type())
+    return Ok(int_type())
+  }
+  let ty = gen_value(g, left, none())?
+  gen_as(g, right, ty, "right operand")?
+  if name == "==" || name == "!=" {
+    let equals = equality(g.c.types, ty)
+    if equals.is_empty() { gen_native(g, "core.equal", [ty, ty], bool_type())? }
+    else { op(g, equals, Operand.Nothing, 2, bool_type()) }
+    if name == "!=" { op(g, "NOT", Operand.Nothing, 1, bool_type()) }
+    return Ok(bool_type())
+  }
+  if ty != int_type() && ty != byte_type() {
+    return Err(problem(pos, "ordered comparison is not defined for \(shown(g, ty))"))
+  }
+  let order = match name {
+    "<" => "LT"
+    ">" => "GT"
+    "<=" => "LE"
+    _ => "GE"
+  }
+  op(g, "\(if ty == int_type() { "I" } else { "B" })\(order)", Operand.Nothing, 2, bool_type())
+  Ok(bool_type())
+}
+
+/// The instruction that compares two values of a type, or "" if it takes `core.equal`.
+fn equality(t: Types, ty: Int) -> String {
+  match type_at(t, ty) {
+    Basic("Int") => "EQ_INT"
+    Basic("Bool") => "EQ_BOOL"
+    Basic("Byte") => "EQ_BYTE"
+    Basic("String") => "EQ_BYTES"
+    Basic("Bytes") => "EQ_BYTES"
+    Nominal(_) => match declared_at(t, ty).shape {
+      Checked(_) => "EQ_BYTES"
+      _ => ""
+    }
+    _ => ""
+  }
+}
+
+fn gen_if(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
+  let (test, then) = match e.node {
+    If(test, then, _) => (test, then)
+    _ => return Ok(never())
+  }
+  let other = match e.node {
+    If(_, _, other) => other
+    _ => None
+  }
+  let (otherwise, end) = (new_label(g, false), new_label(g, false))
+  gen_as(g, test, bool_type(), "condition")?
+  branch(g, "JFALSE", otherwise)
+  let first = gen_expr(g, then, if other == None { unit_type() } else { exp })?
+  if other == None { must(g, first, unit_type(), then.pos, "an `if` without `else`")? }
+  jump(g, end)
+  place(g, otherwise)
+  let result = match other {
+    Some(other) => {
+      let second = gen_expr(g, other, expected_type(exp, first))?
+      join(g, first, second, e.pos)?
+    }
+    None => { push_unit(g); unit_type() }
+  }
+  place(g, end)
+  Ok(result)
+}
+
+fn gen_loop(g: Gen, body: Expr, pos: Pos) -> Result<Int, CompileError> {
+  if g.is_pure { return Err(problem(pos, "unbounded loops are not allowed in validator code")) }
+  let (head, done) = (new_label(g, true), new_label(g, false))
+  place(g, head)
+  gen_body(g, body, done, head)?
+  jump(g, head)
+  place(g, done)
+  if is_dead(g) { return Ok(never()) } // no break leaves the loop
+  push_unit(g)
+  Ok(unit_type())
+}
+
+fn gen_body(g: Gen, body: Expr, done: Int, next: Int) -> Result<Unit, CompileError> {
+  g.loops.set(g.loops.len(), Loop(done = done, next = next, depth = stack(g).len(), scopes = g.scopes.len()))
+  if gen_expr(g, body, none())? != never() { drop(g) }
+  g.loops.remove(g.loops.len() - 1)
+  Ok(())
+}
+
+fn gen_for(g: Gen, name: String, list: Expr, body: Expr, pos: Pos) -> Result<Int, CompileError> {
+  let ty = gen_value(g, list, none())?
+  let element = match type_at(g.c.types, ty) {
+    Built("List", element, _) => element
+    _ => return Err(problem(list.pos, "for needs a List, found \(shown(g, ty))"))
+  }
+  let (items, index) = (new_slot(g, ty), new_slot(g, int_type()))
+  let (head, next) = (new_label(g, true), new_label(g, false))
+  let end = new_label(g, false)
+  store(g, items)
+  push_int(g, 0)
+  store(g, index)
+  place(g, head)
+  load(g, index, int_type())
+  load(g, items, ty)
+  op(g, "LIST_LEN", Operand.Nothing, 1, int_type())
+  op(g, "ILT", Operand.Nothing, 2, bool_type())
+  branch(g, "JFALSE", end)
+  open_scope(g)
+  load(g, items, ty)
+  load(g, index, int_type())
+  op(g, "LIST_AT", Operand.Nothing, 2, element) // in range: the index was just compared with the length
+  store(g, bind(g, name, element, false, pos)?)
+  gen_body(g, body, end, next)?
+  end_scope(g)?
+  place(g, next)
+  load(g, index, int_type())
+  push_int(g, 1)
+  op(g, "IADD", Operand.Nothing, 2, int_type())
+  store(g, index)
+  jump(g, head)
+  place(g, end)
+  push_unit(g)
+  Ok(unit_type())
+}
+
+/// `value?`: go on with what it holds, or return its None or its Err.
+fn gen_try(g: Gen, value: Expr, pos: Pos) -> Result<Int, CompileError> {
+  let ty = gen_value(g, value, none())?
+  let (is_option, held) = match type_at(g.c.types, ty) {
+    Built("Option", held, _) => (true, held)
+    Built("Result", held, _) => (false, held)
+    _ => return Err(problem(pos, "? needs an Option or Result, found \(shown(g, ty))"))
+  }
+  let failure = part_at(parts_of(g.c.types, ty), 1)
+  let fits = match type_at(g.c.types, g.result) {
+    Built("Option", _, _) => is_option
+    Built("Result", _, other) => !is_option && other == failure
+    _ => false
+  }
+  if !fits {
+    return Err(problem(pos, "? on \(shown(g, ty)) cannot return early from a function returning \(shown(g, g.result))"))
+  }
+  let (good, bad) = (new_label(g, false), new_label(g, false))
+  if !is_dead(g) {
+    // None arrives with nothing on the stack, and the others with the value they hold.
+    refer(g, good, below(g, 1).append(held))
+    refer(g, bad, if is_option { below(g, 1) } else { below(g, 1).append(failure) })
+    emit(g, "SWITCH", Operand.Cases(type_id(g.c, ty), if is_option { [bad, good] } else { [good, bad] }), false)
+    set_dead(g, true)
+  }
+  place(g, bad)
+  let result = type_id(g.c, g.result)
+  op(g, "CASE", Operand.Two(result, if is_option { 0 } else { 1 }), if is_option { 0 } else { 1 }, g.result)
+  gen_return(g)
+  place(g, good)
+  Ok(held)
+}
+
+fn gen_spawn(g: Gen, call: Expr, pos: Pos) -> Result<Int, CompileError> {
+  task_only(g, pos, "spawn")?
+  let (name, args) = match call.node {
+    Call(callee, args) => match callee.node {
+      Name(name, _) => (name, args)
+      _ => ("", args)
+    }
+    _ => ("", [])
+  }
+  match (c_signature(g, name), is_task(g.c, name)) {
+    (Some(signature), true) => {
+      gen_arguments(g, args, signature.params, call.pos)?
+      let ty = type_number(g.c.types, Type.Built("Task", signature.result, -1))
+      type_id(g.c, ty)
+      op(g, "SPAWN", Operand.One(routine_index(g, name)), signature.params.len(), ty)
+      Ok(ty)
+    }
+    _ => Err(problem(pos, "spawn needs a direct call to a task"))
+  }
+}
+
+fn c_signature(g: Gen, name: String) -> Option<Signature> { g.c.signatures.get(name) }
+
+fn routine_index(g: Gen, name: String) -> Int {
+  match g.c.routines.get(name) {
+    Some(routine) => routine.index
+    None => -1
+  }
+}
+
+// ---- patterns
+
+/// What a pattern says about the values it matches: nothing, or that they are
+/// made by this constructor, with these parts.
+enum Form {
+  Any
+  Made(String, List<Form>)
+}
+
+/// A way to make a value of a type, and the types of its parts.
+record Maker { name: String; parts: List<Int> }
+
+/// The cases of an enum, an Option or a Result, or None for another type.
+fn cases_of(t: Types, ty: Int) -> Option<List<Case>> {
+  match type_at(t, ty) {
+    Built("Option", held, _) => Some([
+      Case(name = "None", fields = [], tag = 0), Case(name = "Some", fields = [held], tag = 1)
+    ])
+    Built("Result", held, failure) => Some([
+      Case(name = "Ok", fields = [held], tag = 0), Case(name = "Err", fields = [failure], tag = 1)
+    ])
+    Nominal(_) => match declared_at(t, ty).shape {
+      Cases(cases) => Some(cases)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+/// The number of a case among them, or -1.
+fn case_number(cases: List<Case>, name: String) -> Int {
+  let mut number = 0
+  for case in cases {
+    if case.name == name { return number }
+    number = number + 1
+  }
+  -1
+}
+
+/// Every way to make a value of this type, or None when there is no end to them.
+fn makers_of(t: Types, ty: Int) -> Option<List<Maker>> {
+  match cases_of(t, ty) {
+    Some(cases) => {
+      let makers = Map<Int, Maker>.new()
+      for case in cases { makers.set(makers.len(), Maker(name = case.name, parts = case.fields)) }
+      return Some(makers.values())
+    }
+    None => {}
+  }
+  match type_at(t, ty) {
+    Basic("Bool") => Some([Maker(name = "true", parts = []), Maker(name = "false", parts = [])])
+    Basic("Unit") => Some([Maker(name = "()", parts = [])])
+    Tuple(first, second) => Some([Maker(name = "tuple", parts = [first, second])])
+    _ => None
+  }
+}
+
+/// Is there a list of values, of these types, that `forms` match and no row does?
+fn is_useful(t: Types, rows: List<List<Form>>, forms: List<Form>, types: List<Int>) -> Bool {
+  let first = match forms.get(0) {
+    Some(form) => form
+    None => return rows.len() == 0
+  }
+  let makers = makers_of(t, part_at(types, 0))
+  match first {
+    Made(name, _) => {
+      for maker in all_makers(makers) {
+        if maker.name == name { return is_useful_as(t, rows, forms, types, maker) }
+      }
+      return is_useful_as(t, rows, forms, types, Maker(name = name, parts = [])) // a literal
+    }
+    Any => {}
+  }
+  let present = Set<String>.new()
+  let open = Map<Int, List<Form>>.new()
+  for row in rows {
+    match row.get(0) {
+      Some(Made(name, _)) => present.insert(name)
+      _ => open.set(open.len(), row.slice(1, row.len()))
+    }
+  }
+  let mut covered = makers != None
+  for maker in all_makers(makers) { covered = covered && present.contains(maker.name) }
+  if covered {
+    for maker in all_makers(makers) { if is_useful_as(t, rows, forms, types, maker) { return true } }
+    return false
+  }
+  is_useful(t, open.values(), forms.slice(1, forms.len()), types.slice(1, types.len()))
+}
+
+fn all_makers(makers: Option<List<Maker>>) -> List<Maker> {
+  match makers {
+    Some(makers) => makers
+    None => []
+  }
+}
+
+/// The same question, for values whose first is made by `maker`.
+fn is_useful_as(t: Types, rows: List<List<Form>>, forms: List<Form>, types: List<Int>, maker: Maker) -> Bool {
+  let opened = Map<Int, List<Form>>.new()
+  for row in rows {
+    match open_form(row, maker) {
+      Some(row) => opened.set(opened.len(), row)
+      None => {}
+    }
+  }
+  let mut all = maker.parts
+  for ty in types.slice(1, types.len()) { all = all.append(ty) }
+  match open_form(forms, maker) {
+    Some(forms) => is_useful(t, opened.values(), forms, all)
+    None => false
+  }
+}
+
+/// Put the parts of the first form in its place, or None if `maker` does not make it.
+fn open_form(forms: List<Form>, maker: Maker) -> Option<List<Form>> {
+  let mut opened: List<Form> = match forms.get(0) {
+    Some(Made(name, parts)) => if name == maker.name { parts } else { return None }
+    _ => []
+  }
+  if opened.len() == 0 { for _ in maker.parts { opened = opened.append(Form.Any) } }
+  for form in forms.slice(1, forms.len()) { opened = opened.append(form) }
+  Some(opened)
+}
+
+/// Check a pattern against the type it is to match.
+fn check_pattern(g: Gen, p: Pattern, ty: Int, names: Set<String>) -> Result<Form, CompileError> {
+  match p.test {
+    Anything => Ok(Form.Any)
+    Bind(name) => {
+      if names.contains(name) { return Err(problem(p.pos, "\(name) is bound twice in this pattern")) }
+      names.insert(name)
+      Ok(Form.Any)
+    }
+    UnitValue => {
+      if ty != unit_type() { return Err(problem(p.pos, "() does not match \(shown(g, ty))")) }
+      Ok(Form.Made("()", []))
+    }
+    Pair(first, second) => match type_at(g.c.types, ty) {
+      Tuple(one, two) => {
+        let left = check_pattern(g, first, one, names)?
+        Ok(Form.Made("tuple", [left, check_pattern(g, second, two, names)?]))
+      }
+      _ => Err(problem(p.pos, "a pair pattern does not match \(shown(g, ty))"))
+    }
+    Literal(lit) => {
+      let (of, name) = match lit {
+        Number(digits) => (if ty == byte_type() { ty } else { int_type() }, decimal(digits))
+        Chars(chars) => (string_type(), chars)
+        Data(data) => (bytes_type(), text(data.encode_json()))
+        Truth(truth) => (bool_type(), "\(truth)")
+      }
+      if of != ty { return Err(problem(p.pos, "this literal does not match \(shown(g, ty))")) }
+      if ty == byte_type() {
+        let value = match Int.parse(name) {
+          Some(value) => value
+          None => -1
+        }
+        if value < 0 || value > 255 { return Err(problem(p.pos, "\(name) does not fit in a Byte")) }
+      }
+      Ok(Form.Made(name, []))
+    }
+    Case(qualifier, name, args) => {
+      let cases = match cases_of(g.c.types, ty) {
+        Some(cases) => cases
+        None => return Err(problem(p.pos, "\(shown(g, ty)) has no cases to match"))
+      }
+      match qualifier {
+        Some(qualifier) => if type_of_name(g.c, Expr(node = Node.Name(qualifier, None), pos = p.pos))? != ty {
+          return Err(problem(p.pos, "\(qualifier) is not the matched type \(shown(g, ty))"))
+        }
+        None => {}
+      }
+      match cases.get(case_number(cases, name)) {
+        Some(case) => {
+          if args.len() != case.fields.len() {
+            return Err(problem(p.pos, "\(name) has \(case.fields.len()) field(s), the pattern has \(args.len())"))
+          }
+          let forms = Map<Int, Form>.new()
+          for arg in args { forms.set(forms.len(), check_pattern(g, arg, part_at(case.fields, forms.len()), names)?) }
+          Ok(Form.Made(name, forms.values()))
+        }
+        None => Err(problem(p.pos, "\(shown(g, ty)) has no case \(name)"))
+      }
+    }
+  }
+}
+
+/// Take the value on top of the stack. Bind what the pattern names, or jump to
+/// `miss` if it does not match.
+fn gen_pattern(g: Gen, p: Pattern, ty: Int, miss: Int) -> Result<Unit, CompileError> {
+  match p.test {
+    Anything => drop(g)
+    UnitValue => drop(g)
+    Bind(name) => store(g, bind(g, name, ty, false, p.pos)?)
+    Literal(lit) => {
+      gen_literal(g, lit, ty, p.pos)?
+      op(g, equality(g.c.types, ty), Operand.Nothing, 2, bool_type())
+      branch(g, "JFALSE", miss)
+    }
+    Pair(first, second) => {
+      let slot = new_slot(g, ty)
+      let id = type_id(g.c, ty)
+      store(g, slot)
+      let mut i = 0
+      for part in [first, second] {
+        if part.test != Test.Anything {
+          let of = part_at(parts_of(g.c.types, ty), i)
+          load(g, slot, ty)
+          field_of(g, id, i, of)
+          gen_pattern(g, part, of, miss)?
+        }
+        i = i + 1
+      }
+    }
+    Case(_, name, args) => {
+      let cases = match cases_of(g.c.types, ty) {
+        Some(cases) => cases
+        None => []
+      }
+      // SWITCH replaces the value with the fields of whichever case it holds.
+      let labels = Map<Int, Int>.new()
+      for _ in cases { labels.set(labels.len(), new_label(g, false)) }
+      if !is_dead(g) {
+        let rest = below(g, 1)
+        let mut i = 0
+        for case in cases {
+          let mut entered = rest
+          for field in case.fields { entered = entered.append(field) }
+          refer(g, number_at(labels, i), entered)
+          i = i + 1
+        }
+        emit(g, "SWITCH", Operand.Cases(type_id(g.c, ty), labels.values()), false)
+        set_dead(g, true)
+      }
+      let wanted = case_number(cases, name)
+      let mut i = 0
+      for case in cases {
+        if i != wanted {
+          place(g, number_at(labels, i))
+          for _ in case.fields { drop(g) }
+          jump(g, miss)
+        }
+        i = i + 1
+      }
+      place(g, number_at(labels, wanted))
+      match cases.get(wanted) {
+        Some(case) => gen_fields(g, args, case.fields, miss)?
+        None => {}
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Match the fields that a SWITCH left on the stack, with the last on top.
+fn gen_fields(g: Gen, patterns: List<Pattern>, types: List<Int>, miss: Int) -> Result<Unit, CompileError> {
+  // Clear the stack first, so that a pattern that fails can jump to `miss` with nothing left
+  // behind: names are bound directly, and what can fail goes through a slot.
+  let waiting = Map<Int, Int>.new()
+  for i in down_from(types.len()) {
+    match patterns.get(i) {
+      Some(p) => match p.test {
+        Anything => drop(g)
+        UnitValue => drop(g)
+        Bind(name) => store(g, bind(g, name, part_at(types, i), false, p.pos)?)
+        _ => {
+          if types.len() == 1 { return gen_pattern(g, p, part_at(types, i), miss) }
+          let slot = new_slot(g, part_at(types, i))
+          store(g, slot)
+          waiting.set(i, slot)
+        }
+      }
+      None => {}
+    }
+  }
+  let mut i = 0
+  for p in patterns {
+    match waiting.get(i) {
+      Some(slot) => {
+        load(g, slot, part_at(types, i))
+        gen_pattern(g, p, part_at(types, i), miss)?
+      }
+      None => {}
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn gen_match(g: Gen, subject: Expr, arms: List<Arm>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
+  let ty = gen_value(g, subject, none())?
+  let rows = Map<Int, List<Form>>.new()
+  for arm in arms {
+    let row = [check_pattern(g, arm.pattern, ty, Set<String>.new())?]
+    if !is_useful(g.c.types, rows.values(), row, [ty]) {
+      return Err(problem(arm.pos, "this arm can never match; earlier arms cover it"))
+    }
+    rows.set(rows.len(), row)
+  }
+  if is_useful(g.c.types, rows.values(), [Form.Any], [ty]) {
+    return Err(problem(pos, "match on \(shown(g, ty)) is not exhaustive"))
+  }
+  let (slot, end) = (new_slot(g, ty), new_label(g, false))
+  store(g, slot)
+  let mut result = never()
+  for arm in arms {
+    let miss = new_label(g, false)
+    open_scope(g)
+    load(g, slot, ty)
+    gen_pattern(g, arm.pattern, ty, miss)?
+    let made = gen_expr(g, arm.body, expected_type(exp, result))?
+    result = join(g, result, made, arm.pos)?
+    end_scope(g)?
+    jump(g, end)
+    place(g, miss)
+  }
+  trap(g, "no match arm applies") // never reached: the arms are exhaustive
+  place(g, end)
+  Ok(result)
+}
+
+// ---- waits
+
+/// The kinds of event that a value of this type can produce, or None if it is no source.
+fn events_of(g: Gen, ty: Int) -> Option<List<Case>> {
+  match type_at(g.c.types, ty) {
+    Built("Task", result, _) => {
+      let failure = match g.c.standard.get("Error") {
+        Some(ty) => ty
+        None => none()
+      }
+      Some([Case(name = "Done", fields = [result], tag = 0), Case(name = "Error", fields = [failure], tag = 1)])
+    }
+    Built("Source", events, _) => cases_of(g.c.types, events)
+    _ => match g.c.events.get(ty) {
+      Some(events) => cases_of(g.c.types, events)
+      None => None
+    }
+  }
+}
+
+/// An arm of a wait, resolved.
+record Awaiting { arm: WaitArm; event: Event; fields: List<Int> }
+
+fn gen_wait(g: Gen, arms: List<WaitArm>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
+  let taken = cell(g, Cell.Awaited)
+  g.cells.set(Cell.Awaited, -1)
+  task_only(g, pos, "wait")?
+  let seen = Set<(String, String)>.new()
+  let resolved = Map<Int, Awaiting>.new()
+  for arm in arms {
+    let (slot, ty) = if taken >= 0 { (-1, taken) } else {
+      match lookup(g, arm.source) {
+        Some(local) => (local.slot, local.ty)
+        None => return Err(problem(arm.pos, "wait arms name a local source; \(arm.source) is not a local"))
+      }
+    }
+    let kinds = match events_of(g, ty) {
+      Some(kinds) => kinds
+      None => return Err(problem(arm.pos, "\(arm.source) has type \(shown(g, ty)), which is not an event source"))
+    }
+    let number = case_number(kinds, arm.kind)
+    let fields = match kinds.get(number) {
+      Some(kind) => kind.fields
+      None => return Err(problem(arm.pos, "\(shown(g, ty)) has no event kind \(arm.kind)"))
+    }
+    if seen.contains((arm.source, arm.kind)) {
+      return Err(problem(arm.pos, "\(arm.source).\(arm.kind) appears twice in this wait"))
+    }
+    seen.insert((arm.source, arm.kind))
+    let event = Event(slot = slot, kind = number, to = new_label(g, false))
+    resolved.set(resolved.len(), Awaiting(arm = arm, event = event, fields = fields))
+  }
+  if taken >= 0 { gen_await(g, resolved.values()) }
+  let saved = spill(g, 0)
+  if !is_dead(g) {
+    // Each target starts with exactly the fields of its kind of event on the stack.
+    let events = Map<Int, Event>.new()
+    for each in resolved.values() {
+      refer(g, each.event.to, each.fields)
+      events.set(events.len(), each.event)
+    }
+    emit(g, "WAIT_EVENT", Operand.Events(events.values()), false)
+    set_dead(g, true)
+  }
+  let end = new_label(g, false)
+  let mut result = never()
+  for each in resolved.values() {
+    let arm = each.arm
+    place(g, each.event.to)
+    open_scope(g)
+    match arm.binding {
+      Some(name) => {
+        if each.fields.len() != 1 { return Err(problem(arm.pos, "\(arm.kind) carries no value to bind")) }
+        store(g, bind(g, name, part_at(each.fields, 0), false, arm.pos)?)
+      }
+      None => { for _ in each.fields { drop(g) } }
+    }
+    unspill(g, saved, none())
+    let made = gen_expr(g, arm.body, expected_type(exp, result))?
+    result = join(g, result, made, arm.pos)?
+    end_scope(g)?
+    jump(g, end)
+  }
+  place(g, end)
+  Ok(result)
+}
+
+/// Make the operation just emitted and the wait on its request one instruction,
+/// with a target for each kind of event in order.
+fn gen_await(g: Gen, arms: List<Awaiting>) -> Unit {
+  let last = g.code.len() - 1
+  let submitted = match g.code.get(last) {
+    Some(ins) => match ins.with {
+      One(index) => index
+      _ => -1
+    }
+    None => -1
+  }
+  g.code.remove(last)
+  g.stack.set((), below(g, 1))
+  let targets = Map<Int, Int>.new()
+  for number in up_to(arms.len()) {
+    for each in arms {
+      if each.event.kind == number {
+        refer(g, each.event.to, each.fields)
+        targets.set(number, each.event.to)
+      }
+    }
+  }
+  emit(g, "AWAIT", Operand.Cases(submitted, targets.values()), false)
+  set_dead(g, true)
+}
+
+// ---- members, constructors and calls
+
+/// The type that an expression such as `Command` or `Map<K, V>` names, or `none()`.
+fn type_of_name(c: Compiler, e: Expr) -> Result<Int, CompileError> {
+  match e.node {
+    Name(name, types) => {
+      let known = is_upper(name) && (basic_type(name) != None || arity_of(name) > 0 ||
+        c.standard.get(name) != None || c.type_decls.get(name) != None)
+      if !known { return Ok(none()) }
+      let args = match types {
+        Some(types) => types
+        None => []
+      }
+      resolve(c, TypeExpr(kind = TypeKind.Named(name, args), pos = e.pos))
+    }
+    _ => Ok(none())
+  }
+}
+
+/// Is this a name that is not one of a local?
+fn is_free_name(g: Gen, e: Expr) -> Bool {
+  match e.node {
+    Name(name, _) => lookup(g, name) == None
+    _ => false
+  }
+}
+
+fn gen_member(g: Gen, of: Expr, name: String, exp: Int, pos: Pos) -> Result<Int, CompileError> {
+  if is_free_name(g, of) {
+    let ty = type_of_name(g.c, of)?
+    if ty != none() { return construct(g, name, ty, [], exp, pos) }
+  }
+  let ty = gen_value(g, of, none())?
+  match (type_at(g.c.types, ty), declared_at(g.c.types, ty).shape) {
+    (Nominal(_), Fields(slots)) => {
+      let mut i = 0
+      for slot in slots {
+        if slot.name == name {
+          field_of(g, type_id(g.c, ty), i, slot.of)
+          return Ok(slot.of)
+        }
+        i = i + 1
+      }
+    }
+    _ => {}
+  }
+  Err(problem(pos, "\(shown(g, ty)) has no field \(name)"))
+}
+
+/// Make a case of an enum, an Option or a Result. `of` is its type, if written.
+fn construct(g: Gen, name: String, of: Int, args: List<Arg>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
+  let mut ty = of
+  if ty == none() {
+    match cases_of(g.c.types, exp) {
+      Some(cases) => if case_number(cases, name) >= 0 { ty = exp }
+      None => {}
+    }
+  }
+  if ty == none() && name == "Some" && args.len() == 1 {
+    match args.get(0) {
+      Some(arg) => {
+        let held = gen_value(g, arg.value, none())?
+        ty = type_number(g.c.types, Type.Built("Option", held, -1))
+        op(g, "CASE", Operand.Two(type_id(g.c, ty), 1), 1, ty)
+        return Ok(ty)
+      }
+      None => {}
+    }
+  }
+  if ty == none() {
+    if name == "Some" || name == "None" || name == "Ok" || name == "Err" {
+      return Err(problem(pos, "cannot infer the type of \(name); add a type annotation"))
+    }
+    let found = enums_with(g.c, name)
+    if found.len() == 0 { return Err(problem(pos, "unknown case \(name)")) }
+    if found.len() > 1 { return Err(problem(pos, "case \(name) is ambiguous; qualify it with its enum")) }
+    ty = part_at(found, 0)
+  }
+  let cases = match cases_of(g.c.types, ty) {
+    Some(cases) => cases
+    None => return Err(problem(pos, "\(shown(g, ty)) has no cases"))
+  }
+  let number = case_number(cases, name)
+  let fields = match cases.get(number) {
+    Some(case) => case.fields
+    None => return Err(problem(pos, "\(shown(g, ty)) has no case \(name)"))
+  }
+  if args.len() != fields.len() {
+    return Err(problem(pos, "\(name) takes \(fields.len()) argument(s), found \(args.len())"))
+  }
+  let mut i = 0
+  for arg in args {
+    if arg.name != None { return Err(problem(pos, "enum construction uses positional arguments")) }
+    gen_as(g, arg.value, part_at(fields, i), "argument")?
+    i = i + 1
+  }
+  op(g, "CASE", Operand.Two(type_id(g.c, ty), number), fields.len(), ty)
+  Ok(ty)
+}
+
+/// Every enum that declares a case with this name.
+fn enums_with(c: Compiler, name: String) -> List<Int> {
+  let found = Map<Int, Int>.new()
+  for types in [c.user_types.values(), c.standard.values()] {
+    for ty in types {
+      match declared_at(c.types, ty).shape {
+        Cases(cases) => if case_number(cases, name) >= 0 { found.set(found.len(), ty) }
+        _ => {}
+      }
+    }
+  }
+  found.values()
+}
+
+fn gen_arguments(g: Gen, args: List<Arg>, params: List<Int>, pos: Pos) -> Result<Unit, CompileError> {
+  if args.len() != params.len() {
+    return Err(problem(pos, "expected \(params.len()) argument(s), found \(args.len())"))
+  }
+  let mut i = 0
+  for arg in args {
+    if arg.name != None { return Err(problem(pos, "named arguments are only for record construction")) }
+    gen_as(g, arg.value, part_at(params, i), "argument")?
+    i = i + 1
+  }
+  Ok(())
+}
+
+/// The operations that are called by a plain name.
+fn builtin(name: String) -> String {
+  match name {
+    "print" => "core.print"
+    "log" => "core.log"
+    "args" => "core.args"
+    "exit" => "core.exit"
+    "eprint" => "core.eprint"
+    "program_name" => "core.program_name"
+    _ => ""
+  }
+}
+
+fn gen_call(g: Gen, callee: Expr, args: List<Arg>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
+  match callee.node {
+    Name(name, types) => if lookup(g, name) == None {
+      if types == None && g.c.routines.get(name) != None { return gen_routine_call(g, name, args, pos) }
+      if name == "exit" {
+        // The VM unwinds the task inside the call. The FAIL after it is never
+        // reached, and tells the verifier so.
+        call_operation(g, "core.exit", args, unit_type(), pos, none())?
+        drop(g)
+        trap(g, "exit returned")
+        return Ok(never())
+      }
+      if !builtin(name).is_empty() { return call_operation(g, builtin(name), args, exp, pos, none()) }
+      let ty = type_of_name(g.c, callee)?
+      match (type_at(g.c.types, ty), declared_at(g.c.types, ty).shape) {
+        (Nominal(_), Fields(slots)) => return gen_record(g, ty, slots, args, pos)
+        _ => {}
+      }
+      if is_upper(name) && types == None { return construct(g, name, none(), args, exp, pos) }
+      return Err(problem(pos, "unknown function \(name)"))
+    }
+    Member(of, name) => {
+      if is_free_name(g, of) {
+        let ty = type_of_name(g.c, of)?
+        if ty != none() { return gen_static(g, ty, name, args, exp, pos) }
+        let target = operation_target(g, of, name, args, exp, pos)?
+        finish_operation(g, target)
+        return Ok(target.result)
+      }
+      return gen_method(g, of, name, args, exp, pos)
+    }
+    _ => {}
+  }
+  Err(problem(pos, "this expression cannot be called"))
+}
+
+fn gen_routine_call(g: Gen, name: String, args: List<Arg>, pos: Pos) -> Result<Int, CompileError> {
+  let is_task = is_task(g.c, name)
+  if is_task { task_only(g, pos, "calling task \(name)")? }
+  if g.is_pure && !g.c.pure.contains(name) { return Err(problem(pos, "validator code cannot call \(name)")) }
+  match c_signature(g, name) {
+    Some(signature) => {
+      gen_arguments(g, args, signature.params, pos)?
+      // A called task may suspend, so only its arguments may be on the stack.
+      let saved: List<(Int, Int)> = if is_task { spill(g, signature.params.len()) } else { [] }
+      call_target(g, Target(op = "CALL", index = routine_index(g, name), params = signature.params, result = signature.result))
+      unspill(g, saved, signature.result)
+      if signature.never {
+        drop(g)
+        trap(g, "\(name) returned") // never reached
+        return Ok(never())
+      }
+      Ok(signature.result)
+    }
+    None => Ok(none())
+  }
+}
+
+/// `namespace.operation(args)`, such as `timer.start(0, 10)`.
+fn operation_target(g: Gen, of: Expr, name: String, args: List<Arg>, exp: Int, pos: Pos) -> Result<Target, CompileError> {
+  let space = match of.node {
+    Name(space, _) => space
+    _ => ""
+  }
+  let key = "\(if space == "byte" { "core.byte" } else { space }).\(name)"
+  match space {
+    "tcp" => {
+      if name == "listen" && args.len() == 2 {
+        let backlog = Expr(node = Node.Literal(Lit.Number("128")), pos = pos)
+        return prepare(g, key, args.append(Arg(name = None, value = backlog)), exp, pos, none())
+      }
+    }
+    "udp" => {
+      if name == "bind" && args.len() == 2 {
+        // `udp.bind(host, port)` is `udp.bind(endpoint.parse(host, port))`.
+        let from = call_operation(g, "endpoint.parse", args, none(), pos, none())?
+        return prepare(g, key, [], exp, pos, from)
+      }
+    }
+    "timer" => {}
+    "endpoint" => {}
+    "fs" => {}
+    "process" => {}
+    "stream" => {}
+    "handle" => {}
+    "source" => {}
+    "byte" => {}
+    _ => if g.c.operations.get(key) == None { return Err(problem(of.pos, "unknown name \(space)")) }
+  }
+  prepare(g, key, args, exp, pos, none())
+}
+
+fn gen_record(g: Gen, ty: Int, slots: List<Slot>, args: List<Arg>, pos: Pos) -> Result<Int, CompileError> {
+  if args.len() != slots.len() {
+    return Err(problem(pos, "\(shown(g, ty)) has \(slots.len()) field(s), found \(args.len())"))
+  }
+  let mut i = 0
+  for arg in args {
+    match slots.get(i) {
+      Some(slot) => {
+        if arg.name != Some(slot.name) {
+          return Err(problem(pos, "record fields are written in declaration order as name = value; expected \(slot.name)"))
+        }
+        gen_as(g, arg.value, slot.of, "field \(slot.name)")?
+      }
+      None => {}
+    }
+    i = i + 1
+  }
+  op(g, "RECORD", Operand.One(type_id(g.c, ty)), slots.len(), ty)
+  Ok(ty)
+}
+
+/// The operations on a built-in type are named after it, as in `core.string.join`.
+fn family(t: Types, ty: Int) -> String {
+  let name = match type_at(t, ty) {
+    Basic(name) => name
+    Built(name, _, _) => name
+    _ => ""
+  }
+  match name {
+    "String" => "core.string"
+    "Bytes" => "core.bytes"
+    "Byte" => "core.byte"
+    "Int" => "core.int"
+    "List" => "core.list"
+    "Map" => "core.map"
+    "Set" => "core.set"
+    _ => ""
+  }
+}
+
+/// `Type.operation(args)`
+fn gen_static(g: Gen, ty: Int, name: String, args: List<Arg>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
+  match cases_of(g.c.types, ty) {
+    Some(cases) => if case_number(cases, name) >= 0 { return construct(g, name, ty, args, exp, pos) }
+    None => {}
+  }
+  let family = family(g.c.types, ty)
+  if name == "new" && (family == "core.map" || family == "core.set") {
+    return call_operation(g, "\(family).new", args, ty, pos, none())
+  }
+  if name == "decode" || name == "decode_json" {
+    not_in_predicates(g, pos, "decoding")?
+    if !is_wire(g.c.types, ty, Set<Int>.new()) { return Err(problem(pos, "\(shown(g, ty)) has no wire schema")) }
+    gen_only_argument(g, name, args, bytes_type(), pos)?
+    let failure = match g.c.standard.get("DecodeError") {
+      Some(ty) => ty
+      None => none()
+    }
+    let result = type_number(g.c.types, Type.Built("Result", ty, failure))
+    type_id(g.c, result)
+    op(g, if name == "decode" { "DECODE" } else { "DECODE_JSON" }, Operand.One(type_id(g.c, ty)), 1, result)
+    return Ok(result)
+  }
+  if name == "from" && is_newtype(g.c.types, ty) {
+    not_in_predicates(g, pos, "newtype construction")?
+    gen_only_argument(g, name, args, string_type(), pos)?
+    let result = type_number(g.c.types, Type.Built("Option", ty, -1))
+    type_id(g.c, result)
+    op(g, "REFINE", Operand.One(type_id(g.c, ty)), 1, result)
+    return Ok(result)
+  }
+  // Such as `String.join(parts, between)` and `Int.parse(digits)`.
+  let key = "\(family).\(name)"
+  if !family.is_empty() && g.c.operations.get(key) != None { return call_operation(g, key, args, exp, pos, none()) }
+  Err(problem(pos, "\(shown(g, ty)) has no operation \(name)"))
+}
+
+fn is_newtype(t: Types, ty: Int) -> Bool {
+  match declared_at(t, ty).shape {
+    Checked(_) => true
+    _ => false
+  }
+}
+
+fn gen_only_argument(g: Gen, name: String, args: List<Arg>, want: Int, pos: Pos) -> Result<Unit, CompileError> {
+  match (args.get(0), args.len()) {
+    (Some(arg), 1) => gen_as(g, arg.value, want, "argument")
+    _ => Err(problem(pos, "\(name) takes one argument"))
+  }
+}
+
+/// `value.method(args)`
+fn gen_method(g: Gen, of: Expr, name: String, args: List<Arg>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
+  let ty = gen_receiver(g, of, name)?
+  let instruction = method_instruction(g.c.types, ty, name)
+  if instruction.is_empty() {
+    let target = prepare(g, method_key(g, ty, name, pos)?, args, exp, pos, ty)?
+    finish_operation(g, target)
+    return Ok(target.result)
+  }
+  if args.len() > 0 { return Err(problem(pos, "\(name) takes no arguments")) }
+  match instruction {
+    "CANCEL" => {
+      task_only(g, pos, "cancel")?
+      op(g, instruction, Operand.Nothing, 1, unit_type())
+      Ok(unit_type())
+    }
+    "LIST_LEN" => { op(g, instruction, Operand.Nothing, 1, int_type()); Ok(int_type()) }
+    "BASE" => { op(g, instruction, Operand.One(type_id(g.c, ty)), 1, string_type()); Ok(string_type()) }
+    _ => {
+      not_in_predicates(g, pos, "encoding")?
+      op(g, instruction, Operand.One(type_id(g.c, ty)), 1, bytes_type())
+      Ok(bytes_type())
+    }
+  }
+}
+
+fn gen_receiver(g: Gen, of: Expr, method: String) -> Result<Int, CompileError> {
+  let slot = match of.node {
+    Name(name, _) => match lookup(g, name) {
+      Some(local) => local.slot
+      None => -1
+    }
+    _ => -1
+  }
+  let ty = gen_value(g, of, none())?
+  count_use(g, slot, 0, 1, method == "close")
+  Ok(ty)
+}
+
+/// The instruction that a method stands for, or "" if it is an operation of the catalog.
+fn method_instruction(t: Types, ty: Int, name: String) -> String {
+  match name {
+    "cancel" => match type_at(t, ty) {
+      Built("Task", _, _) => "CANCEL"
+      _ => ""
+    }
+    "len" => match type_at(t, ty) {
+      Built("List", _, _) => "LIST_LEN"
+      _ => ""
+    }
+    "base" => if is_newtype(t, ty) { "BASE" } else { "" }
+    "encode" => if is_wire(t, ty, Set<Int>.new()) { "ENCODE" } else { "" }
+    "encode_json" => if is_wire(t, ty, Set<Int>.new()) { "ENCODE_JSON" } else { "" }
+    _ => ""
+  }
+}
+
+/// The operation that a method of a value stands for.
+fn method_key(g: Gen, ty: Int, name: String, pos: Pos) -> Result<String, CompileError> {
+  let mut space = family(g.c.types, ty)
+  if is_handle(g.c.types, ty) {
+    space = if name == "close" || name == "released" { "handle" } else {
+      match declared_at(g.c.types, ty).key {
+        "uv.TcpStream" => "stream"
+        "uv.ReadStream" => "stream"
+        "uv.WriteStream" => "stream"
+        "uv.UdpSocket" => "udp"
+        "uv.Timer" => "timer"
+        "uv.Child" => "process"
+        "uv.File" => "fs"
+        "uv.Signal" => "signal"
+        _ => "handle"
+      }
+    }
+  }
+  if name == "dispose" && is_source(g, ty) { space = "source" }
+  let key = "\(space).\(name)"
+  if space.is_empty() || g.c.operations.get(key) == None {
+    return Err(problem(pos, "\(shown(g, ty)) has no method \(name)"))
+  }
+  Ok(key)
+}
+
+/// Resolve the call of a `defer`, and generate its arguments.
+fn deferred_target(g: Gen, call: Expr, pos: Pos) -> Result<Target, CompileError> {
+  let (callee, args) = match call.node {
+    Call(callee, args) => (callee, args)
+    _ => return Err(problem(pos, "defer needs a call"))
+  }
+  let target = match callee.node {
+    Name(name, types) => {
+      if lookup(g, name) != None { return Err(problem(call.pos, "this expression cannot be called")) }
+      if types == None && g.c.routines.get(name) != None { return deferred_routine(g, name, args, call.pos) }
+      if builtin(name).is_empty() { return Err(not_deferred(call.pos, "a constructor")) }
+      prepare(g, builtin(name), args, none(), call.pos, none())?
+    }
+    Member(of, name) => if is_free_name(g, of) {
+      if type_of_name(g.c, of)? != none() { return Err(not_deferred(call.pos, "a type operation")) }
+      operation_target(g, of, name, args, none(), call.pos)?
+    } else {
+      let ty = gen_receiver(g, of, name)?
+      let what = match method_instruction(g.c.types, ty, name) {
+        "" => ""
+        "CANCEL" => "cancel"
+        "LIST_LEN" => "len"
+        "BASE" => "base"
+        _ => "an encoder"
+      }
+      if !what.is_empty() { return Err(problem(call.pos, "defer cannot target \(what)")) }
+      prepare(g, method_key(g, ty, name, call.pos)?, args, none(), call.pos, ty)?
+    }
+    _ => return Err(problem(call.pos, "this expression cannot be called"))
+  }
+  if target.result != unit_type() { return Err(problem(call.pos, "a deferred operation must return Unit")) }
+  Ok(target)
+}
+
+fn not_deferred(pos: Pos, what: String) -> CompileError {
+  problem(pos, "defer needs a call to a non-suspending fn or host operation, not \(what)")
+}
+
+fn deferred_routine(g: Gen, name: String, args: List<Arg>, pos: Pos) -> Result<Target, CompileError> {
+  if is_task(g.c, name) { return Err(not_deferred(pos, "a task")) }
+  match c_signature(g, name) {
+    Some(signature) => {
+      if signature.result != unit_type() { return Err(problem(pos, "a deferred function must return Unit")) }
+      gen_arguments(g, args, signature.params, pos)?
+      Ok(Target(op = "CALL", index = routine_index(g, name), params = signature.params, result = unit_type()))
+    }
+    None => Err(problem(pos, "unknown function \(name)"))
+  }
+}
+
+/// An overload of an operation, and what its variables stand for so far.
+record Candidate { operation: Operation; params: List<Int>; binds: Map<Int, Int> }
+
+/// Call an operation of the catalog. `receiver` is the type of a first argument
+/// that is on the stack already, or `none()`.
+fn call_operation(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, receiver: Int) -> Result<Int, CompileError> {
+  let target = prepare(g, key, args, exp, pos, receiver)?
+  finish_operation(g, target)
+  Ok(target.result)
+}
+
+fn finish_operation(g: Gen, target: Target) -> Unit {
+  call_target(g, target)
+  g.cells.set(Cell.Imported, g.code.len())
+}
+
+/// Generate the arguments of an operation, and pick its overload by their types.
+fn prepare(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, receiver: Int) -> Result<Target, CompileError> {
+  let types = g.c.types
+  let given = if receiver == none() { 0 } else { 1 }
+  let total = args.len() + given
+  let overloads = operations_of(g.c.operations, key)
+  if overloads.len() == 0 { return Err(problem(pos, "unknown operation \(key)")) }
+  let mut candidates: List<Candidate> = []
+  for operation in overloads {
+    let mut params = operation.params
+    if operation.variadic {
+      params = []
+      for _ in up_to(total) { params = params.append(part_at(operation.params, 0)) }
+    }
+    if params.len() == total {
+      candidates = candidates.append(Candidate(operation = operation, params = params, binds = Map<Int, Int>.new()))
+    }
+  }
+  match (candidates.get(0), candidates.len()) {
+    (None, _) => return Err(problem(pos, "\(key) does not take \(total) argument(s)"))
+    (Some(only), 1) => {
+      // Let the expected type say what the variables are: for an empty list, Map.new and so on.
+      let result = only.operation.result
+      if exp != none() && substitute(types, result, only.binds) == none() {
+        let binds = Map<Int, Int>.new()
+        if unify(types, result, exp, binds) {
+          candidates = [Candidate(operation = only.operation, params = only.params, binds = binds)]
+        }
+      }
+    }
+    _ => {}
+  }
+  for i in up_to(total) {
+    let ty = if i < given { receiver } else {
+      match args.get(i - given) {
+        Some(arg) => {
+          if arg.name != None { return Err(problem(pos, "named arguments are only for record construction")) }
+          gen_value(g, arg.value, wanted(types, candidates, i))?
+        }
+        None => none()
+      }
+    }
+    let fitting = Map<Int, Candidate>.new()
+    for candidate in candidates {
+      if unify(types, part_at(candidate.params, i), ty, candidate.binds) { fitting.set(fitting.len(), candidate) }
+    }
+    candidates = fitting.values()
+    if candidates.len() == 0 {
+      return Err(problem(pos, "\(key) does not accept \(shown(g, ty)) as argument \(i + 1)"))
+    }
+  }
+  match (candidates.get(0), candidates.len()) {
+    (Some(chosen), 1) => {
+      let operation = chosen.operation
+      let mut result = substitute(types, operation.result, chosen.binds)
+      if result == none() && exp != none() && unify(types, operation.result, exp, chosen.binds) {
+        result = substitute(types, operation.result, chosen.binds)
+      }
+      if result == none() { return Err(problem(pos, "cannot infer the result type of \(key); add a type annotation")) }
+      let pure = is_pure(types, operation, chosen.binds)
+      if g.is_pure && !pure { return Err(problem(pos, "\(key) is not allowed in validator code")) }
+      let params = Map<Int, Int>.new()
+      for param in chosen.params { params.set(params.len(), substitute(types, param, chosen.binds)) }
+      let made = Import(host = operation.host, key = key, params = params.values(), result = result, pure = pure)
+      g.cells.set(Cell.Borrowed, if borrows(key) { 1 } else { 0 })
+      Ok(Target(op = operation_op(operation), index = import_id(g.c, made), params = made.params, result = result))
+    }
+    _ => Err(problem(pos, "call to \(key) is ambiguous"))
+  }
+}
+
+/// Is the handle that this operation gives a view of one that has an owner?
+fn borrows(key: String) -> Bool {
+  key == "io.stdin" || key == "io.stdout" || key == "io.stderr" || key == "fs.reader" || key == "fs.writer"
+}
+
+/// The type to expect of argument `i`: what every overload takes there, if they agree.
+fn wanted(t: Types, candidates: List<Candidate>, i: Int) -> Int {
+  let mut want = none()
+  let mut first = true
+  for candidate in candidates {
+    let ty = substitute(t, part_at(candidate.params, i), candidate.binds)
+    if !first && ty != want { return none() }
+    want = ty
+    first = false
+  }
+  want
+}
+
+// ---- printing the code
+
+/// Print each function as it is generated, before any optimising pass, and
+/// then the operations and the types that the module uses.
+fn show_code(c: Compiler) -> Result<Unit, CompileError> {
+  let functions = Map<Int, Function>.new()
+  for name in c.routines.keys() {
+    match (c.routines.get(name), c.signatures.get(name)) {
+      (Some(routine), Some(signature)) => functions.set(functions.len(), generate(c, name, routine, signature)?)
+      _ => {}
+    }
+  }
+  for ty in c.user_types.values() { type_id(c, ty) } // whether they are used or not
+  for function in functions.values() {
+    print("function \(function.name) \(function.mode) \(function.params) \(function.result) \(numbers_text(function.slots))")
+    for range in function.cleanups { print(" cleanup \(range.start) \(range.end) \(range.handler)") }
+    for range in function.masked { print(" masked \(range.start) \(range.end)") }
+    let mut at = 0
+    for ins in function.code {
+      print(" \(at) \(ins.op)\(operand_text(ins.with))")
+      at = at + 1
+    }
+  }
+  for made in c.module.imports.values() {
+    print("import \(made.host) \(made.key)(\(numbers_text(made.params))) \(made.result) \(made.pure)")
+  }
+  show_type_table(c)
+  Ok(())
+}
+
+fn operand_text(with: Operand) -> String {
+  match with {
+    Nothing => ""
+    One(number) => " \(number)"
+    Two(first, second) => " \(first) \(second)"
+    Chars(chars) => " \(quoted(chars))"
+    Data(data) => " \(text(data.encode_json()))"
+    Jump(to) => " \(to)"
+    Cases(of, targets) => " \(of) \(numbers_text(targets))"
+    Events(events) => {
+      let parts = Map<Int, String>.new()
+      for event in events { parts.set(parts.len(), " \(event.slot).\(event.kind):\(event.to)") }
+      String.join(parts.values(), "")
+    }
+  }
 }
 
 // ---- catalog: generated from native/src/catalog.txt by scripts/gen-catalog.mjs, do not edit
@@ -2322,7 +4812,7 @@ task main() -> Unit {
     (Some(command), Some(path)) => (command, path)
     _ => usage()
   }
-  if command != "tokens" && command != "tree" && command != "types" { usage() }
+  if command != "tokens" && command != "tree" && command != "types" && command != "code" { usage() }
   let src = read(path)
   if String.from_utf8(src) == None { fail("\(path): not UTF-8") }
   let toks = match lex(src, Pos(line = 1, col = 1), keywords()) {
@@ -2341,8 +4831,16 @@ task main() -> Unit {
     for decl in decls { show_decl(decl) }
     return
   }
-  match declare(decls) {
-    Ok(c) => show_types(c)
+  let c = match declare(decls) {
+    Ok(c) => c
+    Err(err) => refuse(err)
+  }
+  if command == "types" {
+    show_types(c)
+    return
+  }
+  match show_code(c) {
+    Ok(_) => {}
     Err(err) => refuse(err)
   }
 }
@@ -2353,7 +4851,7 @@ fn refuse(err: CompileError) -> Never {
 }
 
 fn usage() -> Never {
-  eprint("usage: uvstack tokens|tree|types FILE")
+  eprint("usage: uvstack tokens|tree|types|code FILE")
   exit(2)
 }
 
