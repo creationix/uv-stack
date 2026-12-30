@@ -70,6 +70,9 @@ import core pure core.bytes.split_once_byte(Bytes,Byte) -> Option<(Bytes,Bytes)>
 import core pure core.bytes.concat(List<Bytes>) -> Bytes = bytes_concat
 import core pure core.byte.is_ascii_alnum(Byte) -> Bool = byte_is_ascii_alnum
 import core pure core.byte.to_int(Byte) -> Int = byte_to_int
+import core pure core.byte.from(Int) -> Option<Byte> = byte_from
+import core pure core.int.low_byte(Int) -> Byte = int_low_byte
+import core pure core.bytes.from_list(List<Byte>) -> Bytes = bytes_from_list
 import core pure core.byte.to_string(Byte) -> String = byte_to_string
 import core pure core.int.to_string(Int) -> String = int_to_string
 import core pure core.bool.to_string(Bool) -> String = bool_to_string

@@ -104,6 +104,15 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
 
         .byte_is_ascii_alnum => return boolean(isAlnum(a[0].byte)),
         .byte_to_int => return .{ .int = a[0].byte },
+        .byte_from => return if (a[0].int >= 0 and a[0].int <= 255) heap.some(.{ .byte = @intCast(a[0].int) }, false) else heap.none(),
+        // The low eight bits of the two's-complement Int: -1 gives 255.
+        .int_low_byte => return .{ .byte = @truncate(@as(u64, @bitCast(a[0].int))) },
+        .bytes_from_list => {
+            const items = a[0].array();
+            const out = heap.newBlob(items.len);
+            for (items, out.data()) |x, *slot| slot.* = x.byte;
+            return .{ .obj = &out.obj };
+        },
         .byte_to_string, .int_to_string => {
             var buf: [24]u8 = undefined;
             const n: i64 = if (imp.op == .int_to_string) a[0].int else a[0].byte;

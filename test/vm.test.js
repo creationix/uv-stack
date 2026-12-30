@@ -571,6 +571,29 @@ task main() -> Unit {
   assert.deepEqual(out, ['true false false true']);
 });
 
+test('an Int becomes a Byte, checked or by its low eight bits, and bytes become Bytes', async () => {
+  const out = await runSource(`
+fn show(b: Option<Byte>) -> String {
+  match b { Some(x) => "\\(x)"
+    None => "none" }
+}
+fn leb128(n: Int) -> Bytes {
+  if n < 128 { return Bytes.from_list([n.low_byte()]) }
+  Bytes.concat([Bytes.from_list([(n % 128 + 128).low_byte()]), leb128(n / 128)])
+}
+task main() -> Unit {
+  print("\\(show(Byte.from(0))) \\(show(Byte.from(255))) \\(show(Byte.from(256))) \\(show(Byte.from(0 - 1)))")
+  let low = [65.low_byte(), 256.low_byte(), 511.low_byte(), (0 - 1).low_byte(), (0 - 256).low_byte(), 0x7fff_ffff_ffff_ff80.low_byte()]
+  let mut line = ""
+  for b in low { line = "\\(line) \\(b)" }
+  print(line)
+  let made = Bytes.from_list([104, 105])
+  print("\\(made == b"hi") \\(Bytes.from_list(b"round trip".to_list()) == b"round trip") \\(Bytes.from_list([]).len())")
+  print("\\(leb128(300) == b"\\xac\\x02") \\(leb128(127).len()) \\(leb128(16384).len())")
+}`);
+  assert.deepEqual(out, ['0 255 none none', ' 65 0 255 255 0 128', 'true true 0', 'true 1 3']);
+});
+
 test('a map gives its keys and values in the order the keys were first set', async () => {
   const out = await runSource(`
 task main() -> Unit {

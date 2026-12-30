@@ -16,7 +16,7 @@ const BUILTIN_FNS = { print: 'core.print', log: 'core.log', args: 'core.args', e
 const HANDLE_FAMILY = { 'uv.TcpStream': 'stream', 'uv.ReadStream': 'stream', 'uv.WriteStream': 'stream', 'uv.UdpSocket': 'udp', 'uv.Timer': 'timer', 'uv.Child': 'process', 'uv.File': 'fs', 'uv.Signal': 'signal' };
 /** Imports whose handle is a view of one that already has an owner. */
 const BORROWS = new Set(['io.stdin', 'io.stdout', 'io.stderr', 'fs.reader', 'fs.writer']);
-const VALUE_METHODS = { String: 'core.string', Bytes: 'core.bytes', Byte: 'core.byte', List: 'core.list', Map: 'core.map', Set: 'core.set' };
+const VALUE_METHODS = { String: 'core.string', Bytes: 'core.bytes', Byte: 'core.byte', Int: 'core.int', List: 'core.list', Map: 'core.map', Set: 'core.set' };
 const TAG_OF = { Option: TAG.OPTION, Result: TAG.RESULT, List: TAG.LIST, Map: TAG.MAP, Set: TAG.SET, Task: TAG.TASK, Source: TAG.SOURCE };
 const PURE_PUSH = new Set(['UNIT', 'BOOL', 'BYTE', 'INT', 'STRING', 'BYTES', 'GET', 'DUP', 'GETR', 'DUPR']);
 /** Scalars live on the scalar stack; every other value is a reference. */
