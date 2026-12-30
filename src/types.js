@@ -48,8 +48,9 @@ export const Tuple = (items) => intern('Tuple', items, () => ({ k: 'Tuple', item
 const vars = new Map();
 /** A variable of a catalog pattern, such as the T of `List<$T>`. */
 export const Var = (n) => vars.get(n) ?? vars.set(n, Object.freeze({ k: 'var', n })).get(n);
-export const GENERICS = { Option, Result, List, Map: MapT, Set: SetT, Task, Source };
-export const GENERIC_ARITY = { Option: 1, Result: 2, List: 1, Map: 2, Set: 1, Task: 1, Source: 1 };
+// These two are looked up by names from a source: with no prototype, `toString` is not in one.
+export const GENERICS = { __proto__: null, Option, Result, List, Map: MapT, Set: SetT, Task, Source };
+export const GENERIC_ARITY = { __proto__: null, Option: 1, Result: 2, List: 1, Map: 2, Set: 1, Task: 1, Source: 1 };
 
 
 // A record or enum is `recursive` when it contains itself, directly or through

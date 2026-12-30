@@ -1,9 +1,11 @@
-// The UVStack compiler, in UVStack. So far it is the lexer and the parser,
-// ports of src/compiler/lexer.js and parser.js that give the same tokens,
-// the same tree and the same errors.
+// The UVStack compiler, in UVStack. So far it reads a source, and
+// resolves and checks its declarations: a port of src/compiler/lexer.js and
+// parser.js, and of the first part of compile.js, that gives the same results
+// and the same errors.
 //
 //   uvstack tokens FILE    print each token of FILE as a line of JSON
 //   uvstack tree FILE      print the syntax tree, a node to a line
+//   uvstack types FILE     print what its declarations resolve to
 
 // ---- tokens
 
@@ -29,6 +31,7 @@
 
 @wire record Token { tok: Tok; pos: Pos }
 
+/// An error on line 0 is about the module as a whole.
 record CompileError { message: String; pos: Pos }
 
 // ---- lexer
@@ -1281,6 +1284,1036 @@ fn show_pattern(indent: String, pattern: Pattern) -> Unit {
   }
 }
 
+// ---- types
+
+/// Every type is a number, and two types are the same exactly when their
+/// numbers are. `known` finds the number of a type by its parts, so a type is
+/// never spelled out to compare it. The first six are the built-in scalars and
+/// text, numbered as in bytecode.
+record Types {
+  all: Map<Int, Type>
+  known: Map<Type, Int>
+  declared: Map<Int, Declared>
+}
+
+enum Type {
+  Basic(String)
+  Built(String, Int, Int) // such as List<a> or Map<a, b>, with -1 for no second
+  Tuple(Int, Int)
+  Nominal(String) // by its key; what it holds is in `declared`
+  Variable(String) // of a catalog signature, such as the T of List<$T>
+}
+
+/// A nominal type. It is recursive when it contains itself, directly or
+/// through other types, which is known once every declaration is resolved.
+record Declared { key: String; wire: Bool; shape: Shape; recursive: Bool }
+
+enum Shape {
+  Fields(List<Slot>)
+  Cases(List<Case>)
+  Checked(String) // a String that passes the predicate of this name
+  Opaque
+}
+
+record Slot { name: String; of: Int }
+
+record Case { name: String; fields: List<Int>; tag: Int }
+
+fn basic_types() -> List<String> { ["Unit", "Bool", "Byte", "Int", "String", "Bytes"] }
+
+fn unit_type() -> Int { 0 }
+
+fn bool_type() -> Int { 1 }
+
+fn string_type() -> Int { 4 }
+
+fn new_types() -> Types {
+  let t = Types(all = Map<Int, Type>.new(), known = Map<Type, Int>.new(), declared = Map<Int, Declared>.new())
+  for name in basic_types() { type_number(t, Type.Basic(name)) }
+  t
+}
+
+fn type_number(t: Types, type: Type) -> Int {
+  match t.known.get(type) {
+    Some(number) => number
+    None => {
+      let number = t.all.len()
+      t.all.set(number, type)
+      t.known.set(type, number)
+      number
+    }
+  }
+}
+
+fn type_at(t: Types, ty: Int) -> Type {
+  match t.all.get(ty) {
+    Some(type) => type
+    None => Type.Basic("?")
+  }
+}
+
+/// Add a nominal type, or replace what is known of it.
+fn declare_type(t: Types, declared: Declared) -> Int {
+  let ty = type_number(t, Type.Nominal(declared.key))
+  t.declared.set(ty, declared)
+  ty
+}
+
+fn declared_at(t: Types, ty: Int) -> Declared {
+  match t.declared.get(ty) {
+    Some(declared) => declared
+    None => Declared(key = "?", wire = false, shape = Shape.Opaque, recursive = false)
+  }
+}
+
+/// How many type arguments a built-in name takes, or 0.
+fn arity_of(name: String) -> Int {
+  match name {
+    "Option" => 1
+    "Result" => 2
+    "List" => 1
+    "Map" => 2
+    "Set" => 1
+    "Task" => 1
+    "Source" => 1
+    _ => 0
+  }
+}
+
+/// The types that make up a type, in order.
+fn parts_of(t: Types, ty: Int) -> List<Int> {
+  match type_at(t, ty) {
+    Built(_, first, second) => if second < 0 { [first] } else { [first, second] }
+    Tuple(first, second) => [first, second]
+    Nominal(_) => match declared_at(t, ty).shape {
+      Fields(slots) => {
+        let parts = Map<Int, Int>.new()
+        for slot in slots { parts.set(parts.len(), slot.of) }
+        parts.values()
+      }
+      Cases(cases) => {
+        let parts = Map<Int, Int>.new()
+        for case in cases { for of in case.fields { parts.set(parts.len(), of) } }
+        parts.values()
+      }
+      Checked(_) => [string_type()]
+      Opaque => []
+    }
+    _ => []
+  }
+}
+
+/// A type as a message writes it, such as `Map<String,(Int,app.Item)>`. One
+/// too long to be worth reading is cut short, which also keeps the work in
+/// proportion to what is shown.
+fn type_text(t: Types, ty: Int) -> String {
+  let whole = write_type(t, ty, "")
+  if whole.bytes().len() > 200 { "\(text(whole.bytes().slice(0, 200)))..." } else { whole }
+}
+
+fn write_type(t: Types, ty: Int, before: String) -> String {
+  if before.bytes().len() > 200 { return before }
+  match type_at(t, ty) {
+    Basic(name) => "\(before)\(name)"
+    Nominal(key) => "\(before)\(key)"
+    Variable(name) => "\(before)$\(name)"
+    Built(name, first, second) => {
+      let one = write_type(t, first, "\(before)\(name)<")
+      if second < 0 { "\(one)>" } else { "\(write_type(t, second, "\(one),"))>" }
+    }
+    Tuple(first, second) => {
+      let one = write_type(t, first, "\(before)(")
+      "\(write_type(t, second, "\(one),")))"
+    }
+  }
+}
+
+// The walks below enter a type once. A declared type can be reached along many
+// paths, and one that contains itself along a cycle. A type met again counts as
+// having passed: if it had not, the walk would have stopped.
+
+/// Can a value of this type be encoded?
+fn is_wire(t: Types, ty: Int, seen: Set<Int>) -> Bool {
+  let passes = match type_at(t, ty) {
+    Basic(_) => return true
+    Built(name, _, _) => name == "Option" || name == "Result" || name == "List"
+    Tuple(_, _) => true
+    Nominal(_) => declared_at(t, ty).wire
+    Variable(_) => false
+  }
+  if !passes { return false }
+  if seen.contains(ty) { return true }
+  seen.insert(ty)
+  for part in parts_of(t, ty) { if !is_wire(t, part, seen) { return false } }
+  true
+}
+
+/// Can a value of this type be a key of a Map or a Set?
+fn is_hashable(t: Types, ty: Int, seen: Set<Int>) -> Bool {
+  let passes = match type_at(t, ty) {
+    Basic(_) => return true
+    Built(name, _, _) => name == "Option" || name == "Result"
+    Tuple(_, _) => true
+    Nominal(_) => {
+      let declared = declared_at(t, ty)
+      declared.shape != Shape.Opaque && !declared.recursive
+    }
+    Variable(_) => false
+  }
+  if !passes { return false }
+  if seen.contains(ty) { return true }
+  seen.insert(ty)
+  for part in parts_of(t, ty) { if !is_hashable(t, part, seen) { return false } }
+  true
+}
+
+/// Why a type is no key, when the reason is a type that contains itself.
+fn key_reason(t: Types, ty: Int, seen: Set<Int>) -> String {
+  if seen.contains(ty) { return "" }
+  seen.insert(ty)
+  if declared_at(t, ty).recursive { return ": \(type_text(t, ty)) contains itself" }
+  for part in parts_of(t, ty) {
+    let reason = key_reason(t, part, seen)
+    if !reason.is_empty() { return reason }
+  }
+  ""
+}
+
+/// Does `ty` contain `target`, at any depth?
+fn reaches(t: Types, ty: Int, target: Int, seen: Set<Int>) -> Bool {
+  for part in parts_of(t, ty) {
+    if part == target { return true }
+    if !seen.contains(part) {
+      seen.insert(part)
+      if reaches(t, part, target, seen) { return true }
+    }
+  }
+  false
+}
+
+// ---- standard types
+
+/// Read the nominal types of the catalog, and return them by the names that
+/// source code calls them.
+fn standard_types(t: Types) -> Map<String, Int> {
+  let names = Map<String, Int>.new()
+  for line in catalog() {
+    let words = split(line.bytes(), 32)
+    let key = text(word_at(words, 1))
+    let rest = words.slice(2, words.len())
+    let shape = match text(word_at(words, 0)) {
+      "handle" => Some(Shape.Opaque)
+      "record" => {
+        let slots = Map<Int, Slot>.new()
+        for field in rest {
+          let (name, of) = cut(field, 58) // ':'
+          slots.set(slots.len(), Slot(name = text(name), of = signature_type(t, of, 0).ty))
+        }
+        Some(Shape.Fields(slots.values()))
+      }
+      "enum" => {
+        let cases = Map<Int, Case>.new()
+        for case in rest {
+          let (name, payload) = cut(case, 40) // '('
+          let fields: List<Int> = if payload.is_empty() { [] } else { [signature_type(t, payload, 0).ty] }
+          cases.set(cases.len(), Case(name = text(name), fields = fields, tag = cases.len()))
+        }
+        Some(Shape.Cases(cases.values()))
+      }
+      _ => None
+    }
+    match shape {
+      Some(shape) => {
+        let ty = declare_type(t, Declared(key = key, wire = false, shape = shape, recursive = false))
+        let (_, name) = cut(key.bytes(), 46) // '.'
+        names.set(text(name), ty)
+      }
+      None => {}
+    }
+  }
+  names
+}
+
+/// A type read from a signature, and the offset after it.
+record Signed { ty: Int; end: Int }
+
+/// Read a type such as `Option<(Bytes,Bytes)>`, `List<$T>` or `uv.Timer`.
+fn signature_type(t: Types, src: Bytes, from: Int) -> Signed {
+  if byte(src, from) == 40 { // '('
+    let first = signature_type(t, src, from + 1)
+    let second = signature_type(t, src, first.end + 1)
+    return Signed(ty = type_number(t, Type.Tuple(first.ty, second.ty)), end = second.end + 1)
+  }
+  if byte(src, from) == 36 { // '$'
+    let end = word_end(src, from + 1)
+    return Signed(ty = type_number(t, Type.Variable(text(src.slice(from + 1, end)))), end = end)
+  }
+  let mut end = word_end(src, from)
+  if byte(src, end) == 46 { end = word_end(src, end + 1) }
+  let name = text(src.slice(from, end))
+  if arity_of(name) == 0 {
+    let type = if basic_type(name) == None { Type.Nominal(name) } else { Type.Basic(name) }
+    return Signed(ty = type_number(t, type), end = end)
+  }
+  let first = signature_type(t, src, end + 1)
+  if arity_of(name) == 1 {
+    return Signed(ty = type_number(t, Type.Built(name, first.ty, -1)), end = first.end + 1)
+  }
+  let second = signature_type(t, src, first.end + 1)
+  Signed(ty = type_number(t, Type.Built(name, first.ty, second.ty)), end = second.end + 1)
+}
+
+fn basic_type(name: String) -> Option<Int> {
+  let mut number = 0
+  for basic in basic_types() {
+    if basic == name { return Some(number) }
+    number = number + 1
+  }
+  None
+}
+
+fn split(bytes: Bytes, at: Byte) -> List<Bytes> {
+  let words = Map<Int, Bytes>.new()
+  let mut rest = bytes
+  loop {
+    match rest.split_once_byte(at) {
+      Some((word, after)) => {
+        words.set(words.len(), word)
+        rest = after
+      }
+      None => break
+    }
+  }
+  words.set(words.len(), rest)
+  words.values()
+}
+
+fn word_at(words: List<Bytes>, i: Int) -> Bytes {
+  match words.get(i) {
+    Some(word) => word
+    None => b""
+  }
+}
+
+/// What is before and after the first `at`. All of it is before, if there is none.
+fn cut(bytes: Bytes, at: Byte) -> (Bytes, Bytes) {
+  match bytes.split_once_byte(at) {
+    Some(halves) => halves
+    None => (bytes, b"")
+  }
+}
+
+// ---- declarations, resolved
+
+record Compiler {
+  types: Types
+  standard: Map<String, Int> // the catalog's types, by the names source code calls them
+  type_decls: Map<String, Decl>
+  user_types: Map<String, Int>
+  routines: Map<String, Routine>
+  signatures: Map<String, Signature>
+  pure: Set<String> // the routines a newtype's predicate can reach
+  waiting: Map<Int, Check>
+  module: Module
+}
+
+record Routine { index: Int; is_task: Bool; params: List<Field>; result: TypeExpr; body: Expr; pos: Pos }
+
+/// `never` marks a routine declared `-> Never`: it exits, traps or loops for
+/// ever. In bytecode it returns Unit, and its callers treat the call as an
+/// unconditional transfer.
+record Signature { params: List<Int>; result: Int; never: Bool }
+
+/// Until every declaration is resolved it is not known which types contain
+/// themselves, so the checks that depend on it wait.
+enum Check {
+  Key(Int, String, Pos) // the type, and whether it is a key of a Map or a Set
+  Predicate(String, Pos)
+  Wire(String, Int, Pos)
+}
+
+/// Resolve and check every declaration, up to the routines' bodies.
+fn declare(decls: List<Decl>) -> Result<Compiler, CompileError> {
+  let types = new_types()
+  let c = Compiler(
+    types = types, standard = standard_types(types), type_decls = Map<String, Decl>.new(),
+    user_types = Map<String, Int>.new(), routines = Map<String, Routine>.new(),
+    signatures = Map<String, Signature>.new(), pure = Set<String>.new(), waiting = Map<Int, Check>.new(),
+    module = Module(types = Map<Int, TypeDef>.new(), ids = Map<Int, Int>.new())
+  )
+  for decl in decls {
+    let name = decl.name
+    match decl.kind {
+      Routine(is_task, params, result, body) => {
+        if c.routines.get(name) != None { return error_at(decl.pos, "\(name) is declared more than once") }
+        c.routines.set(name, Routine(
+          index = c.routines.len(), is_task = is_task, params = params, result = result, body = body, pos = decl.pos
+        ))
+      }
+      _ => {
+        if c.type_decls.get(name) != None { return error_at(decl.pos, "\(name) is declared more than once") }
+        if basic_type(name) != None || arity_of(name) > 0 || c.standard.get(name) != None {
+          return error_at(decl.pos, "\(name) is a built-in type name")
+        }
+        c.type_decls.set(name, decl)
+      }
+    }
+  }
+  for name in c.routines.keys() {
+    match c.routines.get(name) {
+      Some(routine) => {
+        let params = Map<Int, Int>.new()
+        for param in routine.params { params.set(params.len(), resolve(c, param.of)?) }
+        let never = routine.result.kind == TypeKind.Named("Never", [])
+        let result = if never { unit_type() } else { resolve(c, routine.result)? }
+        c.signatures.set(name, Signature(params = params.values(), result = result, never = never))
+      }
+      None => {}
+    }
+  }
+  for decl in c.type_decls.values() { user_type(c, decl)? }
+  settle(c)?
+  for ty in c.user_types.values() {
+    match declared_at(c.types, ty).shape {
+      Checked(predicate) => mark_pure(c, predicate, Set<String>.new())?
+      _ => {}
+    }
+  }
+  // `-> Never` will do too: in bytecode it returns Unit.
+  let fits = match c.signatures.get("main") {
+    Some(main) => main.params.len() == 0 && main.result == unit_type()
+    None => false
+  }
+  if !fits || !is_task(c, "main") {
+    return error_at(Pos(line = 0, col = 0), "a module must define exactly one `task main() -> Unit`")
+  }
+  Ok(c)
+}
+
+fn error_at(pos: Pos, message: String) -> Result<Compiler, CompileError> {
+  Err(CompileError(message = message, pos = pos))
+}
+
+fn is_task(c: Compiler, name: String) -> Bool {
+  match c.routines.get(name) {
+    Some(routine) => routine.is_task
+    None => false
+  }
+}
+
+/// The type that a type expression names.
+fn resolve(c: Compiler, of: TypeExpr) -> Result<Int, CompileError> {
+  let (name, args) = match of.kind {
+    Named(name, args) => (name, args)
+    PairOf(first, second) => {
+      let one = resolve(c, first)?
+      return Ok(type_number(c.types, Type.Tuple(one, resolve(c, second)?)))
+    }
+  }
+  let arity = arity_of(name)
+  if arity > 0 {
+    if args.len() != arity {
+      return Err(CompileError(message = "\(name) takes \(arity) type argument(s)", pos = of.pos))
+    }
+    let made = Map<Int, Int>.new()
+    for arg in args { made.set(made.len(), resolve(c, arg)?) }
+    let first = number_at(made, 0)
+    if name == "Map" || name == "Set" { c.waiting.set(c.waiting.len(), Check.Key(first, name, of.pos)) }
+    if name == "Source" {
+      match declared_at(c.types, first).shape {
+        Cases(_) => {}
+        _ => return Err(CompileError(message = "Source<E> needs an event-set enum", pos = of.pos))
+      }
+    }
+    return Ok(type_number(c.types, Type.Built(name, first, number_at(made, 1))))
+  }
+  if args.len() > 0 { return Err(CompileError(message = "\(name) takes no type arguments", pos = of.pos)) }
+  match (basic_type(name), c.standard.get(name)) {
+    (Some(ty), _) => Ok(ty)
+    (_, Some(ty)) => Ok(ty)
+    _ => match c.type_decls.get(name) {
+      Some(decl) => user_type(c, decl)
+      None => Err(CompileError(message = "unknown type \(name)", pos = of.pos))
+    }
+  }
+}
+
+fn number_at(numbers: Map<Int, Int>, i: Int) -> Int {
+  match numbers.get(i) {
+    Some(number) => number
+    None => -1
+  }
+}
+
+/// The type a declaration makes, which is made when it is first asked for.
+fn user_type(c: Compiler, decl: Decl) -> Result<Int, CompileError> {
+  let name = decl.name
+  match c.user_types.get(name) {
+    Some(ty) => return Ok(ty)
+    None => {}
+  }
+  let key = "app.\(name)"
+  // A record or an enum is known before its fields are, so that they can refer to it.
+  let shape = match decl.kind {
+    Record(fields) => {
+      let seen = Set<String>.new()
+      for field in fields {
+        if seen.contains(field.name) {
+          return Err(CompileError(message = "duplicate field \(field.name)", pos = field.pos))
+        }
+        seen.insert(field.name)
+      }
+      c.user_types.set(name, declare_type(c.types, Declared(key = key, wire = decl.wire, shape = Shape.Fields([]), recursive = false)))
+      let slots = Map<Int, Slot>.new()
+      for field in fields { slots.set(slots.len(), Slot(name = field.name, of = resolve(c, field.of)?)) }
+      Shape.Fields(slots.values())
+    }
+    Enum(variants) => {
+      if variants.len() == 0 {
+        return Err(CompileError(message = "enum \(name) needs at least one case", pos = decl.pos))
+      }
+      c.user_types.set(name, declare_type(c.types, Declared(key = key, wire = decl.wire, shape = Shape.Cases([]), recursive = false)))
+      Shape.Cases(enum_cases(c, decl.wire, variants)?)
+    }
+    Newtype(base, predicate) => {
+      if base.kind != TypeKind.Named("String", []) {
+        return Err(CompileError(message = "a newtype base must be String", pos = decl.pos))
+      }
+      // A routine above the predicate may take this newtype, and then the
+      // predicate's own signature is not resolved yet.
+      c.waiting.set(c.waiting.len(), Check.Predicate(predicate, decl.pos))
+      Shape.Checked(predicate)
+    }
+    Routine(_, _, _, _) => Shape.Opaque // never asked for
+  }
+  let ty = declare_type(c.types, Declared(key = key, wire = decl.wire, shape = shape, recursive = false))
+  if decl.wire { c.waiting.set(c.waiting.len(), Check.Wire(name, ty, decl.pos)) }
+  c.user_types.set(name, ty)
+  Ok(ty)
+}
+
+fn enum_cases(c: Compiler, wire: Bool, variants: List<Variant>) -> Result<List<Case>, CompileError> {
+  let cases = Map<Int, Case>.new()
+  let names = Set<String>.new()
+  let tags = Set<Int>.new()
+  for variant in variants {
+    if !is_upper(variant.name) {
+      return Err(CompileError(message = "case names begin with an uppercase letter", pos = variant.pos))
+    }
+    if names.contains(variant.name) {
+      return Err(CompileError(message = "duplicate case \(variant.name)", pos = variant.pos))
+    }
+    names.insert(variant.name)
+    let tag = match variant.tag {
+      Some(digits) => {
+        if !wire {
+          return Err(CompileError(message = "numeric tags are only allowed on @wire enums", pos = variant.pos))
+        }
+        match number_value(digits) {
+          Some(tag) => if tag > 0xffffffff { -1 } else { tag }
+          None => -1
+        }
+      }
+      None => {
+        if wire {
+          return Err(CompileError(message = "@wire enum case \(variant.name) needs an explicit tag", pos = variant.pos))
+        }
+        cases.len()
+      }
+    }
+    if tag < 0 { return Err(CompileError(message = "wire tags are limited to 0..4294967295", pos = variant.pos)) }
+    if tags.contains(tag) { return Err(CompileError(message = "duplicate wire tag \(tag)", pos = variant.pos)) }
+    tags.insert(tag)
+    let fields = Map<Int, Int>.new()
+    for field in variant.fields { fields.set(fields.len(), resolve(c, field)?) }
+    cases.set(cases.len(), Case(name = variant.name, fields = fields.values(), tag = tag))
+  }
+  Ok(cases.values())
+}
+
+/// The value of a number token, or None if it does not fit an Int.
+fn number_value(digits: String) -> Option<Int> {
+  let src = digits.bytes()
+  if src.slice(0, 2) != b"0x" { return Int.parse(digits) }
+  let mut value = 0
+  for digit in src.slice(2, src.len()).to_list() {
+    if value >= 0x800_0000_0000_0000 { return None } // sixteen times this is 2^63
+    value = value * 16 + hex_digit(digit.to_int())
+  }
+  Some(value)
+}
+
+/// Once every declared type is resolved: find those that contain themselves,
+/// then make the checks that waited for that.
+fn settle(c: Compiler) -> Result<Unit, CompileError> {
+  for ty in c.user_types.values() {
+    let declared = declared_at(c.types, ty)
+    let recursive = reaches(c.types, ty, ty, Set<Int>.new())
+    declare_type(c.types, Declared(key = declared.key, wire = declared.wire, shape = declared.shape, recursive = recursive))
+  }
+  for check in c.waiting.values() { run_check(c, check)? }
+  check_buildable(c)
+}
+
+fn run_check(c: Compiler, check: Check) -> Result<Unit, CompileError> {
+  match check {
+    Key(ty, of, pos) => if !is_hashable(c.types, ty, Set<Int>.new()) {
+      let reason = key_reason(c.types, ty, Set<Int>.new())
+      return Err(CompileError(message = "\(type_text(c.types, ty)) cannot be a \(of) key\(reason)", pos = pos))
+    }
+    Predicate(name, pos) => {
+      let fits = c.signatures.get(name) == Some(Signature(params = [string_type()], result = bool_type(), never = false))
+      if !fits || is_task(c, name) {
+        return Err(CompileError(message = "newtype predicate \(name) must be a fn(String) -> Bool", pos = pos))
+      }
+    }
+    Wire(name, ty, pos) => {
+      for part in parts_of(c.types, ty) {
+        if !is_wire(c.types, part, Set<Int>.new()) {
+          return Err(CompileError(message = "@wire type \(name) has a component without a wire schema", pos = pos))
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// A record or an enum must have a value that can be built: every value of
+/// `record Node { next: Node }` would need another one first.
+fn check_buildable(c: Compiler) -> Result<Unit, CompileError> {
+  let unknown = Set<Int>.new()
+  for ty in c.user_types.values() { unknown.insert(ty) }
+  loop {
+    let mut grew = false
+    for ty in unknown.values() {
+      let built = match declared_at(c.types, ty).shape {
+        Fields(slots) => {
+          let mut all = true
+          for slot in slots { all = all && has_value(c.types, slot.of, unknown) }
+          all
+        }
+        Cases(cases) => {
+          let mut any = false
+          for case in cases { any = any || all_have_values(c.types, case.fields, unknown) }
+          any
+        }
+        _ => true
+      }
+      if built { unknown.remove(ty); grew = true }
+    }
+    if !grew { break }
+  }
+  // Name a type that contains itself, if there is one, rather than one that only uses it.
+  let mut stuck: Option<Decl> = None
+  let mut found = false
+  for name in c.user_types.keys() {
+    match (c.type_decls.get(name), c.user_types.get(name)) {
+      (Some(decl), Some(ty)) => if unknown.contains(ty) && !found {
+        found = declared_at(c.types, ty).recursive
+        if found || stuck == None { stuck = Some(decl) }
+      }
+      _ => {}
+    }
+  }
+  match stuck {
+    Some(decl) => Err(CompileError(
+      message = "type \(decl.name) can never be built: every \(decl.name) needs another one first. Put the recursion in an Option, a List or a case of its own",
+      pos = decl.pos
+    ))
+    None => Ok(())
+  }
+}
+
+/// Can a value of this type be built, as far as is known? An Option can be
+/// None, and a list or a collection empty.
+fn has_value(t: Types, ty: Int, unknown: Set<Int>) -> Bool {
+  match type_at(t, ty) {
+    Tuple(first, second) => has_value(t, first, unknown) && has_value(t, second, unknown)
+    Built("Result", first, second) => has_value(t, first, unknown) || has_value(t, second, unknown)
+    _ => !unknown.contains(ty)
+  }
+}
+
+fn all_have_values(t: Types, types: List<Int>, unknown: Set<Int>) -> Bool {
+  for ty in types { if !has_value(t, ty, unknown) { return false } }
+  true
+}
+
+/// Mark `name`, and every routine it can reach, as code of a predicate.
+fn mark_pure(c: Compiler, name: String, callers: Set<String>) -> Result<Unit, CompileError> {
+  match c.routines.get(name) {
+    Some(routine) => {
+      if callers.contains(name) {
+        return Err(CompileError(message = "validator function \(name) is recursive", pos = routine.pos))
+      }
+      if c.pure.contains(name) { return Ok(()) } // visited already, with everything it calls
+      if routine.is_task {
+        return Err(CompileError(message = "validator code cannot use task \(name)", pos = routine.pos))
+      }
+      c.pure.insert(name)
+      callers.insert(name)
+      let called = Set<String>.new()
+      find_calls(c, routine.body, called)
+      for callee in called.values() { mark_pure(c, callee, callers)? }
+      callers.remove(name)
+      Ok(())
+    }
+    None => Ok(())
+  }
+}
+
+/// Add the routines that an expression calls by name, in the order written.
+fn find_calls(c: Compiler, e: Expr, called: Set<String>) -> Unit {
+  match e.node {
+    Call(callee, _) => match callee.node {
+      Name(name, _) => { if c.routines.get(name) != None { called.insert(name) } }
+      _ => {}
+    }
+    _ => {}
+  }
+  for inner in inside(e) { find_calls(c, inner, called) }
+}
+
+/// The expressions directly inside one, in the order written.
+fn inside(e: Expr) -> List<Expr> {
+  let found = Map<Int, Expr>.new()
+  match e.node {
+    Text(pieces) => {
+      for piece in pieces {
+        match piece {
+          Value(value) => found.set(found.len(), value)
+          Chars(_) => {}
+        }
+      }
+    }
+    Pair(first, second) => return [first, second]
+    Items(items) => return items
+    Member(of, _) => return [of]
+    Call(callee, args) => {
+      found.set(0, callee)
+      for arg in args { found.set(found.len(), arg.value) }
+    }
+    Try(value) => return [value]
+    Unary(_, value) => return [value]
+    Binary(_, left, right) => return [left, right]
+    Block(items, _) => return items
+    Let(_, _, _, value) => return [value]
+    Assign(_, value) => return [value]
+    Defer(call) => return [call]
+    If(test, then, None) => return [test, then]
+    If(test, then, Some(otherwise)) => return [test, then, otherwise]
+    Loop(body) => return [body]
+    For(_, list, body) => return [list, body]
+    Match(subject, arms) => {
+      found.set(0, subject)
+      for arm in arms { found.set(found.len(), arm.body) }
+    }
+    Wait(arms) => { for arm in arms { found.set(found.len(), arm.body) } }
+    Spawn(call) => return [call]
+    Return(Some(value)) => return [value]
+    _ => {}
+  }
+  found.values()
+}
+
+// ---- the module being made
+
+/// `ids` has the ID in the module of each type that it uses, by its number.
+/// The definition of the type with ID 6 + n is number n of `types`.
+record Module { types: Map<Int, TypeDef>; ids: Map<Int, Int> }
+
+enum TypeDef {
+  Reserved // its ID is taken, and its definition is being made
+  Record(String, Bool, List<Slot>) // key, wire, and fields by type ID
+  Enum(String, Bool, List<Case>)
+  Newtype(String, Bool, Int) // key, wire, and the predicate's index
+  Opaque(String)
+  Built(Int, List<Int>) // tag, and parts by type ID
+}
+
+/// The ID of a type in the module, which defines the type if it is new.
+fn type_id(c: Compiler, ty: Int) -> Int {
+  if ty < 6 { return ty }
+  match c.module.ids.get(ty) {
+    Some(id) => return id
+    None => {}
+  }
+  // A type that contains itself takes its ID first, so that its fields can
+  // name it. Any other follows the types it uses.
+  if declared_at(c.types, ty).recursive { take_id(c, ty); }
+  let def = match type_at(c.types, ty) {
+    Built(name, first, second) => {
+      let one = type_id(c, first)
+      TypeDef.Built(type_tag(name), if second < 0 { [one] } else { [one, type_id(c, second)] })
+    }
+    Tuple(first, second) => {
+      let one = type_id(c, first)
+      TypeDef.Built(0x1b, [one, type_id(c, second)])
+    }
+    _ => nominal_def(c, declared_at(c.types, ty))
+  }
+  // Numbering what this type holds can come back round to it, when it holds a
+  // type that contains itself and was reached first: then it has its ID.
+  let id = match c.module.ids.get(ty) {
+    Some(id) => id
+    None => take_id(c, ty)
+  }
+  c.module.types.set(id - 6, def)
+  id
+}
+
+fn take_id(c: Compiler, ty: Int) -> Int {
+  let id = 6 + c.module.types.len()
+  c.module.types.set(id - 6, TypeDef.Reserved)
+  c.module.ids.set(ty, id)
+  id
+}
+
+fn nominal_def(c: Compiler, declared: Declared) -> TypeDef {
+  match declared.shape {
+    Fields(slots) => {
+      let made = Map<Int, Slot>.new()
+      for slot in slots { made.set(made.len(), Slot(name = slot.name, of = type_id(c, slot.of))) }
+      TypeDef.Record(declared.key, declared.wire, made.values())
+    }
+    Cases(cases) => {
+      let made = Map<Int, Case>.new()
+      for case in cases {
+        let fields = Map<Int, Int>.new()
+        for of in case.fields { fields.set(fields.len(), type_id(c, of)) }
+        made.set(made.len(), Case(name = case.name, fields = fields.values(), tag = case.tag))
+      }
+      TypeDef.Enum(declared.key, declared.wire, made.values())
+    }
+    Checked(predicate) => TypeDef.Newtype(declared.key, declared.wire, match c.routines.get(predicate) {
+      Some(routine) => routine.index
+      None => -1
+    })
+    Opaque => TypeDef.Opaque(declared.key)
+  }
+}
+
+fn type_tag(name: String) -> Int {
+  match name {
+    "Option" => 0x14
+    "Result" => 0x15
+    "List" => 0x16
+    "Map" => 0x17
+    "Set" => 0x18
+    "Task" => 0x19
+    _ => 0x1a // Source
+  }
+}
+
+// ---- printing the types
+
+/// Print the declared types and the routines' signatures, then the type table
+/// that a module of them has.
+fn show_types(c: Compiler) -> Unit {
+  for ty in c.user_types.values() {
+    let declared = declared_at(c.types, ty)
+    print("type \(declared.key)\(if declared.recursive { " recursive" } else { "" })")
+  }
+  for name in c.signatures.keys() {
+    match c.signatures.get(name) {
+      Some(signature) => {
+        let params = Map<Int, String>.new()
+        for param in signature.params {
+          type_id(c, param)
+          params.set(params.len(), type_text(c.types, param))
+        }
+        type_id(c, signature.result)
+        let mode = if c.pure.contains(name) { "pure" } else if is_task(c, name) { "task" } else { "fn" }
+        let result = if signature.never { "!" } else { type_text(c.types, signature.result) }
+        print("\(mode) \(name)(\(String.join(params.values(), ","))) -> \(result)")
+      }
+      None => {}
+    }
+  }
+  for ty in c.user_types.values() { type_id(c, ty) }
+  for id in c.module.types.keys() {
+    match c.module.types.get(id) {
+      Some(def) => print("\(id + 6) \(def_text(def))")
+      None => {}
+    }
+  }
+}
+
+fn def_text(def: TypeDef) -> String {
+  match def {
+    Reserved => "reserved"
+    Record(key, wire, slots) => {
+      let parts = Map<Int, String>.new()
+      for slot in slots { parts.set(parts.len(), " \(slot.name):\(slot.of)") }
+      "record \(key) \(wire)\(String.join(parts.values(), ""))"
+    }
+    Enum(key, wire, cases) => {
+      let parts = Map<Int, String>.new()
+      for case in cases { parts.set(parts.len(), " \(case.name)=\(case.tag)(\(numbers_text(case.fields)))") }
+      "enum \(key) \(wire)\(String.join(parts.values(), ""))"
+    }
+    Newtype(key, wire, predicate) => "newtype \(key) \(wire) \(predicate)"
+    Opaque(key) => "opaque \(key)"
+    Built(tag, parts) => "\(tag) \(numbers_text(parts))"
+  }
+}
+
+fn numbers_text(numbers: List<Int>) -> String {
+  let parts = Map<Int, String>.new()
+  for number in numbers { parts.set(parts.len(), number.to_string()) }
+  String.join(parts.values(), ",")
+}
+
+// ---- catalog: generated from native/src/catalog.txt by scripts/gen-catalog.mjs, do not edit
+
+fn catalog() -> List<String> {
+  [
+    "enum core.DecodeError PacketTooLarge UnexpectedEnd InvalidVarint InvalidTag LimitExceeded InvalidUtf8 InvalidValue TrailingBytes InvalidJson JsonShape InvalidBase64",
+    "record core.Error code:String message:String native:Option<Int>",
+    "enum uv.IpFamily V4 V6",
+    "record uv.Endpoint family:uv.IpFamily address:Bytes port:Int scope_id:Int",
+    "record uv.Datagram from:uv.Endpoint bytes:Bytes truncated:Bool",
+    "enum uv.ExitStatus Exited(Int) Signaled(String)",
+    "enum uv.OpenMode Read CreateTruncate CreateAppend",
+    "record uv.FileInfo size:Int modified_ms:Int",
+    "enum uv.TimerEvent Tick",
+    "enum uv.ListenerEvent Ready(Int) Connection(uv.TcpStream) Error(core.Error)",
+    "enum uv.UdpEvent Datagram(uv.Datagram) Overflow(Int) Error(core.Error)",
+    "enum uv.ProcessEvent Exit(uv.ExitStatus) Error(core.Error)",
+    "enum uv.ConnectEvent Done(uv.TcpStream) Error(core.Error)",
+    "enum uv.ReadEvent Data(Bytes) Eof Error(core.Error)",
+    "enum uv.WriteEvent Done Error(core.Error)",
+    "enum uv.ShutdownEvent Done Error(core.Error)",
+    "enum uv.SendEvent Done Error(core.Error)",
+    "enum uv.OpenEvent Opened(uv.File) Error(core.Error)",
+    "enum uv.FileReadEvent Data(Bytes) Eof Error(core.Error)",
+    "enum uv.FileWriteEvent Written(Int) Error(core.Error)",
+    "enum uv.FileCloseEvent Closed Error(core.Error)",
+    "enum uv.InputEvent Finished Error(core.Error)",
+    "enum uv.ReleaseEvent Done Error(core.Error)",
+    "enum uv.SignalEvent Received",
+    "enum uv.ResolveEvent Done(List<uv.Endpoint>) Error(core.Error)",
+    "enum uv.StatEvent Done(uv.FileInfo) Error(core.Error)",
+    "handle uv.ReadStream",
+    "handle uv.WriteStream",
+    "handle uv.TcpStream",
+    "handle uv.File",
+    "handle uv.Timer uv.TimerEvent",
+    "handle uv.Child uv.ProcessEvent",
+    "handle uv.TcpListener uv.ListenerEvent",
+    "handle uv.UdpSocket uv.UdpEvent",
+    "handle uv.Signal uv.SignalEvent",
+    "import core core.print(String) -> Unit = print",
+    "import core core.log(core.Error) -> Unit = log",
+    "import core core.args() -> List<String> = args",
+    "import core pure core.string.bytes(String) -> Bytes = string_bytes",
+    "import core pure core.string.is_empty(String) -> Bool = string_is_empty",
+    "import core pure core.string.concat(String,String) -> String = string_concat",
+    "import core pure core.string.from_utf8(Bytes) -> Option<String> = string_from_utf8",
+    "import core pure core.bytes.len(Bytes) -> Int = bytes_len",
+    "import core pure core.bytes.is_empty(Bytes) -> Bool = bytes_is_empty",
+    "import core pure core.bytes.contains(Bytes,Byte) -> Bool = bytes_contains",
+    "import core pure core.bytes.to_list(Bytes) -> List<Byte> = bytes_to_list",
+    "import core pure core.bytes.split_once_byte(Bytes,Byte) -> Option<(Bytes,Bytes)> = bytes_split_once_byte",
+    "import core pure core.bytes.concat(List<Bytes>) -> Bytes = bytes_concat",
+    "import core pure core.byte.is_ascii_alnum(Byte) -> Bool = byte_is_ascii_alnum",
+    "import core pure core.byte.to_int(Byte) -> Int = byte_to_int",
+    "import core pure core.byte.from(Int) -> Option<Byte> = byte_from",
+    "import core pure core.int.low_byte(Int) -> Byte = int_low_byte",
+    "import core pure core.bytes.from_list(List<Byte>) -> Bytes = bytes_from_list",
+    "import core pure core.byte.to_string(Byte) -> String = byte_to_string",
+    "import core pure core.int.to_string(Int) -> String = int_to_string",
+    "import core pure core.bool.to_string(Bool) -> String = bool_to_string",
+    "import core pure core.list.get(List<$T>,Int) -> Option<$T> = list_get",
+    "import core pure core.list.new($T...) -> List<$T> = list_new",
+    "import core pure core.list.slice(List<$T>,Int,Int) -> List<$T> = list_slice",
+    "import core core.map.new() -> Map<$K,$V> = map_new",
+    "import core core.map.get(Map<$K,$V>,$K) -> Option<$V> = map_get",
+    "import core core.map.set(Map<$K,$V>,$K,$V) -> Unit = map_set",
+    "import core core.map.remove(Map<$K,$V>,$K) -> Unit = map_remove",
+    "import core core.map.keys(Map<$K,$V>) -> List<$K> = map_keys",
+    "import core core.map.values(Map<$K,$V>) -> List<$V> = map_values",
+    "import core core.map.len(Map<$K,$V>) -> Int = map_len",
+    "import core core.set.new() -> Set<$T> = set_new",
+    "import core core.set.insert(Set<$T>,$T) -> Unit = set_insert",
+    "import core core.set.remove(Set<$T>,$T) -> Unit = set_remove",
+    "import core core.set.contains(Set<$T>,$T) -> Bool = set_contains",
+    "import core core.set.is_empty(Set<$T>) -> Bool = set_is_empty",
+    "import core core.set.values(Set<$T>) -> List<$T> = set_values",
+    "import core pure core.equal($T,$T) -> Bool = equal",
+    "import core core.exit(Int) -> Unit = exit",
+    "import core core.eprint(String) -> Unit = eprint",
+    "import core core.program_name() -> String = program_name",
+    "import core pure core.string.join(List<String>,String) -> String = string_join",
+    "import core pure core.int.parse(String) -> Option<Int> = int_parse",
+    "import core pure core.bytes.get(Bytes,Int) -> Option<Byte> = bytes_get",
+    "import core pure core.bytes.slice(Bytes,Int,Int) -> Bytes = bytes_slice",
+    "import core pure core.list.append(List<$T>,$T) -> List<$T> = list_append",
+    "import core pure core.bytes.find(Bytes,Bytes) -> Option<Int> = bytes_find",
+    "import core pure core.bytes.find(Bytes,Bytes,Int) -> Option<Int> = bytes_find",
+    "import core pure core.bytes.rfind(Bytes,Bytes) -> Option<Int> = bytes_rfind",
+    "import core pure core.bytes.count(Bytes,Byte) -> Int = bytes_count",
+    "import uv handle.close(uv.ReadStream) -> Unit = handle_close",
+    "import uv handle.released(uv.ReadStream) -> Source<uv.ReleaseEvent> = handle_released",
+    "import uv handle.close(uv.WriteStream) -> Unit = handle_close",
+    "import uv handle.released(uv.WriteStream) -> Source<uv.ReleaseEvent> = handle_released",
+    "import uv handle.close(uv.TcpStream) -> Unit = handle_close",
+    "import uv handle.released(uv.TcpStream) -> Source<uv.ReleaseEvent> = handle_released",
+    "import uv handle.close(uv.File) -> Unit = handle_close",
+    "import uv handle.released(uv.File) -> Source<uv.ReleaseEvent> = handle_released",
+    "import uv handle.close(uv.Timer) -> Unit = handle_close",
+    "import uv handle.released(uv.Timer) -> Source<uv.ReleaseEvent> = handle_released",
+    "import uv handle.close(uv.Child) -> Unit = handle_close",
+    "import uv handle.released(uv.Child) -> Source<uv.ReleaseEvent> = handle_released",
+    "import uv handle.close(uv.TcpListener) -> Unit = handle_close",
+    "import uv handle.released(uv.TcpListener) -> Source<uv.ReleaseEvent> = handle_released",
+    "import uv handle.close(uv.UdpSocket) -> Unit = handle_close",
+    "import uv handle.released(uv.UdpSocket) -> Source<uv.ReleaseEvent> = handle_released",
+    "import uv handle.close(uv.Signal) -> Unit = handle_close",
+    "import uv handle.released(uv.Signal) -> Source<uv.ReleaseEvent> = handle_released",
+    "import uv source.dispose(Source<$E>) -> Unit = source_dispose",
+    "import uv timer.start(Int,Int) -> uv.Timer = timer_start",
+    "import uv timer.set_repeat(uv.Timer,Int) -> Unit = timer_set_repeat",
+    "import uv timer.again(uv.Timer) -> Unit = timer_again",
+    "import uv endpoint.parse(String,Int) -> uv.Endpoint = endpoint_parse",
+    "import uv endpoint.equal(uv.Endpoint,uv.Endpoint) -> Bool = endpoint_equal",
+    "import uv tcp.listen(String,Int,Int) -> uv.TcpListener = tcp_listen",
+    "import uv tcp.connect(uv.Endpoint) -> Source<uv.ConnectEvent> = tcp_connect",
+    "import uv stream.read(uv.TcpStream) -> Source<uv.ReadEvent> = stream_read",
+    "import uv stream.read(uv.ReadStream) -> Source<uv.ReadEvent> = stream_read",
+    "import uv stream.write(uv.TcpStream,Bytes) -> Source<uv.WriteEvent> = stream_write",
+    "import uv stream.shutdown(uv.TcpStream) -> Source<uv.ShutdownEvent> = stream_shutdown",
+    "import uv stream.write(uv.WriteStream,Bytes) -> Source<uv.WriteEvent> = stream_write",
+    "import uv stream.shutdown(uv.WriteStream) -> Source<uv.ShutdownEvent> = stream_shutdown",
+    "import uv udp.bind(uv.Endpoint) -> uv.UdpSocket = udp_bind",
+    "import uv udp.local(uv.UdpSocket) -> uv.Endpoint = udp_local",
+    "import uv udp.send(uv.UdpSocket,uv.Endpoint,Bytes) -> Source<uv.SendEvent> = udp_send",
+    "import uv fs.open(String,uv.OpenMode) -> Source<uv.OpenEvent> = fs_open",
+    "import uv fs.stdout() -> uv.File = fs_stdout",
+    "import uv fs.read(uv.File,Int) -> Source<uv.FileReadEvent> = fs_read",
+    "import uv fs.write_all(uv.File,Bytes) -> Source<uv.FileWriteEvent> = fs_write_all",
+    "import uv fs.close(uv.File) -> Source<uv.FileCloseEvent> = fs_close",
+    "import uv fs.reader(uv.File) -> uv.ReadStream = fs_reader",
+    "import uv fs.writer(uv.File) -> uv.WriteStream = fs_writer",
+    "import uv process.spawn(String,List<String>) -> uv.Child = process_spawn",
+    "import uv process.kill(uv.Child,String) -> Unit = process_kill",
+    "import uv process.stdout(uv.Child) -> uv.ReadStream = process_stdout",
+    "import uv process.stderr(uv.Child) -> uv.ReadStream = process_stderr",
+    "import uv process.end_input(uv.Child,Bytes) -> Source<uv.InputEvent> = process_end_input",
+    "import uv process.cwd() -> String = process_cwd",
+    "import uv process.spawn_inherit(String,List<String>) -> uv.Child = process_spawn_inherit",
+    "import uv process.signal_number(String) -> Option<Int> = process_signal_number",
+    "import uv signal.watch(String) -> uv.Signal = signal_watch",
+    "import uv dns.resolve(String,Int) -> Source<uv.ResolveEvent> = dns_resolve",
+    "import uv fs.stat(uv.File) -> Source<uv.StatEvent> = fs_stat",
+    "import uv io.stdin() -> uv.ReadStream = io_stdin",
+    "import uv io.stdout() -> uv.WriteStream = io_stdout",
+    "import uv io.stderr() -> uv.WriteStream = io_stderr"
+  ]
+}
+
+// ---- end of the catalog
+
 // ---- command line
 
 task main() -> Unit {
@@ -1289,7 +2322,7 @@ task main() -> Unit {
     (Some(command), Some(path)) => (command, path)
     _ => usage()
   }
-  if command != "tokens" && command != "tree" { usage() }
+  if command != "tokens" && command != "tree" && command != "types" { usage() }
   let src = read(path)
   if String.from_utf8(src) == None { fail("\(path): not UTF-8") }
   let toks = match lex(src, Pos(line = 1, col = 1), keywords()) {
@@ -1300,16 +2333,27 @@ task main() -> Unit {
     for tok in toks { print(text(tok.encode_json())) }
     return
   }
-  match module(parser(toks)) {
-    Ok(decls) => { for decl in decls { show_decl(decl) } }
+  let decls = match module(parser(toks)) {
+    Ok(decls) => decls
+    Err(err) => refuse(err)
+  }
+  if command == "tree" {
+    for decl in decls { show_decl(decl) }
+    return
+  }
+  match declare(decls) {
+    Ok(c) => show_types(c)
     Err(err) => refuse(err)
   }
 }
 
-fn refuse(err: CompileError) -> Never { fail("\(err.pos.line):\(err.pos.col): \(err.message)") }
+fn refuse(err: CompileError) -> Never {
+  if err.pos.line == 0 { fail(err.message) }
+  fail("\(err.pos.line):\(err.pos.col): \(err.message)")
+}
 
 fn usage() -> Never {
-  eprint("usage: uvstack tokens|tree FILE")
+  eprint("usage: uvstack tokens|tree|types FILE")
   exit(2)
 }
 

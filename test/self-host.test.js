@@ -6,6 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { lex, CompileError } from '../src/compiler/lexer.js';
 import { parse } from '../src/compiler/parser.js';
+import { Compiler } from '../src/compiler/compile.js';
+import { show } from '../src/types.js';
+import { CATALOG } from '../src/std.js';
 import { build, tempFile, vmSync } from './helpers.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -111,6 +114,28 @@ function sameTree(source, message) {
   assert.deepEqual(theirs, orError(() => treeLines(parse(source))), message);
 }
 
+/** What the JS compiler resolves a program's declarations to, as the other prints it. */
+function typeLines(decls) {
+  const c = new Compiler(decls, 'app', CATALOG);
+  c.declare();
+  const out = [...c.userTypes.values()].map((ty) => `type ${ty.key}${ty.recursive ? ' recursive' : ''}`);
+  for (const [name, r] of c.routines) {
+    for (const ty of [...r.params, r.ret]) c.b.tid(ty);
+    out.push(`${['fn', 'task', 'pure'][r.mode]} ${name}(${r.params.map(show)}) -> ${r.never ? '!' : show(r.ret)}`);
+  }
+  for (const ty of c.userTypes.values()) c.b.tid(ty);
+  const line = (d) => {
+    const head = `${d.key} ${!!d.flags}`;
+    if (d.fields) return `record ${[head, ...d.fields.map((f) => `${f.name}:${f.type}`)].join(' ')}`;
+    if (d.cases) return `enum ${[head, ...d.cases.map((v) => `${v.name}=${v.wireTag}(${v.fields})`)].join(' ')}`;
+    if (d.args) return `${d.tag} ${d.args}`;
+    return 'validator' in d ? `newtype ${head} ${d.validator}` : `opaque ${d.key}`;
+  };
+  return [...out, ...c.b.mod.types.map((d, i) => `${i + 6} ${line(d)}`)];
+}
+
+const sameTypes = (source, message) => assert.deepEqual(inUvs('types', source), orError(() => typeLines(parse(source))), message);
+
 const programs = ['bench', 'compiler', 'examples'].flatMap((dir) =>
   fs.readdirSync(path.join(root, dir), { recursive: true }).filter((f) => f.endsWith('.uvs')).map((f) => path.join(dir, f)));
 
@@ -120,6 +145,7 @@ test('both compilers read every program in the repository alike, their own inclu
     const source = fs.readFileSync(path.join(root, file), 'utf8');
     sameTokens(source, file);
     sameTree(source, file);
+    sameTypes(source, file);
   }
 });
 
@@ -180,4 +206,46 @@ test('both parsers read the odd corners alike', () => {
     'wait { a.B }', 'spawn', '1 "s"', '1 b"s"', '1 2', 'x fn', '}',
   ];
   for (const source of [...declarations, ...bodies.map((body) => `fn f() -> Unit { ${body} }`)]) sameTree(source, JSON.stringify(source));
+});
+
+test('both compilers resolve and refuse the same declarations', () => {
+  const main = 'task main() -> Unit {}\n', ok = 'fn ok(s: String) -> Bool { true }\n';
+  const pairs = ['enum P0 { A }', ...Array.from({ length: 12 }, (_, i) => `record P${i + 1} { a: (P${i}, P${i}) }`)].join('\n');
+  const nested = Array.from({ length: 9 }).reduce((t) => `(${t}, ${t})`, 'Map<String, List<Int>>');
+  const sources = [
+    // what a program must have
+    '', 'fn main() -> Unit {}', 'task main(a: Int) -> Unit {}', 'task main() -> Int { 1 }', 'task main() -> Never { exit(0) }', 'fn main() -> Never { exit(0) }', main + main, main,
+    main + 'record A {}\nenum A { B }', main + 'record main {}', main + 'record List {}', main + 'record Int {}', main + 'record Error {}', main + 'enum TcpStream { A }',
+    main + 'record toString { constructor: Int }\nfn valueOf(a: toString) -> Unit {}', main + 'fn f(a: constructor) -> Unit {}', main + 'fn f(a: A<toString>) -> Unit {}',
+    // type expressions
+    main + `fn f(a: Option<Int>, b: Result<Bytes, Error>, c: Map<(Int, String), Set<Byte>>, d: (Bool, ())) -> List<List<String>> { [] }`,
+    main + 'fn f(a: TcpStream, b: Source<ReadEvent>, c: Task<Endpoint>, d: Datagram) -> OpenMode { Read }', main + 'fn f() -> Never { exit(1) }',
+    main + 'fn f() -> Never<Int> { 1 }', main + 'fn f(a: Never) -> Unit {}', main + 'fn f(a: Int<Int>) -> Unit {}', main + 'fn f(a: List) -> Unit {}', main + 'fn f(a: List<Int, Int>) -> Unit {}',
+    main + 'fn f(a: Map<Nope>) -> Unit {}', main + 'fn f(a: Map<Nope, Int>) -> Unit {}', main + 'fn f(a: Nope<Int>) -> Unit {}', main + 'fn f(a: Source<Int>) -> Unit {}', main + 'fn f(a: Source<Option<Int>>) -> Unit {}',
+    main + 'enum E { A }\nfn f(a: Source<E>) -> Unit {}',
+    // keys
+    main + 'fn f(a: Set<List<Int>>) -> Unit {}', main + 'fn f(a: Map<TcpStream, Int>) -> Unit {}', main + 'fn f(a: Map<Map<Int, Int>, Int>) -> Unit {}', main + 'fn f(a: Set<Option<(Int, Endpoint)>>) -> Unit {}',
+    main + 'enum E { A; B(Option<E>) }\nrecord R { a: Int; e: E }\nfn f(a: Set<(Int, R)>) -> Unit {}', main + 'enum E { A; B(Option<E>) }\nfn f(a: Map<E, E>) -> Unit {}',
+    main + 'record R { a: List<Int> }\nfn f(a: Set<R>) -> Unit {}', main + `fn f(a: Set<${nested}>) -> Unit {}`,
+    // records and enums, and the order their types are numbered in
+    main + 'record R { a: Int; a: Int }', main + 'record R { a: B }\nrecord B { c: C; d: D }\nenum C { X }\nrecord D { c: C }', main + 'enum E {}', main + 'enum E { a }', main + 'enum E { A; A }', main + 'enum E { A = 1 }',
+    main + 'enum E { A(Nope) = 1 }', main + 'enum E { A(Nope); B; B }', main + 'enum E { A((Int, Bytes), List<E>); B }',
+    main + 'record A { b: Option<B> }\nrecord B { a: List<A>; c: C }\nenum C { X(Map<Int, B>); Y(D) }\nrecord D { a: Int }\nfn f(x: List<C>, y: D) -> Option<A> { None }', main + pairs,
+    // wire
+    main + '@wire enum E { A }', main + '@wire enum E { A = 1; B }', main + '@wire enum E { A = 1; B = 0x1 }', main + '@wire enum E { A = 4294967295; B = 0xffff_fffe }', main + '@wire enum E { A = 4294967296 }',
+    main + '@wire enum E { A = 9223372036854775808 }', main + '@wire enum E { A = 0x7fffffffffffffff }', main + '@wire enum E { A = 0x8000000000000000 }', main + '@wire enum E { A = 0x1_0000_0000_0000_0000 }', main + '@wire enum E { A = 007; B = 7 }',
+    main + 'record A { a: Int }\n@wire record B { a: A }', main + '@wire record B { a: Map<Int, Int> }', main + '@wire record B { a: Timer }', main + '@wire record B { a: Option<(Int, List<B>)>; c: Result<C, ()> }\n@wire enum C { X(B) = 3 }',
+    // types that can and cannot be built
+    main + 'record A { a: A }', main + 'enum E { A(E); B(E, Int) }', main + 'enum E { A(E); B }', main + 'record A { b: B }\nrecord B { c: C }\nrecord C { b: B }', main + 'record A { a: Result<A, Int> }', main + 'record A { a: Result<A, A> }',
+    main + 'record A { a: (Int, A) }', 'fn f(b: B) -> Unit {}\n' + main + 'record A { a: A }\nrecord B { b: B }', main + 'record A { b: B; c: C }\nrecord B { a: A }\nrecord C { c: C }', main + 'record A { a: List<A>; b: Option<A>; c: Map<Int, A> }',
+    // newtypes and their predicates
+    main + ok + 'newtype N(String) where ok', main + ok + '@wire newtype N(String) where ok\nfn f(a: Set<N>) -> N { f(a) }', main + ok + 'newtype N(Int) where ok', main + ok + 'newtype N(String<Int>) where ok', main + ok + 'newtype N((Int, Int)) where ok',
+    main + 'newtype N(String) where nope', main + 'newtype N(String) where main', main + 'newtype N(String) where f\nfn f(s: Bytes) -> Bool { true }', main + 'newtype N(String) where f\nfn f(s: String) -> Int { 1 }',
+    main + 'newtype N(String) where f\nfn f(s: String) -> Never { exit(1) }', main + 'newtype N(String) where f\ntask f(s: String) -> Bool { true }', main + 'newtype N(String) where f\nfn f(s: String) -> Bool { f(s) }',
+    main + 'newtype N(String) where f\nfn f(s: String) -> Bool { g(s) }\nfn g(s: String) -> Bool { "\\(h(s))".is_empty() }\nfn h(s: String) -> Bool { let x = [(1, [g(s)])]; true }',
+    main + 'newtype N(String) where f\nfn f(s: String) -> Bool { if s == "" { t(s) } else { true } }\ntask t(s: String) -> Bool { true }',
+    main + 'newtype N(String) where f\nfn f(s: String) -> Bool { for b in a(b(s)) { c(d(s)) }; match e(s) { x => return !g(s) } }\n' + 'abcdeg'.split('').map((x) => `fn ${x}(s: String) -> Bool { true }\n`).join('') + 'fn unused(s: String) -> Bool { true }',
+    main + 'newtype N(String) where f\nfn f(s: String) -> Bool { a(s) && b(s) }\nfn a(s: String) -> Bool { b(s) }\nfn b(s: String) -> Bool { true }',
+  ];
+  for (const source of sources) sameTypes(source, JSON.stringify(source));
 });

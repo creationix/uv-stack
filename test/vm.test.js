@@ -847,6 +847,23 @@ task main() -> Unit {
 }`), ['DivideByZero']);
 });
 
+test('a name that JavaScript objects inherit is a name like any other', () => {
+  const main = 'task main() -> Unit {}\n';
+  compile(`${main}record toString { constructor: Int }\nfn valueOf(a: toString) -> Int { a.constructor }\nfn f(a: toString) -> Int { valueOf(a) }`);
+  assert.throws(() => compile(`${main}fn f(a: constructor) -> Unit {}`), /2:9: unknown type constructor$/);
+  assert.throws(() => compile(`${main}fn f() -> Unit { toString() }`), /unknown function toString$/);
+  assert.throws(() => compile(`${main}fn f() -> Unit { constructor.x() }`), /unknown name constructor$/);
+});
+
+test('a predicate is checked once for each function it can reach', { timeout: 10000 }, () => {
+  // Each step is called along two paths, so there are 2^60 paths to the last.
+  const steps = Array.from({ length: 60 }, (_, i) => `
+fn a${i}(s: String) -> Bool { b${i}(s) && c${i}(s) }
+fn b${i}(s: String) -> Bool { a${i + 1}(s) }
+fn c${i}(s: String) -> Bool { a${i + 1}(s) }`);
+  compile(`task main() -> Unit {}\nnewtype N(String) where a0${steps.join('')}\nfn a60(s: String) -> Bool { true }`);
+});
+
 test('static errors', () => {
   const rejects = (src, pattern) => assert.throws(() => compile(src), (e) => e instanceof CompileError && pattern.test(e.message), String(pattern));
   const main = (body) => `task main() -> Unit {\n${body}\n}`;

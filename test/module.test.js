@@ -2,8 +2,10 @@
 import test from 'node:test';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { assemble, disassemble, encodeModule, decodeModule, compile, FormatError } from '../src/index.js';
-import { hex, runSource, check as checkBytes, VerifyError, LoadError } from './helpers.js';
+import { hex, runSource, tempFile, check as checkBytes, VerifyError, LoadError } from './helpers.js';
 
 const MINIMAL = hex(`55 56 53 42 00 04  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00
   04 06 01 00 01 00 00 00  05 06 01 02 00 42 00 00  06 01 00`);
@@ -543,4 +545,12 @@ test('every example verifies and survives an assembly round trip', async () => {
     checkBytes(bytes);
     assert.deepEqual(encodeModule(assemble(disassemble(decodeModule(bytes)))), bytes, name);
   }
+});
+
+test('the command line refuses a source that is not UTF-8', () => {
+  const cli = fileURLToPath(new URL('../bin/uvstack.js', import.meta.url));
+  const main = 'task main() -> Unit { print("caf\u00e9") }';
+  const run = (encoding, ext) => spawnSync(process.execPath, [cli, 'dis', tempFile(Buffer.from(main, encoding), ext)], { encoding: 'utf8' });
+  assert.equal(run('utf8', 'uvs').status, 0);
+  for (const ext of ['uvs', 'uva']) assert.match(run('latin1', ext).stderr, /^uvstack: .*: not UTF-8\n$/);
 });

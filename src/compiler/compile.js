@@ -10,9 +10,10 @@ import { shareSlots } from './liveness.js';
 const { Unit, Bool, Byte, Int, Str, Bytes, Never } = T;
 const INT_MIN = -(2n ** 63n), INT_MAX = 2n ** 63n - 1n;
 const DECODE_ERROR = STD_TYPES.get('core.DecodeError');
-const PRIM_NAMES = { Unit, Bool, Byte, Int, String: Str, Bytes };
-const NAMESPACES = { tcp: 'tcp', udp: 'udp', timer: 'timer', endpoint: 'endpoint', fs: 'fs', process: 'process', stream: 'stream', handle: 'handle', source: 'source', byte: 'core.byte' };
-const BUILTIN_FNS = { print: 'core.print', log: 'core.log', args: 'core.args', exit: 'core.exit', eprint: 'core.eprint', program_name: 'core.program_name' };
+// Looked up by names from a source: with no prototype, `toString` is not in one.
+const PRIM_NAMES = { __proto__: null, Unit, Bool, Byte, Int, String: Str, Bytes };
+const NAMESPACES = { __proto__: null, tcp: 'tcp', udp: 'udp', timer: 'timer', endpoint: 'endpoint', fs: 'fs', process: 'process', stream: 'stream', handle: 'handle', source: 'source', byte: 'core.byte' };
+const BUILTIN_FNS = { __proto__: null, print: 'core.print', log: 'core.log', args: 'core.args', exit: 'core.exit', eprint: 'core.eprint', program_name: 'core.program_name' };
 const HANDLE_FAMILY = { 'uv.TcpStream': 'stream', 'uv.ReadStream': 'stream', 'uv.WriteStream': 'stream', 'uv.UdpSocket': 'udp', 'uv.Timer': 'timer', 'uv.Child': 'process', 'uv.File': 'fs', 'uv.Signal': 'signal' };
 /** Imports whose handle is a view of one that already has an owner. */
 const BORROWS = new Set(['io.stdin', 'io.stdout', 'io.stderr', 'fs.reader', 'fs.writer']);
@@ -98,7 +99,7 @@ class Builder {
 
 // ------------------------------------------------------------ compilation
 
-class Compiler {
+export class Compiler {
   constructor(decls, prefix, catalog) {
     this.decls = decls;
     this.prefix = prefix;
@@ -113,6 +114,16 @@ class Compiler {
   }
 
   run() {
+    this.declare();
+    const main = this.routines.get('main');
+    for (const r of this.routines.values()) this.b.mod.functions[r.index] = new FnGen(this, r).generate();
+    for (const ty of this.userTypes.values()) this.b.tid(ty); // validate declarations even when unused
+    this.b.mod.entry = main.index;
+    return this.b.mod;
+  }
+
+  /** Resolve and check every declaration, up to the routines' bodies. */
+  declare() {
     for (const d of this.decls) {
       const space = d.k === 'routine' ? this.routines : this.typeDecls;
       if (space.has(d.name)) fail(`${d.name} is declared more than once`, d);
@@ -135,13 +146,6 @@ class Compiler {
 
     const main = this.routines.get('main');
     if (!main || !main.task || main.params.length || main.ret !== Unit) fail('a module must define exactly one `task main() -> Unit`');
-    for (const r of this.routines.values()) {
-      const fn = new FnGen(this, r).generate();
-      this.b.mod.functions[r.index] = fn;
-    }
-    for (const ty of this.userTypes.values()) this.b.tid(ty); // validate declarations even when unused
-    this.b.mod.entry = main.index;
-    return this.b.mod;
   }
 
   /** Functions reachable from a newtype predicate are compiled in pure mode. */
@@ -156,6 +160,7 @@ class Compiler {
     const visit = (name, trail) => {
       const r = this.routines.get(name);
       if (trail.includes(name)) fail(`validator function ${name} is recursive`, r.decl);
+      if (r.mode === 2) return; // visited already, with everything it calls
       if (r.task) fail(`validator code cannot use task ${name}`, r.decl);
       r.mode = 2;
       for (const callee of calls(r.decl.body, new Set())) visit(callee, [...trail, name]);
