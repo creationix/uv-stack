@@ -92,6 +92,8 @@ pub const NativeOp = enum {
     list_append,
     map_keys,
     map_values,
+    map_len,
+    set_contains,
     byte_from,
     int_low_byte,
     bytes_from_list,

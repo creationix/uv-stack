@@ -20,7 +20,10 @@ class Parser {
   expect(v, t = 'op') {
     if (!this.eat(v, t)) this.err(`expected "${v}" but found ${this.describe()}`);
   }
-  describe() { const k = this.tok; return k.t === 'eof' ? 'end of input' : k.t === 'nl' ? 'a newline' : `"${k.t === 'str' ? 'string' : k.v}"`; }
+  describe() {
+    const NAMES = { eof: 'end of input', nl: 'a newline', str: 'a string', bytes: 'a byte string', int: 'a number' };
+    return NAMES[this.tok.t] ?? `"${this.tok.v}"`;
+  }
   ident(what = 'an identifier') {
     if (this.tok.t !== 'id') this.err(`expected ${what} but found ${this.describe()}`);
     return this.toks[this.i++].v;
