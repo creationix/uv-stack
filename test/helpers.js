@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { after } from 'node:test';
 import { compile, encodeModule, assemble } from '../src/index.js';
 
-export const VM_PATH = process.env.UVSTACK_VM_BIN ?? fileURLToPath(new URL('../native/zig-out/bin/uvstack-vm', import.meta.url));
+// Absolute, since some tests run it from another directory.
+export const VM_PATH = path.resolve(process.env.UVSTACK_VM_BIN ?? fileURLToPath(new URL('../native/zig-out/bin/uvstack-vm', import.meta.url)));
 if (!fs.existsSync(VM_PATH)) throw new Error(`${VM_PATH} is missing; run "npm run build:native" first`);
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-test-'));
