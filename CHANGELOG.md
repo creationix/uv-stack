@@ -28,6 +28,14 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
   The codec's limit of 64 levels is what bounds such a value, here at 32 nodes, so a long sequence belongs in a `List`.
 - `xs.append(x)` returns a new list with `x` at the end, leaving `xs` as it was. It copies the list.
+- An `Int` can become a `Byte`, and a list of bytes can become `Bytes`. `Byte.from(n)` is an `Option<Byte>`, `None` outside 0 to 255, like a newtype's `from`. `n.low_byte()` keeps the low eight bits and never fails, for an encoder that means to drop the rest: `(-1).low_byte()` is 255. `Bytes.from_list(xs)` is the inverse of `b.to_list()`. Before, a program could read a byte as a number but not make one.
+
+  ```uvs
+  fn leb128(n: Int) -> Bytes {
+    if n < 128 { return Bytes.from_list([n.low_byte()]) }
+    Bytes.concat([Bytes.from_list([(n % 128 + 128).low_byte()]), leb128(n / 128)])
+  }
+  ```
 - `m.keys()` and `m.values()` on a `Map` return its keys and its values as lists, in the order the keys were first set. Before, a program could look a key up but not walk a map. A `Map<Int, T>` filled in order also builds a long list in time in proportion to its length, where `append` takes the square:
 
   ```uvs
