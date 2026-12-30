@@ -9,6 +9,7 @@ import { parse } from '../src/compiler/parser.js';
 import { Compiler, FnGen } from '../src/compiler/compile.js';
 import { show } from '../src/types.js';
 import { CATALOG } from '../src/std.js';
+import { compile, decodeModule, encodeModule } from '../src/index.js';
 import { build, tempFile, vmSync } from './helpers.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -160,6 +161,16 @@ const sameTypes = (source, message) => assert.deepEqual(inUvs('types', source), 
 
 const sameCode = (source, message) => assert.deepEqual(inUvs('code', source), orError(() => codeLines(parse(source))), message);
 
+/** Both compilers make the same module, byte for byte. */
+function sameModule(source, message) {
+  const out = tempFile('');
+  const r = vmSync([compiler, 'build', tempFile(source, 'uvs'), out]);
+  const [ours, theirs] = [orError(() => encodeModule(compile(source))), r.status === 0 ? fs.readFileSync(out) : r.stderr.trimEnd()];
+  if (typeof ours === 'string' || typeof theirs === 'string') return assert.deepEqual(theirs, ours, message);
+  if (!theirs.equals(ours)) assert.deepEqual(decodeModule(new Uint8Array(theirs)), decodeModule(ours), message); // says where they differ
+  assert.ok(theirs.equals(ours), message);
+}
+
 const programs = ['bench', 'compiler', 'examples'].flatMap((dir) =>
   fs.readdirSync(path.join(root, dir), { recursive: true }).filter((f) => f.endsWith('.uvs')).map((f) => path.join(dir, f)));
 
@@ -171,6 +182,7 @@ test('both compilers read every program in the repository alike, their own inclu
     sameTree(source, file);
     sameTypes(source, file);
     sameCode(source, file);
+    sameModule(source, file);
   }
 });
 
@@ -353,6 +365,10 @@ task main() -> Unit {}
     `${decls}fn f() -> Option<Int> { defer unit(1); let v = (1, { defer unit(2); Int.parse("1")? }); Some(2) }`, `${decls}task f() -> Never { defer unit(1); loop { quiet() } }`, `${decls}task f() -> Never { defer unit(1); stop() }`,
     // where an instruction and the one before it look like no code at all, but unwind or are reached differently
     task('unit(1); defer stop(); ()'), task('unit(1); defer stop(); let u = (); quiet()'), fn('unit(1); loop { let u = (); break }'), fn('unit(1); for _ in xs { () }; ()'), fn('if a == 1 { unit(1) }; ()'),
+    // a jump to the next instruction, with another label right after it
+    fn('for x in xs { if x == 1 { continue } }'), fn('for x in xs { if a == 1 { if x == 1 { continue } } }'), fn('loop { if a == 1 { break } }'),
+    // cleanup ranges that lose all their instructions, or keep two apart
+    task('defer stop(); let v = 1; defer stop()'), task('unit(2); unit(5); defer stop(); let mut v = a; defer stop(); defer unit(v)'),
     // handles that are used, but not closed or handed on
     task('let t = timer.start(0, 1); t.again()'), task('let t = timer.start(0, 1); t.again(); let u = [t]'), task('let t = timer.start(0, 1); t.again(); wait { t.Tick => {} }'), task('let t = timer.start(0, 1); t.nope()'), task('let t = timer.start(0, 1); timer.again(t)'),
     // overloads that take different types
@@ -365,5 +381,22 @@ task main() -> Unit {}
     // declared types that a body is first to use
     `${decls}record A1 { b: Option<A2> }\nrecord A2 { a: List<A1> }\nfn f() -> Unit { let v = [A2(a = [])]; let w = (A1(b = None), v) }`, `${decls}enum Q { A }\nfn f() -> Unit { let v = A }`,
   ];
-  for (const source of sources) sameCode(source, source.slice(source.startsWith(decls) ? decls.length : 0));
+  for (const source of sources) {
+    const message = source.slice(source.startsWith(decls) ? decls.length : 0);
+    sameCode(source, message);
+    if (typeof orError(() => compile(source)) !== 'string') sameModule(source, message); // else it is the error just compared
+  }
+});
+
+test('the compiler compiles itself, and that copy does it again', () => {
+  const [second, third] = [tempFile(''), tempFile('')];
+  for (const [by, out] of [[compiler, second], [second, third]]) {
+    const r = vmSync([by, 'build', SELF, out]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(fs.readFileSync(out).equals(fs.readFileSync(compiler)));
+  }
+  const hello = tempFile('');
+  const r = vmSync([third, 'build', tempFile('task main() -> Unit { for n in [1, 2] { print("hello \\(n)") } }', 'uvs'), hello]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(vmSync([hello]).stdout, 'hello 1\nhello 2\n');
 });

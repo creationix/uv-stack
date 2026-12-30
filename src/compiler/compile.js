@@ -420,9 +420,10 @@ export class FnGen {
   jmp(L) { if (!this.dead) { this.emit(['JMP', this.ref(L)]); this.dead = true; } }
   jfalse(L) { if (!this.dead) { this.st.pop(); this.emit(['JFALSE', this.ref(L)]); } }
   place(L) {
-    // Peephole: a jump to the very next instruction is no code at all.
+    // Peephole: a jump to the very next instruction is no code at all. It stays where
+    // another label is placed right after it, which would then be one instruction off.
     const last = this.code[this.code.length - 1];
-    if (last && last[0] === 'JMP' && last[1] === L) {
+    if (last && last[0] === 'JMP' && last[1] === L && this.labelAt !== this.code.length) {
       this.code.pop();
       L.refs--;
       this.dead = false;
