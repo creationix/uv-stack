@@ -384,12 +384,36 @@ task main() -> Unit {
     i = i + 1
   }
   print("a list of \\(list.len())")
-}`, { env: { UVSTACK_GC_TRACE: '1' }, limit: process.platform === 'linux' ? 'ulimit -v 524288;' : '' });
+}`, { env: { UVSTACK_GC_TRACE: '1', UVSTACK_GC_STRESS: '0' }, limit: process.platform === 'linux' ? 'ulimit -v 524288;' : '' });
   assert.equal(r.stdout, 'a list of 20001\n', r.stderr);
   const collections = r.stderr.split('\n').filter((line) => line.startsWith('gc: live '));
   assert.ok(collections.length >= 50, `${collections.length} collections`);
   const live = Math.max(...collections.map((line) => Number(line.match(/, (\d+)KB/)[1])));
   assert.ok(live < 4096, `a collection found ${live} KB in use`);
+});
+
+test('what a growing map takes makes a collection due', { skip: process.platform === 'win32', timeout: 60000 }, () => {
+  // Each pass drops a map and a set of 1000 entries. All but a few hundred
+  // bytes of that is in the entries, which the collector used not to count.
+  const r = runShell(`
+task main() -> Unit {
+  let mut i = 0
+  loop {
+    if i == 1000 { break }
+    let list = Map<Int, Int>.new()
+    let set = Set<Int>.new()
+    loop {
+      if list.len() == 1000 { break }
+      set.insert(list.len() * i)
+      list.set(list.len(), i)
+    }
+    i = i + 1
+  }
+  print("done")
+}`, { env: { UVSTACK_GC_TRACE: '1', UVSTACK_GC_STRESS: '0' }, limit: process.platform === 'linux' ? 'ulimit -v 524288;' : '' });
+  assert.equal(r.stdout, 'done\n', r.stderr);
+  const collections = r.stderr.split('\n').filter((line) => line.startsWith('gc: live '));
+  assert.ok(collections.length >= 10, `${collections.length} collections`);
 });
 
 test('a local the body will not read again does not keep its handle open', () => {

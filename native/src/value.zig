@@ -7,7 +7,8 @@
 //!   Blob     String and Bytes
 //!   Array    records, tuples and lists
 //!   Variant  enum, Option and Result values: a case ordinal and that case's fields
-//!   MapObj   Map and Set (insertion ordered, keyed by canonical bytes)
+//!   MapObj   Map and Set (insertion ordered, keyed by canonical bytes, or an
+//!            array of values while a map's keys are 0, 1, 2 and so on)
 //!   Source   plain sources, tasks and handles (see vm.zig)
 const std = @import("std");
 const util = @import("util.zig");
@@ -64,7 +65,49 @@ pub const Variant = struct {
     }
 };
 pub const Entry = struct { key: Value, val: Value };
-pub const MapObj = struct { obj: Obj, key_ref: bool, val_ref: bool, entries: std.StringArrayHashMapUnmanaged(Entry) = .empty };
+pub const MapObj = struct {
+    obj: Obj,
+    key_ref: bool,
+    val_ref: bool,
+    /// Empty while `list` is in use.
+    entries: std.StringArrayHashMapUnmanaged(Entry) = .empty,
+    /// The values of a map whose keys are the Ints 0, 1, 2 and so on, first
+    /// set in that order: how a program builds a list. Any other key moves
+    /// them all to `entries`.
+    list: util.Vec(Value) = .{},
+
+    /// About what an entry takes, with its key, hash and spare room, and
+    /// what a value in `list` does.
+    pub const entry_cost = 96;
+    pub const listed_cost = 16;
+
+    pub fn count(m: *const MapObj) usize {
+        return m.list.len() + m.entries.count();
+    }
+    pub fn size(m: *const MapObj) usize {
+        return @sizeOf(MapObj) + m.entries.count() * entry_cost + m.list.len() * listed_cost;
+    }
+    /// Where `list` holds the value of `key`, if it does.
+    pub fn listed(m: *const MapObj, key: i64) ?usize {
+        return if (key >= 0 and key < m.list.len()) @intCast(key) else null;
+    }
+    /// Add the value of the next key, growing as `entries` does: 1, 2, 4, 8, then by more at once.
+    pub fn append(m: *MapObj, v: Value) void {
+        const n = m.list.len();
+        if (n < 8) m.list.list.ensureTotalCapacityPrecise(util.gpa, std.math.ceilPowerOfTwoAssert(usize, n + 1)) catch util.oom();
+        m.list.push(v);
+    }
+    /// Move the values of `list` to `entries`, in the same order.
+    pub fn unlist(m: *MapObj) void {
+        m.entries.ensureTotalCapacity(util.gpa, m.list.len()) catch util.oom();
+        for (m.list.slice(), 0..) |v, i| {
+            const k: i64 = @intCast(i);
+            m.entries.putAssumeCapacityNoClobber(util.dupe(u8, std.mem.asBytes(&k)), .{ .key = .{ .int = k }, .val = v });
+        }
+        m.list.deinit();
+        m.list = .{};
+    }
+};
 
 /// Does item `i` of an aggregate with this mask hold a reference?
 pub fn refAt(mask: u64, i: usize) bool {
@@ -140,13 +183,17 @@ pub const Heap = struct {
     const chunk_size = 64 * 1024;
     const FreeCell = struct { next: ?*FreeCell };
 
-    fn alloc(h: *Heap, size: usize) [*]align(granule) u8 {
+    /// Count memory that the program has asked for, here or for a map that grew.
+    pub fn grew(h: *Heap, size: usize) void {
         h.recent += size;
         // A turn that has allocated its share stops after this instruction,
         // so the collector steps before the program allocates more.
         if (h.recent > h.pause_at) if (h.fuel) |fuel| {
             fuel.* = 1;
         };
+    }
+    fn alloc(h: *Heap, size: usize) [*]align(granule) u8 {
+        h.grew(size);
         if (size > small_max or !h.pooled) return @alignCast(@as([*]u8, @ptrCast(std.c.malloc(size) orelse util.oom())));
         const class = (size + granule - 1) / granule;
         if (h.free_lists[class]) |cell| {

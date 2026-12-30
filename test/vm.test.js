@@ -487,6 +487,50 @@ task main() -> Unit {
   assert.deepEqual(out, ['seen 500, last value 199']);
 });
 
+test('the collector keeps up with a list in a map that shrinks while it marks', async () => {
+  // Each turn takes ten values off the end of a map while a collection is
+  // under way. Every value must survive until then, and so must those of a
+  // map small enough to be marked at once, which outlives many collections.
+  const out = await runSource(`
+fn same(m: Map<Int, String>, i: Int, round: Int) -> Bool { m.get(i) == Some("value \\(round).\\(i)") }
+task turn() -> Unit {
+  let t = timer.start(0, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+}
+task main() -> Unit {
+  let small = Map<Int, String>.new()
+  for i in [0, 1, 2] { small.set(i, "value 0.\\(i)") }
+  let m = Map<Int, String>.new()
+  let mut round = 0
+  let mut good = 0
+  loop {
+    if round == 100 { break }
+    loop {
+      if m.len() == 200 { break }
+      m.set(m.len(), "value \\(round).\\(m.len())")
+    }
+    loop {
+      turn()
+      if m.len() == 0 { break }
+      let waste = Map<Int, String>.new() // it would take the place of what was freed too soon
+      for i in [0, 1, 2] { waste.set(i, "waste 0.\\(i)") }
+      let mut k = 0
+      loop {
+        if k == 10 { break }
+        if same(m, m.len() - 1, round) { good = good + 1 }
+        m.remove(m.len() - 1)
+        k = k + 1
+      }
+    }
+    for i in [0, 1, 2] { if !same(small, i, 0) { print("lost \\(i) of the small map") } }
+    round = round + 1
+  }
+  print("\\(good) good")
+}`, { env: { UVSTACK_GC_STRESS: '1' } });
+  assert.deepEqual(out, ['20000 good']);
+});
+
 test('a record or an enum may contain itself', async () => {
   // Directly, through a list or an option, and through each other. The
   // collector's stress mode checks every edge of the trees as they are built.
@@ -857,6 +901,51 @@ test('a loop that always breaks goes on after it', async () => {
   const main = 'task main() -> Unit {}\n';
   assert.throws(() => compile(`${main}fn f() -> Int { loop { break } }`), /2:15: function body has type Unit, expected Int$/);
   assert.throws(() => compile(`${main}fn f() -> Never { loop { break } }`), /its body can complete$/);
+});
+
+test('a map keeps its order and values whether or not its keys are 0, 1, 2 and so on', async () => {
+  // Sets and removals picked at random, mostly of the next key or the last
+  // one, against a JavaScript Map. The VM keeps the values of a map in a plain
+  // list until a key breaks the sequence.
+  let seed = 7;
+  const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  const lines = [], expected = [];
+  for (let round = 0; round < 24; round++) {
+    const model = new Map();
+    lines.push(`  let m${round} = Map<Int, String>.new()`);
+    const strays = round % 3 === 0 ? 0 : 6; // of 20 steps
+    for (let step = 0; step < 20; step++) {
+      const stray = random(20) < strays, n = model.size;
+      const key = stray ? random(n + 3) - 1 : n;
+      if (random(4) > 0 || n === 0) {
+        model.set(key, `${key}.${step}`);
+        lines.push(`  m${round}.set(${key}, "${key}.\\(${step})")`); // made as it runs, so it can be collected
+      } else {
+        const gone = stray ? key : n - 1;
+        model.delete(gone);
+        lines.push(`  m${round}.remove(${gone})`);
+      }
+      const probe = random(n + 2) - 1;
+      lines.push(`  show(m${round}, ${probe})`);
+      expected.push(`${model.size} [${[...model].map(([k, v]) => `${k}=${v}`).join(' ')}] ${[...model.values()].join(' ')} ${model.get(probe) ?? 'none'}`);
+    }
+  }
+  const source = `task show(m: Map<Int, String>, probe: Int) -> Unit {
+  let mut pairs = ""
+  for k in m.keys() {
+    let v = match m.get(k) { Some(v) => v; None => "missing" }
+    pairs = if pairs.is_empty() { "\\(k)=\\(v)" } else { "\\(pairs) \\(k)=\\(v)" }
+  }
+  let mut values = ""
+  for v in m.values() { values = if values.is_empty() { v } else { "\\(values) \\(v)" } }
+  let at = match m.get(probe) { Some(v) => v; None => "none" }
+  print("\\(m.len()) [\\(pairs)] \\(values) \\(at)")
+}
+task main() -> Unit {
+${lines.join('\n')}
+}`;
+  assert.deepEqual(await runSource(source), expected);
+  assert.deepEqual((await runSource(source, { env: { UVSTACK_GC_STRESS: '1' } })), expected);
 });
 
 test('continue can be the last thing in a loop', async () => {

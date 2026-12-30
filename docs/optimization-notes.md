@@ -46,6 +46,15 @@ What changed:
   fails: a payload is either made as it is posted, so already marked, or a finished task's result,
   and a task that ran is traced again. That barrier stays for payloads that may come later. The
   barriers on a handle's close, its final read result and pins were not tried this way.
+* **Lists in maps, and counting what maps take.** The compiler written in UVStack used 460 MB to compile
+  itself, of which 12 MB was in use. Growing a map was not counted as allocation, and whatever was allocated
+  while a collection marked was taken for memory in use, which raised the threshold for the next one, and so
+  on. Counting both properly fixed that, but meant far more collections and took about half as long again,
+  until the threshold went from one to three times what is in use, with a limit on the extra: 127 MB, and a
+  little faster than before. Three quarters of the map entries were in maps with the keys 0, 1, 2 and so on,
+  used to build lists: those are now an array of values, with no keys, hashes or index. A sweep that fetched
+  the next object ahead of time made no difference and was dropped. About half of what is left goes to
+  marking and sweeping.
 * **Shared payload-free variants.** `None` and plain enum cases with small tags are one pinned object
   each instead of an allocation per use.
 * **No allocation on map and set lookups.** Keys are serialized into a scratch buffer and copied only on
