@@ -25,7 +25,7 @@ at the UVSB binary module format:
 | Layer | Where | What it does |
 |---|---|---|
 | Source compiler | `src/compiler/` | Lexer, parser, type and effect checking, lowering to typed stack code, peephole pass |
-| Compiler in UVStack | `compiler/uvstack.uvs` | The same compiler in its own language. So far, the lexer and parser |
+| Compiler in UVStack | `compiler/uvstack.uvs` | The same compiler in its own language. So far, the lexer, the parser, and the checks on declarations |
 | Assembler | `src/asm.js` | Text assembly with labels and named wait tables, plus a disassembler |
 | Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.3 writer and reader |
 | Verifier and linker | `native/src/verify.zig`, `catalog.zig` | Declaration checks, import linking, forward-worklist body verification |

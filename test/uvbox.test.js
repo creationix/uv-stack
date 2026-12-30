@@ -23,7 +23,8 @@ fs.writeFileSync(box, await pack({ runtime, modules, multicall: true }), { mode:
 /** Run a command with a 10 s ceiling, so a regression fails instead of hanging. */
 function exec(file, args, { input, cwd } = {}) {
   const r = spawnSync(file, args, { input, cwd, timeout: 10_000, maxBuffer: 64 << 20 });
-  if (r.error) throw r.error;
+  // `head` may stop before it has read all of its input.
+  if (r.error && r.error.code !== 'EPIPE') throw r.error;
   return { status: r.status, stdout: r.stdout, stderr: r.stderr.toString() };
 }
 /** An applet run both ways must give the same bytes and status. */
@@ -266,9 +267,13 @@ test('nc: a transfer both ways, half-close, peer close with input open, errors',
   closer.close();
 
   // Listening mode, fed by our own client.
-  const listening = launch(['nc', '-l', '47391']);
+  const probe = net.createServer(); // finds a port that is free
+  await new Promise((res) => probe.listen(0, '127.0.0.1', res));
+  const free = String(probe.address().port);
+  await new Promise((res) => probe.close(res));
+  const listening = launch(['nc', '-l', free]);
   await sleep(300);
-  const client = await launch(['nc', '127.0.0.1', '47391'], { input: 'over the wire' }).done;
+  const client = await launch(['nc', '127.0.0.1', free], { input: 'over the wire' }).done;
   assert.equal(client.status, 0);
   listening.child.stdin.end();
   assert.equal((await listening.done).stdout, 'over the wire');

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // uvstack: compile, assemble and inspect UVStack programs, and run them on the
 // native VM (native/zig-out/bin/uvstack-vm, or the binary named by UVSTACK_VM_BIN).
+import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,10 +29,17 @@ run, build and check use the native VM: build it with "npm run build:native".`;
 
 const VM = process.env.UVSTACK_VM_BIN ?? fileURLToPath(new URL('../native/zig-out/bin/uvstack-vm', import.meta.url));
 
+/** Read a source file, which must be UTF-8. */
+function readText(file) {
+  const bytes = fs.readFileSync(file);
+  if (!isUtf8(bytes)) throw new Error(`${file}: not UTF-8`);
+  return bytes.toString('utf8');
+}
+
 /** Load any supported input as module bytes. */
 function load(file) {
-  if (file.endsWith('.uvs')) return encodeModule(compile(fs.readFileSync(file, 'utf8')));
-  if (file.endsWith('.uva')) return encodeModule(assemble(fs.readFileSync(file, 'utf8')));
+  if (file.endsWith('.uvs')) return encodeModule(compile(readText(file)));
+  if (file.endsWith('.uva')) return encodeModule(assemble(readText(file)));
   return new Uint8Array(fs.readFileSync(file));
 }
 

@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { CATALOG, CATALOG_LINES, HANDLE_EVENTS, STD_TYPES } from '../src/std.js';
 import * as T from '../src/types.js';
 
-test('src/catalog-data.js is generated from native/src/catalog.txt', () => {
+test('both copies of the catalog are generated from native/src/catalog.txt', () => {
   execFileSync(process.execPath, [new URL('../scripts/gen-catalog.mjs', import.meta.url).pathname, '--check']);
 });
 
