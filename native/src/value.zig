@@ -122,6 +122,10 @@ pub const Heap = struct {
     color: enum { white, gray, black } = .white,
     /// Bytes allocated since the last collection.
     recent: usize = 0,
+    /// Where `recent` ends the running task's slice, and the turn with it.
+    pause_at: usize = std.math.maxInt(usize),
+    /// The instructions left to the task that is running, if one is.
+    fuel: ?*u64 = null,
     live: usize = 0,
     /// Shared, permanently pinned values for field-free cases with small tags (None, plain enum cases).
     nullary: [8]?*Variant = @splat(null),
@@ -138,6 +142,11 @@ pub const Heap = struct {
 
     fn alloc(h: *Heap, size: usize) [*]align(granule) u8 {
         h.recent += size;
+        // A turn that has allocated its share stops after this instruction,
+        // so the collector steps before the program allocates more.
+        if (h.recent > h.pause_at) if (h.fuel) |fuel| {
+            fuel.* = 1;
+        };
         if (size > small_max or !h.pooled) return @alignCast(@as([*]u8, @ptrCast(std.c.malloc(size) orelse util.oom())));
         const class = (size + granule - 1) / granule;
         if (h.free_lists[class]) |cell| {
