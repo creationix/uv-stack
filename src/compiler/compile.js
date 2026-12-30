@@ -321,7 +321,7 @@ function useful(rows, q, tys) {
 
 // ------------------------------------------------------ function generator
 
-class FnGen {
+export class FnGen {
   constructor(c, routine) {
     this.c = c;
     this.b = c.b;
@@ -341,6 +341,14 @@ class FnGen {
   }
 
   generate() {
+    const { code, cleanups, masked, types, params, ...fn } = this.lower();
+    const opt = optimize(code, cleanups, masked);
+    const shared = shareSlots(opt.code, opt.cleanups, types, params);
+    return { ...fn, params: types.slice(0, params), locals: shared.types.slice(params), code: shared.code, cleanups: opt.cleanups, masked: opt.masked };
+  }
+
+  /** The function as generated, before any optimising pass: `types` are those of all its slots, parameters first. */
+  lower() {
     const { decl, params, ret, mode } = this.r;
     decl.params.forEach((p, i) => this.declare(p.name, params[i], false, p));
     const t = this.expr(decl.body, this.r.never ? undefined : ret);
@@ -352,10 +360,9 @@ class FnGen {
       else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2] = ins[2].map(at);
       else if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) arm[2] = at(arm[2]);
     }
-    const tids = this.locals.map((ty) => this.b.tid(ty));
-    const opt = optimize(this.code, ...this.tables());
-    const { code, types } = shareSlots(opt.code, opt.cleanups, tids, params.length);
-    return { name: decl.name, mode, params: tids.slice(0, params.length), result: this.b.tid(ret), locals: types.slice(params.length), code, cleanups: opt.cleanups, masked: opt.masked };
+    const types = this.locals.map((ty) => this.b.tid(ty));
+    const [cleanups, masked] = this.tables();
+    return { name: decl.name, mode, params: params.length, result: this.b.tid(ret), types, code: this.code, cleanups, masked };
   }
 
   /** Cleanup ranges and masked ranges, from the handler each instruction was emitted under. */
@@ -878,7 +885,7 @@ class FnGen {
     this.loops.pop();
     this.jmp(head);
     this.place(brk);
-    if (brk.refs === 0) { this.dead = true; return Never; }
+    if (this.dead) return Never; // no break leaves the loop
     this.op(['UNIT'], 1);
     return Unit;
   }
@@ -1208,8 +1215,9 @@ class FnGen {
       let args = n.args;
       if (ns === 'tcp' && name === 'listen' && args.length === 2) args = [...args, { name: null, value: { k: 'int', v: 128n, pos: n.pos } }];
       if (ns === 'udp' && name === 'bind' && args.length === 2) {
-        const parse = { k: 'call', pos: n.pos, args, callee: { k: 'member', pos: n.pos, name: 'parse', obj: { k: 'name', name: 'endpoint', targs: null, pos: n.pos } } };
-        args = [{ name: null, value: parse }];
+        // `udp.bind(host, port)` is `udp.bind(endpoint.parse(host, port))`.
+        const from = this.importCall('endpoint.parse', args, undefined, n);
+        return this.importCall('udp.bind', [], exp, n, from, defer);
       }
       return this.importCall(`${ns}.${name}`, args, exp, n, null, defer);
     }

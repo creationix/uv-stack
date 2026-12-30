@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { lex, CompileError } from '../src/compiler/lexer.js';
 import { parse } from '../src/compiler/parser.js';
-import { Compiler } from '../src/compiler/compile.js';
+import { Compiler, FnGen } from '../src/compiler/compile.js';
 import { show } from '../src/types.js';
 import { CATALOG } from '../src/std.js';
 import { build, tempFile, vmSync } from './helpers.js';
@@ -124,6 +124,11 @@ function typeLines(decls) {
     out.push(`${['fn', 'task', 'pure'][r.mode]} ${name}(${r.params.map(show)}) -> ${r.never ? '!' : show(r.ret)}`);
   }
   for (const ty of c.userTypes.values()) c.b.tid(ty);
+  return [...out, ...tableLines(c)];
+}
+
+/** The type table of the module a compiler has made. */
+function tableLines(c) {
   const line = (d) => {
     const head = `${d.key} ${!!d.flags}`;
     if (d.fields) return `record ${[head, ...d.fields.map((f) => `${f.name}:${f.type}`)].join(' ')}`;
@@ -131,10 +136,29 @@ function typeLines(decls) {
     if (d.args) return `${d.tag} ${d.args}`;
     return 'validator' in d ? `newtype ${head} ${d.validator}` : `opaque ${d.key}`;
   };
-  return [...out, ...c.b.mod.types.map((d, i) => `${i + 6} ${line(d)}`)];
+  return c.b.mod.types.map((d, i) => `${i + 6} ${line(d)}`);
+}
+
+/** The code the JS compiler generates, before its optimising passes. */
+function codeLines(decls) {
+  const c = new Compiler(decls, 'app', CATALOG);
+  c.declare();
+  const functions = [...c.routines.values()].map((r) => new FnGen(c, r).lower());
+  for (const ty of c.userTypes.values()) c.b.tid(ty);
+  const operand = (v) => (v instanceof Uint8Array ? `"${Buffer.from(v).toString('base64')}"` : typeof v === 'string' ? JSON.stringify(v) : `${v}`);
+  const text = ([op, ...rest]) => [op, ...(op === 'WAIT_EVENT' ? rest[0].map(([slot, kind, to]) => `${slot}.${kind}:${to}`) : rest.map(operand))].join(' ');
+  const out = functions.flatMap((f) => [
+    `function ${f.name} ${f.mode} ${f.params} ${f.result} ${f.types}`,
+    ...f.cleanups.map((range) => ` cleanup ${range.join(' ')}`), ...f.masked.map((range) => ` masked ${range.join(' ')}`),
+    ...f.code.map((ins, i) => ` ${i} ${text(ins)}`),
+  ]);
+  for (const m of c.b.mod.imports) out.push(`import ${m.kind === 1} ${m.key}(${m.params}) ${m.result} ${!!m.pure}`);
+  return [...out, ...tableLines(c)];
 }
 
 const sameTypes = (source, message) => assert.deepEqual(inUvs('types', source), orError(() => typeLines(parse(source))), message);
+
+const sameCode = (source, message) => assert.deepEqual(inUvs('code', source), orError(() => codeLines(parse(source))), message);
 
 const programs = ['bench', 'compiler', 'examples'].flatMap((dir) =>
   fs.readdirSync(path.join(root, dir), { recursive: true }).filter((f) => f.endsWith('.uvs')).map((f) => path.join(dir, f)));
@@ -146,6 +170,7 @@ test('both compilers read every program in the repository alike, their own inclu
     sameTokens(source, file);
     sameTree(source, file);
     sameTypes(source, file);
+    sameCode(source, file);
   }
 });
 
@@ -248,4 +273,97 @@ test('both compilers resolve and refuse the same declarations', () => {
     main + 'newtype N(String) where f\nfn f(s: String) -> Bool { a(s) && b(s) }\nfn a(s: String) -> Bool { b(s) }\nfn b(s: String) -> Bool { true }',
   ];
   for (const source of sources) sameTypes(source, JSON.stringify(source));
+});
+
+test('both compilers generate and refuse the same code', () => {
+  const decls = `
+record P { x: Int; y: String }
+record Empty {}
+@wire record W { a: Int }
+@wire enum M { A = 1; B(Int, String) = 2 }
+enum E { A; B(Int); C(E2, Bool, Byte) }
+enum E2 { X; Y(Int, Int) }
+enum T { A; Leaf(Int); Node(List<T>) }
+newtype N(String) where ok
+fn ok(s: String) -> Bool { s.bytes().len() > 0 && !helper(s) }
+fn helper(s: String) -> Bool { s == "x" || s.is_empty() }
+fn stop() -> Never { exit(3) }
+fn unit(a: Int) -> Unit {}
+task work(a: Int) -> Int { a + 1 }
+task quiet() -> Unit {}
+task main() -> Unit {}
+`;
+  const fn = (body, sig = '(a: Int, b: String, o: Option<Int>, xs: List<Int>, e: E) -> Unit') => `${decls}fn f${sig} {\n${body}\n}\n`;
+  const task = (body, sig = '(a: Int) -> Unit') => `${decls}task f${sig} {\n${body}\n}\n`;
+  const pure = (body) => `${decls}newtype V(String) where v\nfn v(s: String) -> Bool {\n${body}\n}\n`;
+  const sources = [
+    // literals, and numbers that do not fit
+    ...['9223372036854775807', '-9223372036854775808', '9223372036854775808', '-9223372036854775809', '0x7fffffffffffffff', '-0x8000000000000000', '0x8000000000000000', '-0x8000000000000001',
+      '0x1_0000_0000_0000_0000_0000', '000099999999999999999999', '-0', '- -5', '-(5)', '-a', '-b', '!true', '!a', '()', 'b"\\x00a"', '""', '"a\\(a)\\(true)\\("x")b"', '"\\(xs)"', '"\\(stop())"'].map((e) => fn(`let v = ${e}`)),
+    ...['0', '255', '256', '-1', '-0', '0xff', '0x100', '99999999999999999999', 'a', '"s"'].map((e) => fn(`let v: Byte = ${e}`)),
+    fn('let v: (Byte, Option<Byte>) = (1, Some(2)); let w: List<Byte> = [1, 2]; let x: (Byte, Int) = (1, 2, )'), fn('let v: (Byte, Int) = (1, 2); let w: Int = (1, 2)'), fn('let v = (1, None)'),
+    // names, bindings and assignment
+    ...['nope', 'Nope', 'A', 'X', 'E.A', 'E.Nope', 'E', 'P', 'Int', 'None', 'Some(1)', 'Some()', 'Ok(1)', 'Some(1, 2)', 'Leaf(1)', 'Leaf()', 'Leaf(x = 1)', 'Leaf("s")', 'Y(1, 2)', 'Read', 'Tick', 'Done', 'E<Int>.A', 'Option<Int>.None', 'Option<Int>.Some(1)', 'Option.None', 'Nope<Int>.x', 'Map<Int, Int>', 'A<Int>(1)',
+      'Result<Int, String>.Ok(1)', 'Result<Int, String>.Err(1)', 'a.x', 'P(x = 1, y = "s").y', 'P(x = 1, y = "s").z', 'P(x = 1)', 'P(y = 1, x = 2)', 'P(1, "s")', 'P(x = "s", y = 1)', 'Empty()', 'P.x', 'Int.x', 'a.b.c', 'toString', 'constructor.x()', 'nope.x', 'nope.x()'].map((e) => fn(`let v = ${e}`)),
+    fn('let v: E = A; let w: T = A; let x: Option<E> = Some(A)'), fn('let v: Option<Int> = Some("s")'), fn('let v: Option<Int> = None; let w: Result<Int, String> = Err("x")'), fn('let a = 1; let a = 2'), fn('let a = 1; { let a = "s"; let c = a }'), fn('let A = 1'), fn('let _ = 1; let _ = 2; _'),
+    fn('let v: String = 1'), fn('let v: Nope = 1'), fn('let v: Never = 1'), fn('let v: Set<List<Int>> = 1'), fn('let v: (Map<T, Int>, Nope) = 1'), fn('let v: Map<E, Set<E2>> = Map<E, Set<E2>>.new()'), fn('let v: Source<Int> = 1'),
+    fn('let (c, d) = (1, "s"); let mut (g, h) = (c, d); g = 2; h = "t"'), fn('let (c, c) = (1, 2)'), fn('let (c, _) = 1'), fn('let (c, D) = (1, 2)'), fn('a = 2'), fn('let mut c = 1; c = "s"'), fn('nope = 1'), fn('let mut c = 1; c = 2; c'), fn('let v = stop()'), fn('let v = if a == 1 { stop() } else { stop() }'),
+    fn('let v = loop {}'), fn('let v = loop { break }'), fn('let v = { return; 1 }; let w = v'), fn('let v = return'), fn('return 1'), fn('return'), fn('return', '() -> Int'), fn('return "s"', '() -> Int'), fn('1', '() -> String'), fn('', '() -> Int'), fn('stop()', '() -> Int'), fn('return stop()', '() -> Int'),
+    fn('1', '() -> Never'), fn('return', '() -> Never'), fn('loop {}', '() -> Never'), fn('unit(1); stop()', '() -> Never'), fn('', '(A: Int) -> Unit'), fn('', '(a: Int, a: Int) -> Unit'), fn('let a = 1', '(_: Int, _: Int) -> Unit'),
+    // operators
+    ...['a + 1', 'a + b', 'b + 1', 'a / 2 % 3 - 4 * 5', 'a == 1', 'a == b', 'b != "s"', 'xs == [1]', 'e == E.A', '(1, 2) == (3, 4)', '() == ()', 'true == false', 'a < 1', 'b < b', 'xs >= xs', 'o == None', 'None == o', 'o == Some(1)', 'xs.get(0) == Some(a)', 'a == 1 && b == "s" || !(a > 2)', 'a && true', 'true || a', '1 + stop()', 'stop() + 1', 'stop() == 1', 'true && stop()', 'stop() || true',
+      'Map<Int, Int>.new() == Map<Int, Int>.new()', 'b"a" == b"b"', 'N.from("s") == None', 'a <= 2 == true'].map((e) => fn(`let v = ${e}`)),
+    fn('let c = b.bytes().get(0)?; let v = c < 5 && c >= 200 && c == 65 && 1 > a', '(a: Int, b: String) -> Option<Int>'), fn('let c: Byte = 1; let v = c < 256'), fn('let c: Byte = 1; let v = 5 < c'),
+    // control flow
+    fn('if a == 1 { unit(1) }'), fn('if a == 1 { 2 }'), fn('if a { unit(1) }'), fn('let v = if a == 1 { 2 } else { "s" }'), fn('let v = if a == 1 { return } else { 2 }; let w = v + 1'), fn('let v = if a == 1 { None } else { Some(1) }'), fn('let v = if a == 1 { Some(1) } else { None }'), fn('let v: Option<Byte> = if a == 1 { None } else { Some(1) }'),
+    fn('if stop() { unit(1) }'), fn('if a == 1 { return }\nif a == 2 { stop() } else { return }\nunit(1)'), fn('loop { if a == 1 { break }; if a == 2 { continue }; unit(1) }'), fn('loop { let v = (1, { break; 2 }) }'), fn('loop { let v = (1, if a == 1 { break } else { 2 }) }'), fn('loop { let v = [1, 2, if a == 1 { continue } else { return }] }'),
+    fn('break'), fn('continue'), fn('loop { break; unit(1) }; unit(2)'), fn('loop { stop() }'), fn('loop {}; unit(1)'), fn('loop { break }; unit(1)'), fn('loop { unit(1); break }; unit(2)'), fn('loop { break }', '() -> Int'), fn('loop { break }', '() -> Never'), fn('return; loop { break }; unit(1)'), fn('loop { loop { break }; break }'), fn('unit(loop { break })'),
+    fn('for x in xs { unit(x) }'), fn('for x in xs { x }'), fn('for x in a {}'), fn('for X in xs {}'), fn('for _ in xs { break }'), fn('for x in [] {}'), fn('for x in [(1, "s")] { let (c, d) = x; if c == 1 { continue }; if d == "s" { break }; return }'), fn('for x in stop() {}'), fn('let v = for x in xs {}; v'), fn('for x in xs { let x = 1 }'),
+    fn('let v = 1 + { let w = o?; w }; Some(v)', '(o: Option<Int>) -> Option<Int>'), fn('let v = (1, (2, o?)); Some(3)', '(o: Option<Int>) -> Option<Int>'), fn('let v = (1, r?); Ok("s")', '(r: Result<Int, E>) -> Result<String, E>'), fn('r?', '(r: Result<Int, E>) -> Result<String, String>'), fn('o?'), fn('a?'), fn('o?', '(o: Option<Int>) -> Result<Int, Int>'), fn('stop()?'), fn('Some(return?)', '() -> Option<Int>'),
+    fn('1; "s"; (); a;'), fn('unit(1);'), fn('{ 1 }; { { 2 }; }'), fn('unit(1); ()'), fn('(); ()'), fn('let v = { let c = 1; c; }; v'),
+    // patterns
+    ...['match a { 1 => 2; _ => 3 }', 'match a { 1 => 2 }', 'match a { 1 => 2; 0x1 => 3; _ => 4 }', 'match a { -0 => 2; 0 => 3; _ => 4 }', 'match a { 99999999999999999999 => 2; _ => 3 }', 'match a { "s" => 2; _ => 3 }', 'match b { "s" => 2; "t" => 3; c => c.bytes().len() }', 'match b { "s" => 2; "s" => 3; _ => 4 }',
+      'match b.bytes() { b"s" => 2; b"\\x73" => 3; _ => 4 }', 'match b.bytes() { b"s" => 2; b"t" => 3; _ => 4 }', 'match b.bytes().get(0) { Some(65) => 1; Some(256) => 2; _ => 3 }', 'match b.bytes().get(0) { Some(65) => 1; Some(c) => c.to_int(); None => 3 }', 'match b.bytes().get(0) { Some(-1) => 1; _ => 3 }',
+      'match true { true => 1; false => 2 }', 'match true { true => 1 }', 'match true { 1 => 1; _ => 2 }', 'match () { () => 1 }', 'match a { () => 1; _ => 2 }', 'match () { () => 1; _ => 2 }', 'match (a, b) { (1, "s") => 1; (_, "t") => 2; (c, _) => c }', 'match (a, b) { (1, c) => 1; (c, "t") => 2 }', 'match a { (c, d) => 1; _ => 2 }', 'match (a, b) { (c, c) => 1 }',
+      'match (o, o) { (Some(c), Some(d)) => c + d; (None, _) => 1; (_, None) => 2 }', 'match (o, o) { (Some(c), Some(d)) => c + d; (None, None) => 1; (_, None) => 2 }', 'match (o, o) { (Some(_), _) => 1; (_, Some(_)) => 2; (None, None) => 3; _ => 4 }',
+      'match e { A => 1; B(c) => c; C(X, true, _) => 2; C(Y(c, 1), _, 5) => c; C(_, _, d) => d.to_int() }', 'match e { A => 1; B(c) => c; C(X, _, _) => 2; C(Y(c, d), true, _) => c }', 'match e { E.A => 1; E.B(_) => 2; E.C(E2.X, _, _) => 3; _ => 4 }', 'match e { E2.X => 1; _ => 2 }', 'match e { Nope.A => 1; _ => 2 }', 'match o { Option.Some(c) => c; _ => 2 }',
+      'match e { X => 1; _ => 2 }', 'match e { B => 1; _ => 2 }', 'match e { B(c, d) => 1; _ => 2 }', 'match e { A(c) => 1; _ => 2 }', 'match a { A => 1; _ => 2 }', 'match e { c => 1; A => 2 }', 'match e { A => 1; A => 2; _ => 3 }', 'match e { B(A) => 1; _ => 2 }', 'match e { _ => return }', 'match e { A => return; _ => 1 }', 'match e { A => 1; _ => "s" }', 'match e { A => None; _ => Some(1) }', 'match e { A => Some(1); _ => None }',
+      'match stop() { _ => 1 }', 'match e {}', 'match a { c => let d = 1 }', 'match a { c => defer unit(c) }', 'match a { c => a = 1 }', 'match e { C(Y(c, c), _, _) => 1; _ => 2 }', 'match e { C(c, c, _) => 1; _ => 2 }', 'match T.Node([]) { Node(ts) => ts.len(); Leaf(1) => 2; Leaf(c) => c; A => 0 }', '1 + match o { Some(1) => 1; Some(c) => c; None => 0 }',
+      'match ((1, 2), (3, (4, b))) { ((1, c), (d, (4, "s"))) => c + d; ((_, 2), (_, (c, d))) => c; _ => 0 }'].map((e) => fn(`let v = ${e}`)),
+    // calls
+    ...['unit(1)', 'unit()', 'unit("s")', 'unit(a = 1)', 'work(1)', 'quiet()', 'f(1)', 'a(1)', 'a.b(1)', '(1)(2)', '"s"(1)', 'nope()', 'Nope()', 'Nope(1)', 'exit(1)', 'exit()', 'exit("s")', 'print("s")', 'print(1)', 'print()', 'print(a = "s")', 'print', 'args()', 'program_name()', 'eprint(b)', 'stop()', 'core.print("s")', 'core.nope()', 'timer.nope()', 'byte.from(1)', 'Byte.from(1)', 'Byte.nope()', 'Int.parse("1")', 'Int.parse(1)',
+      'String.join(["a"], ",")', 'String.join(["a"])', 'String.join([], ",")', 'String.from_utf8(b"a")', 'Bytes.concat([])', 'Bool.x()', 'E.A()', 'E.B(1)', 'E.B()', 'E.nope()', 'P.new()', 'Map<Int, String>.new()', 'Map<Int, String>.new(1)', 'Set<E>.new()', 'Set<T>.new()', 'Map.new()', 'List<Int>.new()', 'List<Int>.new(1, 2)', 'Option<Int>.new()',
+      '[]', '[1, "s"]', '[1, 2]', '[None, Some(1)]', '[Some(1), None]', 'xs.append(1)', 'xs.append("s")', 'xs.len()', 'xs.len(1)', 'xs.get(1)', 'xs.nope()', 'xs.slice(0)', 'xs.slice(0, 1)', 'xs.slice(0, 1, 2)', 'b.bytes()', 'b.len()', 'a.to_string()', 'a.low_byte()', 'b.bytes().find(b"a")', 'b.bytes().find(b"a", 1)', 'b.bytes().find("a", 1)', 'b.bytes().find(b"a", 1, 2)', 'e.x()', 'o.x()', 'P(x = 1, y = "").x()',
+      'N.from("s")', 'N.from()', 'N.from(1)', 'N.from("s", "t")', 'E.from("s")', 'W.decode(b"")', 'W.decode("s")', 'M.decode_json(b"")', 'E.decode(b"")', 'List<W>.decode(b"")', 'W(a = 1).encode()', 'W(a = 1).encode(1)', 'W(a = 1).encode_json()', 'P(x = 1, y = "").encode()', '[M.A].encode()', 'e.encode()', '(1, "s").encode()', 'a.encode_json()', 'Map<Int, Int>.new().encode()'].map((e) => fn(`let v = ${e}`)),
+    fn('let mut m = Map<Int, (Int, String)>.new(); m.set(1, (2, "s")); let v = m.get(1); m.remove(1); let k = m.keys(); for x in m.values() { let (c, d) = x }'), fn('let m = Map<Int, Byte>.new(); m.set(1, 2); m.set("s", 2)'), fn('let v: Map<Int, Int> = Map<Int, String>.new()'), fn('match N.from("s") { Some(n) => print(n.base()); None => {} }'), fn('match N.from("s") { Some(n) => { let v = n == n; n.base(1) }; None => {} }'),
+    fn('let v = args().get(0) == Some("s")'), fn('let v: List<Option<Int>> = [None, Some(1)]'), fn('let v: Option<List<Int>> = Some([])'), fn('let v = xs.get(0) == None'),
+    // tasks, spills, waits and handles
+    task('let v = 1 + work(2)'), task('let v = (a, "s", )'), task('let v = [a, 2, work(work(3)), 4]'), task('let v = ("s", (work(1), quiet()))'), task('quiet(); quiet()'), task('let t = spawn work(1); wait { t.Done(v) => v; t.Error(err) => { log(err); 0 } };'), task('let t = spawn quiet(); t.cancel(); t.cancel(1)'), task('let t = spawn quiet(); t.cancel(); t.nope()'), task('spawn stop()'), task('spawn unit(1)'), task('spawn nope()'), task('spawn 1'), task('spawn (work)(1)'), task('spawn work()'), task('spawn work("s")'),
+    fn('spawn work(1)'), fn('wait { a.B => 1 }'), task('wait { nope.Done => 1 }'), task('wait { a.Done => 1 }'), task('let t = spawn work(1); wait { t.Nope => 1 }'), task('let t = spawn work(1); wait { t.Done(_) => 1; t.Done(_) => 2 }'), task('let t = spawn work(1); wait { t.Done(v) => 1; t.Error(_) => "s" }'),
+    task('let t = spawn quiet(); wait { t.Done => {} }'), task('let t = timer.start(0, 1); wait { t.Tick(v) => {} }'), task('let t = timer.start(0, 1); defer t.close(); wait { t.Tick => {} }'), task('let t = timer.start(0, 1); wait { t.Tick => {} }'), task('let t = timer.start(0, 1); t.close()'), task('let t = timer.start(0, 1); let u = t'), task('let t = timer.start(0, 1); let u = [t]'), task('let _ = timer.start(0, 1)'), task('let mut t = timer.start(0, 1); t = timer.start(1, 1)'), task('{ let t = timer.start(0, 1) }; quiet()'),
+    task('let o = io.stdout(); let i = io.stdin()'), task('let r = io.stdin().read(); wait { r.Data(b) => {}; r.Eof => {}; r.Error(_) => {} }'), task('let r = io.stdin().read(); wait { r.Data(b) => {}; r.Eof => {} }'), task('let r = io.stdin().read(); wait { r.Data(b) => {}; r.Eof => r.dispose(); r.Error(_) => {} }'), task('let r = io.stdin().read(); wait { r.Data(b) => {}; r.Eof => {}; r.Error(_) => {} }; r.dispose()'),
+    task('let r = io.stdin().read(); let mut n = 0; wait { r.Data(b) => {}; r.Eof => {}; r.Error(_) => {} }'), task('let mut n = 0; let r = io.stdin().read(); n = wait { r.Error(_) => 1; r.Eof => 2; r.Data(b) => b.len() }; print("\\(n)")'), task('let r = io.stdin().read(); let n = wait { r.Error(_) => return; r.Eof => 2; r.Data(b) => b.len() }; print("\\(n)")'),
+    task('let mut r = io.stdin().read(); wait { r.Data(b) => {}; r.Eof => {}; r.Error(_) => {} }'), task('loop { let r = io.stdin().read(); wait { r.Data(b) => continue; r.Eof => break; r.Error(_) => return } }'), task('let r = io.stdin(); let v = (1, { let q = r.read(); wait { q.Data(b) => b.len(); q.Eof => 0; q.Error(_) => 1 } })'), task('let r = io.stdin().read(); let s = io.stdin().read(); wait { r.Data(b) => 1; s.Data(b) => 2 }'),
+    task('let v = 1 + { let t = timer.start(0, 1); defer t.close(); wait { t.Tick => 2 } }'), task('let r: Source<ReadEvent> = io.stdin().read(); wait { r.Data(_) => {}; r.Eof => {}; r.Error(_) => {} }'), task('let r = io.stdin().read(); wait { r.Data(b, c) => {} }'), task('let r = io.stdin().read(); wait { r.Data(b) => let c = 1; r.Eof => {}; r.Error(_) => {} }'),
+    task('let l = tcp.listen("h", 1); defer l.close(); let k = tcp.listen("h", 1, 2); k.close(); let s = udp.bind("h", 1); s.close(); let q = udp.bind(endpoint.parse("h", 1)); q.close(); wait { l.Connection(c) => c.close(); l.Error(_) => {} }'), task('let endpoint = 1; let s = udp.bind("h", 1); s.close()'), task('tcp.listen("h")'), task('udp.bind(1, "h")'), task('udp.bind(1)'), task('let c = tcp.listen("h", 1).released()'), task('let s = dns.resolve("h", 1); s.dispose()'),
+    // defers
+    task('defer unit(a); unit(2)'), task('defer unit(a); defer unit(2); if a == 1 { return }; quiet()'), task('loop { defer unit(1); if a == 1 { break }; if a == 2 { continue }; defer unit(2); if a == 3 { return }; quiet() }'), task('defer unit(1); { defer unit(2); let v = work(1); v }; stop()'), task('defer unit(1); return; quiet()'), task('for x in [1] { defer unit(x); { defer print("s"); if x == 1 { break } } }'),
+    task('defer { 1 }'), task('defer a'), task('defer work(1)'), task('defer quiet()'), task('defer P(x = 1, y = "s")'), task('defer A'), task('defer E.A()'), task('defer Map<Int, Int>.new()'), task('defer a()'), task('defer (unit)(1)'), task('defer nope()'), task('defer nope.x()'), task('defer ok("s")'), task('defer unit()'), task('defer unit("s")'), task('defer stop()'), task('defer exit(1)'), task('defer print("s")'), task('defer args()'), task('defer [1].len()'), task('defer [1].append(2)'), task('defer a.to_string()'), task('defer a.nope()'),
+    task('defer W(a = 1).encode()'), task('let t = spawn quiet(); defer t.cancel()'), task('let t = spawn quiet(); defer t.cancel(1)'), task('defer io.stdin().read()'), task('defer udp.bind("h", 1)'), task('let t = timer.start(0, 1); defer t.close(); defer t.set_repeat(5); wait { t.Tick => {} }'), task('defer print({ return; "s" })'), task('return; defer unit(1)'), task('let v = 1 + if a == 1 { defer unit(1); 2 } else { 3 }'),
+    `${decls}fn f() -> Option<Int> { defer unit(1); let v = (1, { defer unit(2); Int.parse("1")? }); Some(2) }`, `${decls}task f() -> Never { defer unit(1); loop { quiet() } }`, `${decls}task f() -> Never { defer unit(1); stop() }`,
+    // where an instruction and the one before it look like no code at all, but unwind or are reached differently
+    task('unit(1); defer stop(); ()'), task('unit(1); defer stop(); let u = (); quiet()'), fn('unit(1); loop { let u = (); break }'), fn('unit(1); for _ in xs { () }; ()'), fn('if a == 1 { unit(1) }; ()'),
+    // handles that are used, but not closed or handed on
+    task('let t = timer.start(0, 1); t.again()'), task('let t = timer.start(0, 1); t.again(); let u = [t]'), task('let t = timer.start(0, 1); t.again(); wait { t.Tick => {} }'), task('let t = timer.start(0, 1); t.nope()'), task('let t = timer.start(0, 1); timer.again(t)'),
+    // overloads that take different types
+    task('let r = stream.read(return)'), task('let r = stream.read(None)'), task('let r = stream.read(1)'), task('let r = stream.read(io.stdin()); r.dispose()'), task('handle.close(io.stdin())'), task('let v = (xs.append(1), [None].append(Some(1)))'),
+    // one operation at different types
+    fn('let m = Map<Int, Int>.new(); let n = Map<Int, String>.new(); let v = [m.get(1) == None, n.get(1) == None]; let w: Map<Int, Int> = Map<Int, Int>.new()'),
+    // what a predicate may do
+    ...['true', 'ok(s)', 'main()', 'print(s); true', 'loop {}', '1 / 2 == 3', '1 % 2 == 3', '1 + 2 == 3', 'let t = timer.start(0, 1); true', 'N.from(s) == None', 'W.decode(s.bytes()) == W.decode(b"")', 's.encode() == b""', 'defer print(s); true', 'let m = Map<Int, Int>.new(); true', 'for b in s.bytes().to_list() { if !b.is_ascii_alnum() { return false } }; true', 'match s { "a" => true; "b" => false; _ => s == "c" }', '[1, 2] == [3]', 'args() == []', 'stop()', 'exit(1)', 'log(1); true',
+      'match s.bytes().get(0) { Some(65) => true; Some(_) => false; None => true }', '"\\(1)\\(true)" == s', '[Map<Int, Int>.new()] == []', 'let xs: List<Map<Int, Int>> = []; xs == xs', 'spawn quiet(); true', 'wait { s.x => true }', 'xs', 'return "s"'].map(pure),
+    // declared types that a body is first to use
+    `${decls}record A1 { b: Option<A2> }\nrecord A2 { a: List<A1> }\nfn f() -> Unit { let v = [A2(a = [])]; let w = (A1(b = None), v) }`, `${decls}enum Q { A }\nfn f() -> Unit { let v = A }`,
+  ];
+  for (const source of sources) sameCode(source, source.slice(source.startsWith(decls) ? decls.length : 0));
 });
