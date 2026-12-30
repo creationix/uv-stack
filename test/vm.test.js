@@ -594,6 +594,30 @@ task main() -> Unit {
   assert.deepEqual(out, ['0 255 none none', ' 65 0 255 255 0 128', 'true true 0', 'true 1 3']);
 });
 
+test('a set says what it holds, and a map how many keys it has', async () => {
+  const out = await runSource(`
+record Point { x: Int; name: String }
+task main() -> Unit {
+  let s = Set<Point>.new()
+  let p = Point(x = 1, name = "a")
+  print("\\(s.contains(p))")
+  s.insert(p)
+  print("\\(s.contains(Point(x = 1, name = "a"))) \\(s.contains(Point(x = 1, name = "b")))")
+  s.remove(p)
+  print("\\(s.contains(p))")
+  let m = Map<String, Int>.new()
+  let before = m.len()
+  m.set("a", 1)
+  m.set("b", 2)
+  m.set("a", 3)
+  let full = m.len()
+  m.remove("a")
+  m.remove("c")
+  print("\\(before) \\(full) \\(m.len())")
+}`);
+  assert.deepEqual(out, ['false', 'true false', 'false', '0 2 1']);
+});
+
 test('a map gives its keys and values in the order the keys were first set', async () => {
   const out = await runSource(`
 task main() -> Unit {
@@ -613,11 +637,9 @@ task main() -> Unit {
   print(sum)
   // A Map<Int, T> filled in order builds a long list without copying it each time.
   let parts = Map<Int, Bytes>.new()
-  let mut i = 0
   loop {
-    if i == 50000 { break }
-    parts.set(i, b"ab")
-    i = i + 1
+    if parts.len() == 50000 { break }
+    parts.set(parts.len(), b"ab")
   }
   print("\\(Bytes.concat(parts.values()).len())")
 }`);

@@ -1,7 +1,9 @@
-// The UVStack compiler, in UVStack. So far it is the lexer, a port of
-// src/compiler/lexer.js that gives the same tokens and the same errors.
+// The UVStack compiler, in UVStack. So far it is the lexer and the parser,
+// ports of src/compiler/lexer.js and parser.js that give the same tokens,
+// the same tree and the same errors.
 //
 //   uvstack tokens FILE    print each token of FILE as a line of JSON
+//   uvstack tree FILE      print the syntax tree, a node to a line
 
 // ---- tokens
 
@@ -44,19 +46,18 @@ enum Nest {
   Inside(Bool, Nest)
 }
 
-/// The words that are not identifiers, each with its token.
-fn keywords() -> Map<String, Tok> {
-  let words = Map<String, Tok>.new()
+/// The words that are not identifiers.
+fn keywords() -> Set<String> {
+  let words = Set<String>.new()
   for word in [
     "fn", "task", "enum", "record", "newtype", "where", "let", "mut", "if", "else", "loop", "for",
     "in", "match", "wait", "spawn", "defer", "return", "break", "continue", "true", "false"
-  ] { words.set(word, Tok.Keyword(word)) }
+  ] { words.insert(word) }
   words
 }
 
-fn lex(src: Bytes, start: Pos, words: Map<String, Tok>) -> Result<List<Token>, CompileError> {
-  let toks = Map<Int, Token>.new()
-  let mut count = 0
+fn lex(src: Bytes, start: Pos, words: Set<String>) -> Result<List<Token>, CompileError> {
+  let toks = Map<Int, Token>.new() // filled in order, as a list to add to
   let mut last = Tok.Newline // so that newlines before the first token are dropped
   let mut nest = Nest.Outside
   let mut here = Place(offset = 0, pos = start)
@@ -66,8 +67,7 @@ fn lex(src: Bytes, start: Pos, words: Map<String, Tok>) -> Result<List<Token>, C
     match scan.tok {
       Some(tok) => {
         if tok != Tok.Newline || !(newline_is_space(nest) || continues(last)) {
-          toks.set(count, Token(tok = tok, pos = here.pos))
-          count = count + 1
+          toks.set(toks.len(), Token(tok = tok, pos = here.pos))
           last = tok
         }
         nest = nested(nest, tok)
@@ -76,7 +76,7 @@ fn lex(src: Bytes, start: Pos, words: Map<String, Tok>) -> Result<List<Token>, C
     }
     here = advance(src, here, scan.end)
   }
-  toks.set(count, Token(tok = Tok.Eof, pos = here.pos))
+  toks.set(toks.len(), Token(tok = Tok.Eof, pos = here.pos))
   Ok(toks.values())
 }
 
@@ -113,7 +113,7 @@ fn continues(tok: Tok) -> Bool {
 }
 
 /// Read what stands at `here`, which is before the end of the source.
-fn scan(src: Bytes, here: Place, words: Map<String, Tok>) -> Result<Scan, CompileError> {
+fn scan(src: Bytes, here: Place, words: Set<String>) -> Result<Scan, CompileError> {
   let from = here.offset
   let c = byte(src, from)
   if c == 32 || c == 9 || c == 13 { return Ok(Scan(tok = None, end = from + 1)) }
@@ -131,10 +131,7 @@ fn scan(src: Bytes, here: Place, words: Map<String, Tok>) -> Result<Scan, Compil
   if is_word(c) {
     let end = word_end(src, from)
     let word = text(src.slice(from, end))
-    let tok = match words.get(word) {
-      Some(keyword) => keyword
-      None => Tok.Id(word)
-    }
+    let tok = if words.contains(word) { Tok.Keyword(word) } else { Tok.Id(word) }
     return Ok(Scan(tok = Some(tok), end = end))
   }
   let end = operator_end(src, from)
@@ -185,7 +182,7 @@ fn number(src: Bytes, here: Place) -> Result<Scan, CompileError> {
   Ok(Scan(tok = Some(Tok.Number(text(digits))), end = end))
 }
 
-fn string_literal(src: Bytes, here: Place, words: Map<String, Tok>) -> Result<Scan, CompileError> {
+fn string_literal(src: Bytes, here: Place, words: Set<String>) -> Result<Scan, CompileError> {
   let mut parts: List<Part> = []
   let mut chars = b""
   let mut at = here.offset + 1
@@ -384,24 +381,935 @@ fn text(bytes: Bytes) -> String {
   }
 }
 
+// ---- syntax tree
+
+record Decl { name: String; wire: Bool; kind: DeclKind; pos: Pos }
+
+enum DeclKind {
+  Enum(List<Variant>)
+  Record(List<Field>)
+  Newtype(TypeExpr, String) // its base, and the predicate's name
+  Routine(Bool, List<Field>, TypeExpr, Expr) // is it a task, parameters, result, body
+}
+
+record Variant { name: String; fields: List<TypeExpr>; tag: Option<String>; pos: Pos }
+
+record Field { name: String; of: TypeExpr; pos: Pos }
+
+record TypeExpr { kind: TypeKind; pos: Pos }
+
+enum TypeKind {
+  Named(String, List<TypeExpr>)
+  PairOf(TypeExpr, TypeExpr)
+}
+
+record Expr { node: Node; pos: Pos }
+
+enum Node {
+  UnitValue
+  Literal(Lit)
+  Text(List<Piece>)
+  Pair(Expr, Expr)
+  Items(List<Expr>)
+  Name(String, Option<List<TypeExpr>>)
+  Member(Expr, String)
+  Call(Expr, List<Arg>)
+  Try(Expr)
+  Unary(String, Expr)
+  Binary(String, Expr, Expr)
+  Block(List<Expr>, Bool) // is the last item's value discarded
+  Let(Bool, List<String>, Option<TypeExpr>, Expr) // is it `mut`; one name, or a pair's two
+  Assign(String, Expr)
+  Defer(Expr)
+  If(Expr, Expr, Option<Expr>)
+  Loop(Expr)
+  For(String, Expr, Expr)
+  Match(Expr, List<Arm>)
+  Wait(List<WaitArm>)
+  Spawn(Expr)
+  Return(Option<Expr>)
+  Break
+  Continue
+}
+
+/// A piece of a string with interpolations.
+enum Piece {
+  Chars(String)
+  Value(Expr)
+}
+
+enum Lit {
+  Number(String) // as written, less its underscores
+  Chars(String)
+  Data(Bytes)
+  Truth(Bool)
+}
+
+record Arg { name: Option<String>; value: Expr }
+
+record Arm { pattern: Pattern; body: Expr; pos: Pos }
+
+record WaitArm { source: String; kind: String; binding: Option<String>; body: Expr; pos: Pos }
+
+record Pattern { test: Test; pos: Pos }
+
+enum Test {
+  Anything
+  Bind(String)
+  UnitValue
+  Literal(Lit)
+  Pair(Pattern, Pattern)
+  Case(Option<String>, String, List<Pattern>) // its enum, if named
+}
+
+// ---- parser
+
+/// The tokens and the index of the next one, in a map so that it can change.
+record Parser { toks: List<Token>; next: Map<Unit, Int> }
+
+fn parser(toks: List<Token>) -> Parser {
+  let p = Parser(toks = toks, next = Map<Unit, Int>.new())
+  p.next.set((), 0)
+  p
+}
+
+fn index(p: Parser) -> Int {
+  match p.next.get(()) {
+    Some(i) => i
+    None => 0
+  }
+}
+
+/// The token `ahead` of the next one. The last is always Eof, which nothing
+/// skips.
+fn peek(p: Parser, ahead: Int) -> Token {
+  match p.toks.get(index(p) + ahead) {
+    Some(token) => token
+    None => Token(tok = Tok.Eof, pos = Pos(line = 0, col = 0))
+  }
+}
+
+fn skip(p: Parser) -> Unit { p.next.set((), index(p) + 1) }
+
+fn is_op(p: Parser, op: String) -> Bool { peek(p, 0).tok == Tok.Op(op) }
+
+fn eat(p: Parser, tok: Tok) -> Bool {
+  let found = peek(p, 0).tok == tok
+  if found { skip(p) }
+  found
+}
+
+fn eat_op(p: Parser, op: String) -> Bool { eat(p, Tok.Op(op)) }
+
+fn eat_word(p: Parser, word: String) -> Bool { eat(p, Tok.Keyword(word)) }
+
+fn expect_op(p: Parser, op: String) -> Result<Unit, CompileError> {
+  if eat_op(p, op) { Ok(()) } else { Err(expected(p, "\"\(op)\"")) }
+}
+
+fn expect_word(p: Parser, word: String) -> Result<Unit, CompileError> {
+  if eat_word(p, word) { Ok(()) } else { Err(expected(p, "\"\(word)\"")) }
+}
+
+fn expected(p: Parser, what: String) -> CompileError {
+  CompileError(message = "expected \(what) but found \(found(p))", pos = peek(p, 0).pos)
+}
+
+fn found(p: Parser) -> String {
+  match peek(p, 0).tok {
+    Id(name) => "\"\(name)\""
+    Keyword(word) => "\"\(word)\""
+    Op(op) => "\"\(op)\""
+    Number(_) => "a number"
+    Text(_) => "a string"
+    Data(_) => "a byte string"
+    Newline => "a newline"
+    Eof => "end of input"
+  }
+}
+
+fn identifier(p: Parser, what: String) -> Result<String, CompileError> {
+  match peek(p, 0).tok {
+    Id(name) => { skip(p); Ok(name) }
+    _ => Err(expected(p, what))
+  }
+}
+
+fn newlines(p: Parser) -> Unit {
+  loop { if !eat(p, Tok.Newline) { break } }
+}
+
+/// Skip newlines and semicolons. Was there a semicolon?
+fn separators(p: Parser) -> Bool {
+  let mut semicolon = false
+  loop {
+    if eat_op(p, ";") { semicolon = true } else if !eat(p, Tok.Newline) { break }
+  }
+  semicolon
+}
+
+fn at_separator(p: Parser) -> Bool { peek(p, 0).tok == Tok.Newline || is_op(p, ";") }
+
+// Lists are read by loops of two shapes. In braces, items have separators
+// between them:
+//
+//   expect_op(p, "{")?
+//   separators(p)
+//   loop { if eat_op(p, "}") { break }; ...an item...; item_end(p)? }
+//
+// and up to another bracket, commas:
+//
+//   newlines(p)
+//   loop { if is_op(p, ")") { break }; ...an item...; if !comma(p) { break } }
+//   expect_op(p, ")")?
+
+/// What follows an item in braces. Was there a semicolon?
+fn item_end(p: Parser) -> Result<Bool, CompileError> {
+  if !is_op(p, "}") && !at_separator(p) { return Err(expected(p, "a separator or \"}\"")) }
+  Ok(separators(p))
+}
+
+fn comma(p: Parser) -> Bool {
+  newlines(p)
+  let more = eat_op(p, ",")
+  if more { newlines(p) }
+  more
+}
+
+// ---- declarations
+
+fn module(p: Parser) -> Result<List<Decl>, CompileError> {
+  let decls = Map<Int, Decl>.new()
+  separators(p)
+  loop {
+    if peek(p, 0).tok == Tok.Eof { break }
+    decls.set(decls.len(), declaration(p)?)
+    if peek(p, 0).tok != Tok.Eof && !at_separator(p) {
+      return Err(CompileError(
+        message = "expected a new line after the declaration, found \(found(p))",
+        pos = peek(p, 0).pos
+      ))
+    }
+    separators(p)
+  }
+  Ok(decls.values())
+}
+
+fn declaration(p: Parser) -> Result<Decl, CompileError> {
+  let pos = peek(p, 0).pos
+  let wire = eat_op(p, "@")
+  if wire {
+    if identifier(p, "\"wire\"")? != "wire" {
+      return Err(CompileError(message = "the only attribute is @wire", pos = pos))
+    }
+    newlines(p)
+  }
+  if eat_word(p, "enum") {
+    let name = identifier(p, "an identifier")?
+    return Ok(Decl(name = name, wire = wire, kind = DeclKind.Enum(variants(p)?), pos = pos))
+  }
+  if eat_word(p, "record") {
+    let name = identifier(p, "an identifier")?
+    return Ok(Decl(name = name, wire = wire, kind = DeclKind.Record(record_fields(p)?), pos = pos))
+  }
+  if eat_word(p, "newtype") {
+    let name = identifier(p, "an identifier")?
+    expect_op(p, "(")?
+    let base = type_expr(p)?
+    expect_op(p, ")")?
+    expect_word(p, "where")?
+    let kind = DeclKind.Newtype(base, identifier(p, "a predicate function")?)
+    return Ok(Decl(name = name, wire = wire, kind = kind, pos = pos))
+  }
+  if wire {
+    return Err(CompileError(
+      message = "@wire applies to enum, record and newtype declarations",
+      pos = peek(p, 0).pos
+    ))
+  }
+  let is_task = eat_word(p, "task")
+  if !is_task && !eat_word(p, "fn") { return Err(expected(p, "a declaration")) }
+  let name = identifier(p, "an identifier")?
+  expect_op(p, "(")?
+  let params = Map<Int, Field>.new()
+  newlines(p)
+  loop {
+    if is_op(p, ")") { break }
+    params.set(params.len(), field(p)?)
+    if !comma(p) { break }
+  }
+  expect_op(p, ")")?
+  expect_op(p, "->")?
+  let result = type_expr(p)?
+  let kind = DeclKind.Routine(is_task, params.values(), result, block(p)?)
+  Ok(Decl(name = name, wire = false, kind = kind, pos = pos))
+}
+
+fn variants(p: Parser) -> Result<List<Variant>, CompileError> {
+  let cases = Map<Int, Variant>.new()
+  expect_op(p, "{")?
+  separators(p)
+  loop {
+    if eat_op(p, "}") { break }
+    let pos = peek(p, 0).pos
+    let name = identifier(p, "a case name")?
+    let fields: List<TypeExpr> = if eat_op(p, "(") { type_list(p, ")")? } else { [] }
+    let tag = if eat_op(p, "=") {
+      match peek(p, 0).tok {
+        Number(digits) => { skip(p); Some(digits) }
+        _ => return Err(CompileError(message = "expected a numeric tag", pos = peek(p, 0).pos))
+      }
+    } else { None }
+    cases.set(cases.len(), Variant(name = name, fields = fields, tag = tag, pos = pos))
+    item_end(p)?
+  }
+  Ok(cases.values())
+}
+
+fn record_fields(p: Parser) -> Result<List<Field>, CompileError> {
+  let fields = Map<Int, Field>.new()
+  expect_op(p, "{")?
+  separators(p)
+  loop {
+    if eat_op(p, "}") { break }
+    fields.set(fields.len(), field(p)?)
+    item_end(p)?
+  }
+  Ok(fields.values())
+}
+
+fn field(p: Parser) -> Result<Field, CompileError> {
+  let pos = peek(p, 0).pos
+  let name = identifier(p, "a field name")?
+  expect_op(p, ":")?
+  Ok(Field(name = name, of = type_expr(p)?, pos = pos))
+}
+
+fn type_expr(p: Parser) -> Result<TypeExpr, CompileError> {
+  let pos = peek(p, 0).pos
+  if eat_op(p, "(") {
+    if eat_op(p, ")") { return Ok(TypeExpr(kind = TypeKind.Named("Unit", []), pos = pos)) }
+    let first = type_expr(p)?
+    expect_op(p, ",")?
+    let second = type_expr(p)?
+    expect_op(p, ")")?
+    return Ok(TypeExpr(kind = TypeKind.PairOf(first, second), pos = pos))
+  }
+  let name = identifier(p, "a type")?
+  let args: List<TypeExpr> = if eat_op(p, "<") { type_list(p, ">")? } else { [] }
+  Ok(TypeExpr(kind = TypeKind.Named(name, args), pos = pos))
+}
+
+/// Types up to `close`, after the bracket that opens them.
+fn type_list(p: Parser, close: String) -> Result<List<TypeExpr>, CompileError> {
+  let types = Map<Int, TypeExpr>.new()
+  newlines(p)
+  loop {
+    if is_op(p, close) { break }
+    types.set(types.len(), type_expr(p)?)
+    if !comma(p) { break }
+  }
+  expect_op(p, close)?
+  Ok(types.values())
+}
+
+// ---- statements
+
+fn block(p: Parser) -> Result<Expr, CompileError> {
+  let pos = peek(p, 0).pos
+  let items = Map<Int, Expr>.new()
+  let mut discard = false
+  expect_op(p, "{")?
+  separators(p)
+  loop {
+    if eat_op(p, "}") { break }
+    items.set(items.len(), item(p)?)
+    discard = item_end(p)?
+  }
+  Ok(Expr(node = Node.Block(items.values(), discard), pos = pos))
+}
+
+fn item(p: Parser) -> Result<Expr, CompileError> {
+  let pos = peek(p, 0).pos
+  if eat_word(p, "let") {
+    let mutable = eat_word(p, "mut")
+    let names = if eat_op(p, "(") {
+      let first = identifier(p, "an identifier")?
+      expect_op(p, ",")?
+      let second = identifier(p, "an identifier")?
+      expect_op(p, ")")?
+      [first, second]
+    } else { [identifier(p, "a binding name")?] }
+    let of = if eat_op(p, ":") { Some(type_expr(p)?) } else { None }
+    expect_op(p, "=")?
+    return Ok(Expr(node = Node.Let(mutable, names, of, expr(p)?), pos = pos))
+  }
+  if eat_word(p, "defer") { return Ok(Expr(node = Node.Defer(expr(p)?), pos = pos)) }
+  match named(p) {
+    Some(name) => Ok(Expr(node = Node.Assign(name, expr(p)?), pos = pos))
+    None => expr(p)
+  }
+}
+
+/// Skip `name =`, as before an assignment's value or an argument's.
+fn named(p: Parser) -> Option<String> {
+  match (peek(p, 0).tok, peek(p, 1).tok) {
+    (Id(name), Op("=")) => { skip(p); skip(p); Some(name) }
+    _ => None
+  }
+}
+
+// ---- expressions
+
+fn expr(p: Parser) -> Result<Expr, CompileError> { binary(p, 1) }
+
+/// How tightly an operator binds, or 0 if `tok` is not a binary operator.
+fn precedence(tok: Tok) -> Int {
+  match tok {
+    Op(op) => match op {
+      "||" => 1
+      "&&" => 2
+      "==" => 3
+      "!=" => 3
+      "<" => 4
+      "<=" => 4
+      ">" => 4
+      ">=" => 4
+      "+" => 5
+      "-" => 5
+      "*" => 6
+      "/" => 6
+      "%" => 6
+      _ => 0
+    }
+    _ => 0
+  }
+}
+
+/// Operators that bind at least as tightly as `lowest`, and their operands.
+fn binary(p: Parser, lowest: Int) -> Result<Expr, CompileError> {
+  let mut left = unary(p)?
+  loop {
+    let at = peek(p, 0)
+    let level = precedence(at.tok)
+    if level == 0 || level < lowest { break }
+    let op = match at.tok {
+      Op(op) => op
+      _ => break
+    }
+    skip(p)
+    newlines(p)
+    left = Expr(node = Node.Binary(op, left, binary(p, level + 1)?), pos = at.pos)
+    if (level == 3 || level == 4) && precedence(peek(p, 0).tok) == level {
+      return Err(CompileError(
+        message = "comparisons cannot be chained without parentheses",
+        pos = peek(p, 0).pos
+      ))
+    }
+  }
+  Ok(left)
+}
+
+fn unary(p: Parser) -> Result<Expr, CompileError> {
+  let pos = peek(p, 0).pos
+  if eat_op(p, "!") { return Ok(Expr(node = Node.Unary("!", unary(p)?), pos = pos)) }
+  if eat_op(p, "-") { return Ok(Expr(node = Node.Unary("-", unary(p)?), pos = pos)) }
+  postfix(p)
+}
+
+fn postfix(p: Parser) -> Result<Expr, CompileError> {
+  let mut value = primary(p)?
+  loop {
+    let pos = peek(p, 0).pos
+    let node = if eat_op(p, ".") {
+      // Keywords are ordinary names after a dot, as in process.spawn.
+      match peek(p, 0).tok {
+        Keyword(word) => { skip(p); Node.Member(value, word) }
+        _ => Node.Member(value, identifier(p, "a member name")?)
+      }
+    } else if eat_op(p, "(") {
+      Node.Call(value, arguments(p)?)
+    } else if eat_op(p, "?") {
+      Node.Try(value)
+    } else { break }
+    value = Expr(node = node, pos = pos)
+  }
+  Ok(value)
+}
+
+fn arguments(p: Parser) -> Result<List<Arg>, CompileError> {
+  let list = Map<Int, Arg>.new()
+  newlines(p)
+  loop {
+    if is_op(p, ")") { break }
+    let name = named(p)
+    list.set(list.len(), Arg(name = name, value = expr(p)?))
+    if !comma(p) { break }
+  }
+  expect_op(p, ")")?
+  Ok(list.values())
+}
+
+/// `<types>` after an uppercase name counts as type arguments only when `.`
+/// or `(` follows. Otherwise the `<` is a comparison.
+fn type_arguments(p: Parser) -> Option<List<TypeExpr>> {
+  let start = index(p)
+  if eat_op(p, "<") {
+    match type_list(p, ">") {
+      Ok(types) => { if is_op(p, ".") || is_op(p, "(") { return Some(types) } }
+      Err(_) => {}
+    }
+  }
+  p.next.set((), start)
+  None
+}
+
+fn is_upper(name: String) -> Bool {
+  let first = byte(name.bytes(), 0)
+  first >= 65 && first <= 90
+}
+
+fn primary(p: Parser) -> Result<Expr, CompileError> {
+  let at = peek(p, 0)
+  let node = match at.tok {
+    Number(digits) => { skip(p); Node.Literal(Lit.Number(digits)) }
+    Data(data) => { skip(p); Node.Literal(Lit.Data(data)) }
+    Text(parts) => { skip(p); Node.Text(pieces(parts)?) }
+    Id(name) => {
+      skip(p)
+      Node.Name(name, if is_upper(name) { type_arguments(p) } else { None })
+    }
+    Op("(") => {
+      skip(p)
+      if eat_op(p, ")") { Node.UnitValue } else {
+        let first = expr(p)?
+        if !eat_op(p, ",") {
+          expect_op(p, ")")?
+          return Ok(first)
+        }
+        let second = expr(p)?
+        expect_op(p, ")")?
+        Node.Pair(first, second)
+      }
+    }
+    Op("[") => { skip(p); Node.Items(list_items(p)?) }
+    Op("{") => return block(p)
+    Keyword(word) => match keyword(p, word, at.pos)? {
+      Some(node) => node
+      None => return Err(expected(p, "an expression"))
+    }
+    _ => return Err(expected(p, "an expression"))
+  }
+  Ok(Expr(node = node, pos = at.pos))
+}
+
+fn list_items(p: Parser) -> Result<List<Expr>, CompileError> {
+  let items = Map<Int, Expr>.new()
+  newlines(p)
+  loop {
+    if is_op(p, "]") { break }
+    items.set(items.len(), expr(p)?)
+    if !comma(p) { break }
+  }
+  expect_op(p, "]")?
+  Ok(items.values())
+}
+
+fn pieces(parts: List<Part>) -> Result<List<Piece>, CompileError> {
+  let made = Map<Int, Piece>.new()
+  for part in parts {
+    let piece = match part {
+      Chars(chars) => Piece.Chars(chars)
+      Code(toks) => {
+        let inner = parser(toks)
+        let value = expr(inner)?
+        if peek(inner, 0).tok != Tok.Eof {
+          return Err(CompileError(message = "unexpected token in interpolation", pos = peek(inner, 0).pos))
+        }
+        Piece.Value(value)
+      }
+    }
+    made.set(made.len(), piece)
+  }
+  Ok(made.values())
+}
+
+/// The expression `word` begins, or None, skipping nothing, if it begins none.
+fn keyword(p: Parser, word: String, pos: Pos) -> Result<Option<Node>, CompileError> {
+  let start = index(p)
+  skip(p)
+  let node = match word {
+    "true" => Node.Literal(Lit.Truth(true))
+    "false" => Node.Literal(Lit.Truth(false))
+    "if" => conditional(p)?
+    "loop" => Node.Loop(block(p)?)
+    "for" => {
+      let name = identifier(p, "a loop variable")?
+      expect_word(p, "in")?
+      let list = expr(p)?
+      Node.For(name, list, block(p)?)
+    }
+    "match" => {
+      let subject = expr(p)?
+      Node.Match(subject, match_arms(p)?)
+    }
+    "wait" => {
+      let arms = wait_arms(p)?
+      if arms.len() == 0 { return Err(CompileError(message = "wait needs at least one arm", pos = pos)) }
+      Node.Wait(arms)
+    }
+    "spawn" => Node.Spawn(postfix(p)?)
+    "return" => Node.Return(if ends_return(peek(p, 0).tok) { None } else { Some(expr(p)?) })
+    "break" => Node.Break
+    "continue" => Node.Continue
+    _ => {
+      p.next.set((), start)
+      return Ok(None)
+    }
+  }
+  Ok(Some(node))
+}
+
+fn ends_return(tok: Tok) -> Bool {
+  match tok {
+    Newline => true
+    Eof => true
+    Op(op) => op == ";" || op == "}" || op == ")" || op == "," || op == "]"
+    _ => false
+  }
+}
+
+fn conditional(p: Parser) -> Result<Node, CompileError> {
+  let test = expr(p)?
+  let then = block(p)?
+  let start = index(p)
+  newlines(p) // `else` may follow the closing brace across a newline
+  if !eat_word(p, "else") {
+    p.next.set((), start)
+    return Ok(Node.If(test, then, None))
+  }
+  let pos = peek(p, 0).pos
+  let otherwise = if eat_word(p, "if") { Expr(node = conditional(p)?, pos = pos) } else { block(p)? }
+  Ok(Node.If(test, then, Some(otherwise)))
+}
+
+fn match_arms(p: Parser) -> Result<List<Arm>, CompileError> {
+  let arms = Map<Int, Arm>.new()
+  expect_op(p, "{")?
+  separators(p)
+  loop {
+    if eat_op(p, "}") { break }
+    let pos = peek(p, 0).pos
+    let pattern = pattern(p)?
+    expect_op(p, "=>")?
+    newlines(p)
+    arms.set(arms.len(), Arm(pattern = pattern, body = expr(p)?, pos = pos))
+    item_end(p)?
+  }
+  Ok(arms.values())
+}
+
+fn wait_arms(p: Parser) -> Result<List<WaitArm>, CompileError> {
+  let arms = Map<Int, WaitArm>.new()
+  expect_op(p, "{")?
+  separators(p)
+  loop {
+    if eat_op(p, "}") { break }
+    let pos = peek(p, 0).pos
+    let source = identifier(p, "a source local")?
+    expect_op(p, ".")?
+    let kind = identifier(p, "an event kind")?
+    let binding: Option<String> = if eat_op(p, "(") {
+      let name = identifier(p, "a binding")?
+      expect_op(p, ")")?
+      if name == "_" { None } else { Some(name) }
+    } else { None }
+    expect_op(p, "=>")?
+    newlines(p)
+    arms.set(arms.len(), WaitArm(source = source, kind = kind, binding = binding, body = expr(p)?, pos = pos))
+    item_end(p)?
+  }
+  Ok(arms.values())
+}
+
+fn pattern(p: Parser) -> Result<Pattern, CompileError> {
+  let at = peek(p, 0)
+  let test = match at.tok {
+    Op("(") => {
+      skip(p)
+      if eat_op(p, ")") { Test.UnitValue } else {
+        let first = pattern(p)?
+        expect_op(p, ",")?
+        let second = pattern(p)?
+        expect_op(p, ")")?
+        Test.Pair(first, second)
+      }
+    }
+    Op("-") => match peek(p, 1).tok {
+      Number(digits) => { skip(p); skip(p); Test.Literal(Lit.Number("-\(digits)")) }
+      _ => return Err(expected(p, "a pattern"))
+    }
+    Number(digits) => { skip(p); Test.Literal(Lit.Number(digits)) }
+    Data(data) => { skip(p); Test.Literal(Lit.Data(data)) }
+    Text(parts) => match (parts.get(0), parts.len()) {
+      (Some(Chars(chars)), 1) => { skip(p); Test.Literal(Lit.Chars(chars)) }
+      _ => return Err(CompileError(message = "string patterns cannot interpolate", pos = at.pos))
+    }
+    Keyword("true") => { skip(p); Test.Literal(Lit.Truth(true)) }
+    Keyword("false") => { skip(p); Test.Literal(Lit.Truth(false)) }
+    Id("_") => { skip(p); Test.Anything }
+    Id(word) => {
+      skip(p)
+      let qualifier = if eat_op(p, ".") { Some(word) } else { None }
+      let name = if qualifier == None { word } else { identifier(p, "a case name")? }
+      if is_upper(name) {
+        Test.Case(qualifier, name, if eat_op(p, "(") { pattern_list(p)? } else { [] })
+      } else {
+        if qualifier != None { return Err(CompileError(message = "expected a case name", pos = at.pos)) }
+        Test.Bind(name)
+      }
+    }
+    _ => return Err(expected(p, "a pattern"))
+  }
+  Ok(Pattern(test = test, pos = at.pos))
+}
+
+fn pattern_list(p: Parser) -> Result<List<Pattern>, CompileError> {
+  let patterns = Map<Int, Pattern>.new()
+  newlines(p)
+  loop {
+    if is_op(p, ")") { break }
+    patterns.set(patterns.len(), pattern(p)?)
+    if !comma(p) { break }
+  }
+  expect_op(p, ")")?
+  Ok(patterns.values())
+}
+
+// ---- printing the tree
+//
+// A node to a line, as `line:col what`, with its parts below it, one space
+// further in. The JSON codec stops at 64 levels, which nested code can pass.
+
+fn show(indent: String, pos: Pos, what: String) -> Unit {
+  print("\(indent)\(pos.line):\(pos.col) \(what)")
+}
+
+fn show_decl(decl: Decl) -> Unit {
+  let wire = if decl.wire { " wire" } else { "" }
+  match decl.kind {
+    Enum(cases) => {
+      show("", decl.pos, "enum \(decl.name)\(wire)")
+      for case in cases {
+        let tag = match case.tag {
+          Some(tag) => " = \(tag)"
+          None => ""
+        }
+        show(" ", case.pos, "case \(case.name)\(tag)")
+        for of in case.fields { show_type("  ", of) }
+      }
+    }
+    Record(fields) => {
+      show("", decl.pos, "record \(decl.name)\(wire)")
+      show_fields(fields)
+    }
+    Newtype(base, predicate) => {
+      show("", decl.pos, "newtype \(decl.name)\(wire) where \(predicate)")
+      show_type(" ", base)
+    }
+    Routine(is_task, params, result, body) => {
+      show("", decl.pos, "\(if is_task { "task" } else { "fn" }) \(decl.name)")
+      show_fields(params)
+      show_type(" ", result)
+      show_expr(" ", body)
+    }
+  }
+}
+
+fn show_fields(fields: List<Field>) -> Unit {
+  for field in fields {
+    show(" ", field.pos, "field \(field.name)")
+    show_type("  ", field.of)
+  }
+}
+
+fn show_type(indent: String, of: TypeExpr) -> Unit {
+  let below = "\(indent) "
+  match of.kind {
+    Named(name, args) => {
+      show(indent, of.pos, "type \(name)")
+      for arg in args { show_type(below, arg) }
+    }
+    PairOf(first, second) => {
+      show(indent, of.pos, "type (,)")
+      show_type(below, first)
+      show_type(below, second)
+    }
+  }
+}
+
+fn show_literal(indent: String, pos: Pos, lit: Lit) -> Unit {
+  show(indent, pos, match lit {
+    Number(digits) => "int \(digits)"
+    Chars(chars) => "chars \(quoted(chars))"
+    Data(data) => "bytes \(text(data.encode_json()))"
+    Truth(truth) => "bool \(truth)"
+  })
+}
+
+fn quoted(chars: String) -> String { text(chars.encode_json()) }
+
+fn show_expr(indent: String, e: Expr) -> Unit {
+  let below = "\(indent) "
+  match e.node {
+    UnitValue => show(indent, e.pos, "unit")
+    Literal(lit) => show_literal(indent, e.pos, lit)
+    Text(pieces) => {
+      show(indent, e.pos, "string")
+      for piece in pieces {
+        match piece {
+          Chars(chars) => show(below, e.pos, "chars \(quoted(chars))")
+          Value(value) => show_expr(below, value)
+        }
+      }
+    }
+    Pair(first, second) => { show(indent, e.pos, "pair"); show_expr(below, first); show_expr(below, second) }
+    Items(items) => {
+      show(indent, e.pos, "list")
+      for item in items { show_expr(below, item) }
+    }
+    Name(name, None) => show(indent, e.pos, "name \(name)")
+    Name(name, Some(types)) => {
+      show(indent, e.pos, "name \(name) <>")
+      for of in types { show_type(below, of) }
+    }
+    Member(of, name) => { show(indent, e.pos, "member \(name)"); show_expr(below, of) }
+    Call(callee, args) => {
+      show(indent, e.pos, "call")
+      show_expr(below, callee)
+      for arg in args {
+        match arg.name {
+          Some(name) => show(below, e.pos, "arg \(name)")
+          None => show(below, e.pos, "arg")
+        }
+        show_expr("\(below) ", arg.value)
+      }
+    }
+    Try(value) => { show(indent, e.pos, "try"); show_expr(below, value) }
+    Unary(op, value) => { show(indent, e.pos, "unary \(op)"); show_expr(below, value) }
+    Binary(op, left, right) => {
+      show(indent, e.pos, "binary \(op)")
+      show_expr(below, left)
+      show_expr(below, right)
+    }
+    Block(items, discard) => {
+      show(indent, e.pos, if discard { "block discard" } else { "block" })
+      for item in items { show_expr(below, item) }
+    }
+    Let(mutable, names, of, value) => {
+      show(indent, e.pos, "\(if mutable { "let mut" } else { "let" }) \(String.join(names, ","))")
+      match of {
+        Some(of) => show_type(below, of)
+        None => {}
+      }
+      show_expr(below, value)
+    }
+    Assign(name, value) => { show(indent, e.pos, "assign \(name)"); show_expr(below, value) }
+    Defer(call) => { show(indent, e.pos, "defer"); show_expr(below, call) }
+    If(test, then, otherwise) => {
+      show(indent, e.pos, "if")
+      show_expr(below, test)
+      show_expr(below, then)
+      show_option(below, otherwise)
+    }
+    Loop(body) => { show(indent, e.pos, "loop"); show_expr(below, body) }
+    For(name, list, body) => { show(indent, e.pos, "for \(name)"); show_expr(below, list); show_expr(below, body) }
+    Match(subject, arms) => {
+      show(indent, e.pos, "match")
+      show_expr(below, subject)
+      for arm in arms {
+        show(below, arm.pos, "arm")
+        show_pattern("\(below) ", arm.pattern)
+        show_expr("\(below) ", arm.body)
+      }
+    }
+    Wait(arms) => {
+      show(indent, e.pos, "wait")
+      for arm in arms {
+        let binding = match arm.binding {
+          Some(name) => "(\(name))"
+          None => ""
+        }
+        show(below, arm.pos, "arm \(arm.source).\(arm.kind)\(binding)")
+        show_expr("\(below) ", arm.body)
+      }
+    }
+    Spawn(call) => { show(indent, e.pos, "spawn"); show_expr(below, call) }
+    Return(value) => { show(indent, e.pos, "return"); show_option(below, value) }
+    Break => show(indent, e.pos, "break")
+    Continue => show(indent, e.pos, "continue")
+  }
+}
+
+fn show_option(indent: String, e: Option<Expr>) -> Unit {
+  match e {
+    Some(e) => show_expr(indent, e)
+    None => {}
+  }
+}
+
+fn show_pattern(indent: String, pattern: Pattern) -> Unit {
+  let below = "\(indent) "
+  match pattern.test {
+    Anything => show(indent, pattern.pos, "wild")
+    Bind(name) => show(indent, pattern.pos, "bind \(name)")
+    UnitValue => show(indent, pattern.pos, "unit")
+    Literal(lit) => show_literal(indent, pattern.pos, lit)
+    Pair(first, second) => {
+      show(indent, pattern.pos, "pair")
+      show_pattern(below, first)
+      show_pattern(below, second)
+    }
+    Case(qualifier, name, args) => {
+      let of = match qualifier {
+        Some(of) => "\(of)."
+        None => ""
+      }
+      show(indent, pattern.pos, "case \(of)\(name)")
+      for arg in args { show_pattern(below, arg) }
+    }
+  }
+}
+
 // ---- command line
 
 task main() -> Unit {
   let given = args()
-  let path = match (given.get(0), given.get(1)) {
-    (Some("tokens"), Some(path)) => path
+  let (command, path) = match (given.get(0), given.get(1)) {
+    (Some(command), Some(path)) => (command, path)
     _ => usage()
   }
+  if command != "tokens" && command != "tree" { usage() }
   let src = read(path)
   if String.from_utf8(src) == None { fail("\(path): not UTF-8") }
-  match lex(src, Pos(line = 1, col = 1), keywords()) {
-    Ok(toks) => { for tok in toks { print(text(tok.encode_json())) } }
-    Err(err) => fail("\(err.pos.line):\(err.pos.col): \(err.message)")
+  let toks = match lex(src, Pos(line = 1, col = 1), keywords()) {
+    Ok(toks) => toks
+    Err(err) => refuse(err)
+  }
+  if command == "tokens" {
+    for tok in toks { print(text(tok.encode_json())) }
+    return
+  }
+  match module(parser(toks)) {
+    Ok(decls) => { for decl in decls { show_decl(decl) } }
+    Err(err) => refuse(err)
   }
 }
 
+fn refuse(err: CompileError) -> Never { fail("\(err.pos.line):\(err.pos.col): \(err.message)") }
+
 fn usage() -> Never {
-  eprint("usage: uvstack tokens FILE")
+  eprint("usage: uvstack tokens|tree FILE")
   exit(2)
 }
 
@@ -419,14 +1327,10 @@ task read(path: String) -> Bytes {
   }
   defer file.close()
   let chunks = Map<Int, Bytes>.new()
-  let mut count = 0
   loop {
     let reading = file.read(1048576)
     wait {
-      reading.Data(chunk) => {
-        chunks.set(count, chunk)
-        count = count + 1
-      }
+      reading.Data(chunk) => chunks.set(chunks.len(), chunk)
       reading.Eof => break
       reading.Error(err) => { log(err); exit(1) }
     }

@@ -178,6 +178,8 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             }
             return .unit;
         },
+        .set_contains => return boolean(a[0].map().entries.contains(key(imp.binds.get('T'), a[1]))),
+        .map_len => return .{ .int = @intCast(a[0].map().entries.count()) },
         .set_is_empty => return boolean(a[0].map().entries.count() == 0),
         .set_values => {
             const entries = a[0].map().entries.values();
