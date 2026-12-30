@@ -1,0 +1,25 @@
+// Maps: a long list built in one and read back, keys out of order, and String keys.
+task main() -> Unit {
+  let mut total = 0
+  let mut round = 0
+  loop {
+    if round == 40 { break }
+    let list = Map<Int, Int>.new()
+    let sparse = Map<Int, Int>.new()
+    let names = Map<String, Int>.new()
+    loop {
+      let i = list.len()
+      if i == 10000 { break }
+      list.set(i, i)
+      sparse.set(i * 7919 % 10007, i)
+      names.set("key \(i % 1000)", i)
+    }
+    for i in list.values() {
+      match list.get(i) { Some(x) => { total = total + x }; None => {} }
+      match sparse.get(i) { Some(x) => { total = total + x }; None => {} }
+    }
+    total = total + names.len()
+    round = round + 1
+  }
+  print("\(total)")
+}

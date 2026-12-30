@@ -4953,11 +4953,10 @@ fn compare_and_jump(op: String, holds: Bool) -> String {
 
 /// The slots that an instruction reads.
 fn reads(ins: Instruction) -> List<Int> {
-  match (ins.op, ins.with) {
-    ("GET", One(slot)) => [slot]
-    ("GETR", One(slot)) => [slot]
-    ("INC", Two(slot, _)) => [slot] // it can trap, so it always stays
-    ("WAIT_EVENT", Events(events)) => {
+  match ins.with {
+    One(slot) => if ins.op == "GET" || ins.op == "GETR" { [slot] } else { [] }
+    Two(slot, _) => if ins.op == "INC" { [slot] } else { [] } // it can trap, so it always stays
+    Events(events) => {
       let slots = Map<Int, Int>.new()
       for event in events { slots.set(slots.len(), event.slot) }
       slots.values()
@@ -4968,9 +4967,9 @@ fn reads(ins: Instruction) -> List<Int> {
 
 /// The slot that an instruction writes, or -1.
 fn writes(ins: Instruction) -> Int {
-  match (ins.op, ins.with) {
-    ("INC", Two(slot, _)) => slot
-    (_, One(slot)) => if is_store(ins.op) { slot } else { -1 }
+  match ins.with {
+    Two(slot, _) => if ins.op == "INC" { slot } else { -1 }
+    One(slot) => if is_store(ins.op) { slot } else { -1 }
     _ => -1
   }
 }
@@ -4983,34 +4982,112 @@ fn successors(code: Map<Int, Instruction>, i: Int) -> List<Int> {
   if ends(ins.op) || i + 1 >= code.len() { targets(ins) } else { targets(ins).append(i + 1) }
 }
 
-/// The slots live before each instruction. This goes back from each read to
-/// the writes that it can see, so it meets each slot once at an instruction.
-fn liveness(code: Map<Int, Instruction>, cleanups: List<Range>) -> Map<Int, Set<Int>> {
-  let live = Map<Int, Set<Int>>.new()
-  let before = Map<Int, List<Int>>.new()
-  let written = Map<Int, Int>.new()
-  for i in up_to(code.len()) {
-    live.set(i, Set<Int>.new())
-    written.set(i, writes(instruction_at(code, i)))
-    for next in successors(code, i) { before.set(next, list_at(before, next).append(i)) }
+/// What is live after each instruction that writes a slot, and which stores
+/// write one that is not.
+record Live { after: Map<Int, List<Int>>; dead: List<Int> }
+
+/// Where control can come in, or a range of a table begins or ends: from each
+/// of these to the next, instructions run in order and unwind to one place.
+fn block_starts(code: Map<Int, Instruction>, cleanups: List<Range>) -> List<Int> {
+  let starts = Set<Int>.new()
+  starts.insert(0)
+  for range in cleanups {
+    starts.insert(range.start)
+    starts.insert(range.end)
+    starts.insert(range.handler)
   }
+  let mut i = 0
+  for ins in code.values() {
+    i = i + 1
+    let to = targets(ins)
+    for start in to { starts.insert(start) }
+    if to.len() > 0 || ends(ins.op) { starts.insert(i) }
+  }
+  let made = Map<Int, Int>.new()
+  for at in up_to(code.len()) { if starts.contains(at) { made.set(made.len(), at) } }
+  made.values()
+}
+
+/// This finds what is live at the start of each block first, going back from
+/// the blocks that read a slot to those that do not write it, and then goes
+/// back through the instructions of each.
+fn liveness(code: Map<Int, Instruction>, cleanups: List<Range>) -> Live {
+  let starts = block_starts(code, cleanups)
+  let live = Map<Int, Set<Int>>.new()
+  let written = Map<Int, Set<Int>>.new()
+  let before = Map<Int, List<Int>>.new() // the blocks that can go on to this one
+  let guarded = Map<Int, List<Int>>.new() // the blocks that unwind to this one
   let queue = Map<Int, (Int, Int)>.new()
-  for i in up_to(code.len()) {
-    for slot in reads(instruction_at(code, i)) { make_live(live, queue, i, slot) }
+  let mut number = 0
+  for start in starts {
+    number = number + 1
+    let end = end_of(starts, number, code)
+    let writing = Set<Int>.new()
+    live.set(start, Set<Int>.new())
+    written.set(start, writing)
+    let mut i = start
+    loop {
+      let ins = instruction_at(code, i)
+      for slot in reads(ins) { if !writing.contains(slot) { make_live(live, queue, start, slot) } }
+      let slot = writes(ins)
+      if slot >= 0 { writing.insert(slot) }
+      i = i + 1
+      if i >= end { break }
+    }
+    for next in successors(code, end - 1) { before.set(next, list_at(before, next).append(start)) }
+    for range in cleanups {
+      if range.start <= start && start < range.end {
+        guarded.set(range.handler, list_at(guarded, range.handler).append(start))
+      }
+    }
   }
   let mut next = 0
   loop {
-    let (i, slot) = match queue.get(next) {
+    let (at, slot) = match queue.get(next) {
       Some(pair) => pair
-      None => return live
+      None => break
     }
-    for from in list_at(before, i) { if number_at(written, from) != slot { make_live(live, queue, from, slot) } }
+    for from in list_at(before, at) { if !slots_at(written, from).contains(slot) { make_live(live, queue, from, slot) } }
+    for from in list_at(guarded, at) { make_live(live, queue, from, slot) }
+    next = next + 1
+  }
+  let after = Map<Int, List<Int>>.new()
+  let dead = Map<Int, Int>.new()
+  number = 0
+  for start in starts {
+    number = number + 1
+    let end = end_of(starts, number, code)
+    let now = Set<Int>.new()
+    let held = Set<Int>.new() // live all through, for the handler
+    for next in successors(code, end - 1) { for slot in slots_at(live, next).values() { now.insert(slot) } }
     for range in cleanups {
-      if range.handler == i {
-        for k in up_to(range.end - range.start) { make_live(live, queue, range.start + k, slot) }
+      if range.start <= start && start < range.end {
+        for slot in slots_at(live, range.handler).values() { held.insert(slot) }
       }
     }
-    next = next + 1
+    let mut i = end - 1
+    loop {
+      let ins = instruction_at(code, i)
+      let slot = writes(ins)
+      if is_store(ins.op) && !now.contains(slot) { dead.set(dead.len(), i) }
+      if i == end - 1 { for kept in held.values() { now.insert(kept) } }
+      if slot >= 0 {
+        after.set(i, now.values())
+        if !held.contains(slot) { now.remove(slot) }
+      }
+      for read in reads(ins) { now.insert(read) }
+      if i == start { break }
+      i = i - 1
+    }
+  }
+  Live(after = after, dead = dead.values())
+}
+
+/// Where the block before number `next` ends.
+fn end_of(starts: List<Int>, next: Int, code: Map<Int, Instruction>) -> Int {
+  match starts.get(next) {
+    Some(start) => start
+    None => code.len()
   }
 }
 
@@ -5021,40 +5098,31 @@ fn list_at(lists: Map<Int, List<Int>>, i: Int) -> List<Int> {
   }
 }
 
-fn make_live(live: Map<Int, Set<Int>>, queue: Map<Int, (Int, Int)>, i: Int, slot: Int) -> Unit {
-  let slots = live_at(live, i)
+fn make_live(live: Map<Int, Set<Int>>, queue: Map<Int, (Int, Int)>, at: Int, slot: Int) -> Unit {
+  let slots = slots_at(live, at)
   if slots.contains(slot) { return }
   slots.insert(slot)
-  queue.set(queue.len(), (i, slot))
+  queue.set(queue.len(), (at, slot))
 }
 
-fn live_at(live: Map<Int, Set<Int>>, i: Int) -> Set<Int> {
-  match live.get(i) {
-    Some(slots) => slots
+fn slots_at(slots: Map<Int, Set<Int>>, i: Int) -> Set<Int> {
+  match slots.get(i) {
+    Some(all) => all
     None => Set<Int>.new()
   }
 }
 
 /// A store that nothing reads again only drops its value.
 fn remove_dead_stores(code: Map<Int, Instruction>, cleanups: List<Range>) -> Bool {
-  let live = liveness(code, cleanups)
-  let mut changed = false
-  for i in up_to(code.len()) {
-    let ins = instruction_at(code, i)
-    if is_store(ins.op) {
-      let mut read = false
-      for next in successors(code, i) { read = read || live_at(live, next).contains(writes(ins)) }
-      if !read {
-        code.set(i, match ins.op {
-          "SET" => instruction("DROP", Operand.Nothing)
-          "SETR" => instruction("DROPR", Operand.Nothing)
-          _ => gone()
-        })
-        changed = true
-      }
-    }
+  let dead = liveness(code, cleanups).dead
+  for i in dead {
+    code.set(i, match instruction_at(code, i).op {
+      "SET" => instruction("DROP", Operand.Nothing)
+      "SETR" => instruction("DROPR", Operand.Nothing)
+      _ => gone()
+    })
   }
-  changed
+  dead.len() > 0
 }
 
 /// Give locals of one type the same slot where they are never live at the same
@@ -5062,23 +5130,19 @@ fn remove_dead_stores(code: Map<Int, Instruction>, cleanups: List<Range>) -> Boo
 /// which a later local can share.
 fn share_slots(function: Function) -> Function {
   let code = numbered(function.code)
-  let live = liveness(code, function.cleanups)
-  let clashes = Set<(Int, Int)>.new() // one is written while the other is live
+  let width = function.slots.len()
+  let clashes = Set<Int>.new() // one is written while the other is live, as slot * width + other
   let named = Set<Int>.new()
-  for i in up_to(code.len()) {
-    let ins = instruction_at(code, i)
+  for ins in function.code {
     for slot in reads(ins) { named.insert(slot) }
-    let slot = writes(ins)
-    if slot >= 0 {
-      named.insert(slot)
-      let mut after = successors(code, i)
-      for range in function.cleanups { if range.start <= i && i < range.end { after = after.append(range.handler) } }
-      for next in after {
-        for other in live_at(live, next).values() {
-          clashes.insert((slot, other))
-          clashes.insert((other, slot))
-        }
-      }
+    if writes(ins) >= 0 { named.insert(writes(ins)) }
+  }
+  let live = liveness(code, function.cleanups).after
+  for i in live.keys() {
+    let slot = writes(instruction_at(code, i))
+    for other in list_at(live, i) {
+      clashes.insert(slot * width + other)
+      clashes.insert(other * width + slot)
     }
   }
   let moved = Map<Int, Int>.new()
@@ -5090,7 +5154,7 @@ fn share_slots(function: Function) -> Function {
       let mut to = sharing.len()
       if slot >= function.params {
         for i in down_from(sharing.len()) {
-          if number_at(types, i) == ty && fits_with(clashes, slot, list_at(sharing, i)) { to = i }
+          if number_at(types, i) == ty && fits_with(clashes, slot * width, list_at(sharing, i)) { to = i }
         }
       }
       types.set(to, ty)
@@ -5107,8 +5171,8 @@ fn share_slots(function: Function) -> Function {
   )
 }
 
-fn fits_with(clashes: Set<(Int, Int)>, slot: Int, others: List<Int>) -> Bool {
-  for other in others { if clashes.contains((slot, other)) { return false } }
+fn fits_with(clashes: Set<Int>, slot: Int, others: List<Int>) -> Bool {
+  for other in others { if clashes.contains(slot + other) { return false } }
   true
 }
 

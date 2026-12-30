@@ -24,7 +24,11 @@ const quantum = 10_000; // guest instructions per dispatch
 const turn_dispatches = 256; // task dispatches per loop iteration
 const validation_fuel = 5_000_000; // instructions per refinement validation
 const call_depth = 10_000;
+/// Collect after allocating three times what the last collection found in use:
+/// at least `gc_step`, and at most `gc_extra` more than was in use, so that a
+/// large heap does not fill several times its size with garbage.
 const gc_step = 4 << 20;
+const gc_extra = 32 << 20;
 /// Objects swept, and objects or list entries marked, per turn: each well
 /// under a millisecond, though marking does more when allocation calls for it.
 const sweep_step = 2048;
@@ -1367,7 +1371,7 @@ pub const Runtime = struct {
             },
             .map => {
                 const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                return if (m.key_ref or m.val_ref) m.entries.count() else 0;
+                return if (m.key_ref or m.val_ref) m.count() else 0;
             },
             else => 0,
         };
@@ -1392,10 +1396,11 @@ pub const Runtime = struct {
             },
             .map => {
                 const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                const entries = m.entries.values();
-                len = entries.len;
+                len = m.count();
                 const to = @min(len, from + step);
-                for (entries[from..to]) |e| {
+                if (m.list.len() > 0) {
+                    for (m.list.slice()[from..to]) |v| mark(gray, v.obj);
+                } else for (m.entries.values()[from..to]) |e| {
                     if (m.key_ref) mark(gray, e.key.obj);
                     if (m.val_ref) mark(gray, e.val.obj);
                 }
@@ -1424,6 +1429,7 @@ pub const Runtime = struct {
         rt.retrace.clear();
         rt.gc.live.add_all(gray);
         if (rt.gc_stress) rt.checkMarks();
+        rt.gc.born = rt.heap.recent - rt.gc.recent0;
         rt.gc.phase = .closing;
         rt.heap.color = .black;
         rt.handle_cursor = rt.handles;
@@ -1439,8 +1445,11 @@ pub const Runtime = struct {
         rt.heap.live = g.live.bytes;
         // What was allocated while this collection ran survived it unexamined:
         // it counts toward the next, and keeps the quiet-spell collection due.
+        // It is no measure of what the program keeps, so it does not put the
+        // next one off: that would let more survive that one, and so on.
         rt.heap.recent -= g.recent0;
-        rt.gc_threshold = @max(gc_step, g.live.bytes);
+        const kept = g.live.bytes -| g.born;
+        rt.gc_threshold = @max(gc_step, kept + @min(2 * kept, gc_extra));
         rt.handles_new -= g.handles0;
         rt.handle_threshold = @max(handle_step, g.open);
         rt.gc_work = g.work;
@@ -1538,6 +1547,8 @@ pub const Runtime = struct {
         handles0: usize = 0,
         recent_seen: usize = 0,
         handles_seen: usize = 0,
+        /// Bytes allocated while it marked: all of them count as live.
+        born: usize = 0,
         /// Objects and list entries this collection has gone through.
         work: usize = 0,
         /// A large map or array marking is part way through, and how far.
@@ -1584,6 +1595,7 @@ pub const Runtime = struct {
             },
             .map => {
                 const m: *value.MapObj = @fieldParentPtr("obj", obj);
+                if (m.val_ref) for (m.list.slice()) |v| mark(gray, v.obj);
                 if (m.key_ref or m.val_ref) for (m.entries.values()) |e| {
                     if (m.key_ref) mark(gray, e.key.obj);
                     if (m.val_ref) mark(gray, e.val.obj);
@@ -1652,7 +1664,7 @@ pub const Runtime = struct {
             .blob => value.Heap.blobSize(@as(*value.Blob, @fieldParentPtr("obj", obj)).len),
             .array => value.Heap.arraySize(@as(*value.Array, @fieldParentPtr("obj", obj)).len),
             .variant => value.Heap.variantSize(@as(*value.Variant, @fieldParentPtr("obj", obj)).len),
-            .map => @sizeOf(value.MapObj) + @as(*value.MapObj, @fieldParentPtr("obj", obj)).entries.count() * 64,
+            .map => @as(*value.MapObj, @fieldParentPtr("obj", obj)).size(),
             .source => @sizeOf(Task),
         };
     }
@@ -1665,6 +1677,7 @@ pub const Runtime = struct {
                 const m: *value.MapObj = @fieldParentPtr("obj", obj);
                 for (m.entries.keys()) |k| util.gpa.free(k);
                 m.entries.deinit(util.gpa);
+                m.list.deinit();
                 util.gpa.destroy(m);
             },
             .source => {
