@@ -370,6 +370,28 @@ task main() -> Unit {
   assert.equal(timer.stdout, 'released\n', timer.stderr);
 });
 
+test('a loop that never waits is collected while it runs', { skip: process.platform === 'win32', timeout: 60000 }, () => {
+  // Twenty thousand appends copy 1.6 GB of lists, of which one is in use at
+  // a time, and take a quarter of a million instructions: fewer than a turn
+  // may run, so the collector used to see none of it.
+  const r = runShell(`
+task main() -> Unit {
+  let mut list = [0]
+  let mut i = 0
+  loop {
+    if i == 20000 { break }
+    list = list.append(i)
+    i = i + 1
+  }
+  print("a list of \\(list.len())")
+}`, { env: { UVSTACK_GC_TRACE: '1' }, limit: process.platform === 'linux' ? 'ulimit -v 524288;' : '' });
+  assert.equal(r.stdout, 'a list of 20001\n', r.stderr);
+  const collections = r.stderr.split('\n').filter((line) => line.startsWith('gc: live '));
+  assert.ok(collections.length >= 50, `${collections.length} collections`);
+  const live = Math.max(...collections.map((line) => Number(line.match(/, (\d+)KB/)[1])));
+  assert.ok(live < 4096, `a collection found ${live} KB in use`);
+});
+
 test('a local the body will not read again does not keep its handle open', () => {
   // t is handed to keep() and never read after that, though main runs on:
   // the collector no longer counts its slot, so the timer is closed and its

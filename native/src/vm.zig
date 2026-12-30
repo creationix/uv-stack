@@ -493,10 +493,15 @@ pub const Runtime = struct {
         const owed = rt.assist();
         rt.collectStep((if (rt.gc_stress) @as(usize, 1) else collect_step) + owed, owed);
         rt.sweep(if (rt.gc_stress) 16 else sweep_step);
+        // The turn ends early once it has allocated a quarter of what makes
+        // a collection due, however few instructions that took: a loop that
+        // copies a long list allocates the list's size on every pass.
+        rt.heap.pause_at = rt.heap.recent + rt.gc_threshold / 4;
         var budget: usize = turn_dispatches;
         while (budget > 0) : (budget -= 1) {
             const task = rt.ready.shift() orelse break;
             rt.dispatch(task);
+            if (rt.heap.recent > rt.heap.pause_at) break;
         }
         if (rt.ready.count() > 0) return; // stay scheduled
         // Stay scheduled until the collection and sweep are done.
@@ -797,6 +802,10 @@ pub const Runtime = struct {
     /// `rp` and `rl` are the same for references.
     fn exec(rt: *Runtime, st: *Stack, running: ?*Task, limit: u64) Trap!Status {
         var fuel = limit;
+        // Only a task's slice may be cut short: a validator's fuel is its limit.
+        const outer = rt.heap.fuel;
+        rt.heap.fuel = if (running != null) &fuel else null;
+        defer rt.heap.fuel = outer;
         while (true) {
             const status = rt.run(st, running, &fuel) catch {
                 if (rt.raise(st, rt.cur)) continue;
