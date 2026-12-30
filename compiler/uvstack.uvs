@@ -1,0 +1,435 @@
+// The UVStack compiler, in UVStack. So far it is the lexer, a port of
+// src/compiler/lexer.js that gives the same tokens and the same errors.
+//
+//   uvstack tokens FILE    print each token of FILE as a line of JSON
+
+// ---- tokens
+
+/// A place in a source text. `col` counts UTF-16 units, as editors do.
+@wire record Pos { line: Int; col: Int }
+
+@wire enum Tok {
+  Id(String) = 1
+  Keyword(String) = 2
+  Op(String) = 3
+  Number(String) = 4 // as written, less its underscores: it may not fit an Int
+  Text(List<Part>) = 5
+  Data(Bytes) = 6
+  Newline = 7
+  Eof = 8
+}
+
+/// A piece of a string literal: characters, or the tokens of a `\(expr)`.
+@wire enum Part {
+  Chars(String) = 1
+  Code(List<Token>) = 2
+}
+
+@wire record Token { tok: Tok; pos: Pos }
+
+record CompileError { message: String; pos: Pos }
+
+// ---- lexer
+
+/// An offset into the source, and the position it stands for.
+record Place { offset: Int; pos: Pos }
+
+/// What stands at a place, if it is a token, and the offset after it.
+record Scan { tok: Option<Tok>; end: Int }
+
+/// The brackets that are open, innermost first, and whether a newline is
+/// only a space in each.
+enum Nest {
+  Outside
+  Inside(Bool, Nest)
+}
+
+/// The words that are not identifiers, each with its token.
+fn keywords() -> Map<String, Tok> {
+  let words = Map<String, Tok>.new()
+  for word in [
+    "fn", "task", "enum", "record", "newtype", "where", "let", "mut", "if", "else", "loop", "for",
+    "in", "match", "wait", "spawn", "defer", "return", "break", "continue", "true", "false"
+  ] { words.set(word, Tok.Keyword(word)) }
+  words
+}
+
+fn lex(src: Bytes, start: Pos, words: Map<String, Tok>) -> Result<List<Token>, CompileError> {
+  let toks = Map<Int, Token>.new()
+  let mut count = 0
+  let mut last = Tok.Newline // so that newlines before the first token are dropped
+  let mut nest = Nest.Outside
+  let mut here = Place(offset = 0, pos = start)
+  loop {
+    if here.offset >= src.len() { break }
+    let scan = scan(src, here, words)?
+    match scan.tok {
+      Some(tok) => {
+        if tok != Tok.Newline || !(newline_is_space(nest) || continues(last)) {
+          toks.set(count, Token(tok = tok, pos = here.pos))
+          count = count + 1
+          last = tok
+        }
+        nest = nested(nest, tok)
+      }
+      None => {}
+    }
+    here = advance(src, here, scan.end)
+  }
+  toks.set(count, Token(tok = Tok.Eof, pos = here.pos))
+  Ok(toks.values())
+}
+
+fn newline_is_space(nest: Nest) -> Bool {
+  match nest {
+    Inside(is_space, _) => is_space
+    Outside => false
+  }
+}
+
+fn nested(nest: Nest, tok: Tok) -> Nest {
+  match tok {
+    Op("(") => Nest.Inside(true, nest)
+    Op("[") => Nest.Inside(true, nest)
+    Op("{") => Nest.Inside(false, nest)
+    Op(op) => match nest {
+      Inside(_, outer) => if op == ")" || op == "]" || op == "}" { outer } else { nest }
+      Outside => nest
+    }
+    _ => nest
+  }
+}
+
+/// Does a newline after `tok` continue the construct, or repeat a newline?
+/// `>` does not continue one: it also closes type arguments, as in a record's
+/// `items: List<Item>`, where the line ends. The parser skips a newline after
+/// any binary operator, so a comparison still continues.
+fn continues(tok: Tok) -> Bool {
+  match tok {
+    Newline => true
+    Op(op) => op.bytes().len() == 2 || b"+-*/%<!,=:.".find(op.bytes()) != None
+    _ => false
+  }
+}
+
+/// Read what stands at `here`, which is before the end of the source.
+fn scan(src: Bytes, here: Place, words: Map<String, Tok>) -> Result<Scan, CompileError> {
+  let from = here.offset
+  let c = byte(src, from)
+  if c == 32 || c == 9 || c == 13 { return Ok(Scan(tok = None, end = from + 1)) }
+  if c == 10 { return Ok(Scan(tok = Some(Tok.Newline), end = from + 1)) }
+  if src.slice(from, from + 2) == b"//" {
+    let end = match src.find(b"\n", from) {
+      Some(end) => end
+      None => src.len()
+    }
+    return Ok(Scan(tok = None, end = end))
+  }
+  if c == 34 { return string_literal(src, here, words) } // '"'
+  if src.slice(from, from + 2) == b"b\"" { return byte_literal(src, here) }
+  if is_digit(c) { return number(src, here) }
+  if is_word(c) {
+    let end = word_end(src, from)
+    let word = text(src.slice(from, end))
+    let tok = match words.get(word) {
+      Some(keyword) => keyword
+      None => Tok.Id(word)
+    }
+    return Ok(Scan(tok = Some(tok), end = end))
+  }
+  let end = operator_end(src, from)
+  if end == from {
+    let quoted = text(text(character(src, from)).encode_json())
+    return Err(error(src, here, from, "unexpected character \(quoted)"))
+  }
+  Ok(Scan(tok = Some(Tok.Op(text(src.slice(from, end)))), end = end))
+}
+
+/// The end of the longest punctuation at `from`, or `from` if there is none.
+fn operator_end(src: Bytes, from: Int) -> Int {
+  let two = src.slice(from, from + 2)
+  for op in [b"->", b"=>", b"==", b"!=", b"<=", b">=", b"&&", b"||"] {
+    if two == op { return from + 2 }
+  }
+  if b"+-*/%<>=!.,:;(){}[]?@".find(src.slice(from, from + 1)) != None { from + 1 } else { from }
+}
+
+fn word_end(src: Bytes, from: Int) -> Int {
+  let mut end = from
+  loop {
+    if !is_word(byte(src, end)) { break }
+    end = end + 1
+  }
+  end
+}
+
+/// Digits, or `0x` and hex digits, with single underscores between them.
+fn number(src: Bytes, here: Place) -> Result<Scan, CompileError> {
+  let from = here.offset
+  let hex = src.slice(from, from + 2) == b"0x" && hex_digit(byte(src, from + 2)) >= 0
+  let mut end = if hex { from + 2 } else { from }
+  loop {
+    let at = if byte(src, end) == 95 && end > from { end + 1 } else { end } // '_'
+    let c = byte(src, at)
+    if !(is_digit(c) || hex && hex_digit(c) >= 0) { break }
+    end = at + 1
+  }
+  if is_word(byte(src, end)) { return Err(error(src, here, from, "malformed integer literal")) }
+  let mut digits = src.slice(from, end)
+  loop {
+    match digits.split_once_byte(95) {
+      Some((before, after)) => { digits = Bytes.concat([before, after]) }
+      None => break
+    }
+  }
+  Ok(Scan(tok = Some(Tok.Number(text(digits))), end = end))
+}
+
+fn string_literal(src: Bytes, here: Place, words: Map<String, Tok>) -> Result<Scan, CompileError> {
+  let mut parts: List<Part> = []
+  let mut chars = b""
+  let mut at = here.offset + 1
+  loop {
+    let end = plain_end(src, at)
+    chars = Bytes.concat([chars, src.slice(at, end)])
+    let c = byte(src, end)
+    if c == 34 { at = end + 1; break } // '"'
+    if c != 92 { return Err(error(src, here, here.offset, "unterminated string literal")) } // '\'
+    if byte(src, end + 1) == 40 { // '('
+      let from = end + 2
+      let to = interpolation_end(src, here, from)?
+      if !chars.is_empty() { parts = parts.append(Part.Chars(text(chars))) }
+      chars = b""
+      let code = lex(src.slice(from, to), advance(src, here, from).pos, words)?
+      parts = parts.append(Part.Code(code))
+      at = to + 1
+    } else {
+      let (made, after) = string_escape(src, here, end + 1)?
+      chars = Bytes.concat([chars, made])
+      at = after
+    }
+  }
+  if !chars.is_empty() || parts.len() == 0 { parts = parts.append(Part.Chars(text(chars))) }
+  Ok(Scan(tok = Some(Tok.Text(parts)), end = at))
+}
+
+/// The offset of the parenthesis that closes an interpolation, skipping
+/// nested strings.
+fn interpolation_end(src: Bytes, here: Place, from: Int) -> Result<Int, CompileError> {
+  let mut depth = 1
+  let mut at = from
+  loop {
+    let c = byte(src, at)
+    if c < 0 || c == 10 { return Err(error(src, here, here.offset, "unterminated interpolation")) }
+    if c == 34 {
+      at = at + 1
+      loop {
+        let inner = byte(src, at)
+        if inner < 0 || inner == 34 { break }
+        at = if inner == 92 { at + 2 } else { at + 1 }
+      }
+    }
+    if c == 40 { depth = depth + 1 }
+    if c == 41 { depth = depth - 1 }
+    if depth == 0 { return Ok(at) }
+    at = at + 1
+  }
+}
+
+fn byte_literal(src: Bytes, here: Place) -> Result<Scan, CompileError> {
+  let mut data = b""
+  let mut at = here.offset + 2
+  loop {
+    let end = plain_end(src, at)
+    let mut i = at
+    loop {
+      if i == end { break }
+      let c = byte(src, i)
+      if c < 32 || c > 126 { return Err(error(src, here, i, "byte literals hold ASCII characters; use \\xHH")) }
+      i = i + 1
+    }
+    data = Bytes.concat([data, src.slice(at, end)])
+    let c = byte(src, end)
+    if c == 34 { at = end + 1; break }
+    if c != 92 { return Err(error(src, here, here.offset, "unterminated byte literal")) }
+    let (made, after) = byte_escape(src, here, end + 1)?
+    data = Bytes.concat([data, made])
+    at = after
+  }
+  Ok(Scan(tok = Some(Tok.Data(data)), end = at))
+}
+
+/// The first quote, backslash or newline at or after `from`, or the end.
+fn plain_end(src: Bytes, from: Int) -> Int {
+  let mut at = from
+  loop {
+    let c = byte(src, at)
+    if c < 0 || c == 34 || c == 92 || c == 10 { return at }
+    at = at + 1
+  }
+}
+
+/// What the escape at `at`, after its backslash, stands for, and the offset
+/// after it.
+fn string_escape(src: Bytes, here: Place, at: Int) -> Result<(Bytes, Int), CompileError> {
+  if byte(src, at) != 117 { return simple_escape(src, here, at) } // 'u'
+  let mut end = at + 2
+  let mut scalar = 0
+  loop {
+    let digit = hex_digit(byte(src, end))
+    if digit < 0 || end == at + 8 { break }
+    scalar = scalar * 16 + digit
+    end = end + 1
+  }
+  let braced = byte(src, at + 1) == 123 && byte(src, end) == 125 && end > at + 2
+  if !braced || scalar > 0x10ffff || scalar >= 0xd800 && scalar <= 0xdfff {
+    return Err(error(src, here, at, "invalid \\u{...} escape"))
+  }
+  Ok((utf8(scalar), end + 1))
+}
+
+fn byte_escape(src: Bytes, here: Place, at: Int) -> Result<(Bytes, Int), CompileError> {
+  if byte(src, at) != 120 { return simple_escape(src, here, at) } // 'x'
+  let high = hex_digit(byte(src, at + 1))
+  let low = hex_digit(byte(src, at + 2))
+  if high < 0 || low < 0 { return Err(error(src, here, at, "\\x needs two hex digits")) }
+  Ok((Bytes.from_list([(high * 16 + low).low_byte()]), at + 3))
+}
+
+fn simple_escape(src: Bytes, here: Place, at: Int) -> Result<(Bytes, Int), CompileError> {
+  let made = match byte(src, at) {
+    92 => b"\\"
+    34 => b"\""
+    110 => b"\n"
+    114 => b"\r"
+    116 => b"\t"
+    48 => b"\0"
+    _ => return Err(error(src, here, at, "unknown escape \\\(text(character(src, at)))"))
+  }
+  Ok((made, at + 1))
+}
+
+fn error(src: Bytes, here: Place, at: Int, message: String) -> CompileError {
+  CompileError(message = message, pos = advance(src, here, at).pos)
+}
+
+/// The place at offset `to`, which is at or after `here`.
+fn advance(src: Bytes, here: Place, to: Int) -> Place {
+  let mut line = here.pos.line
+  let mut col = here.pos.col
+  let mut at = here.offset
+  loop {
+    if at >= to { break }
+    let c = byte(src, at)
+    if c == 10 {
+      line = line + 1
+      col = 1
+    } else if c < 128 || c >= 192 && c < 240 {
+      col = col + 1
+    } else if c >= 240 {
+      col = col + 2 // two units in UTF-16
+    }
+    at = at + 1
+  }
+  Place(offset = to, pos = Pos(line = line, col = col))
+}
+
+// ---- bytes and characters
+
+/// The byte at `i`, or -1 past the end.
+fn byte(src: Bytes, i: Int) -> Int {
+  match src.get(i) {
+    Some(b) => b.to_int()
+    None => -1
+  }
+}
+
+fn is_digit(c: Int) -> Bool { c >= 48 && c <= 57 }
+
+/// A letter, a digit or an underscore.
+fn is_word(c: Int) -> Bool {
+  c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || is_digit(c)
+}
+
+/// The value of a hex digit, or -1.
+fn hex_digit(c: Int) -> Int {
+  if is_digit(c) { return c - 48 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  -1
+}
+
+/// The bytes of the one character at `at`, or none at the end.
+fn character(src: Bytes, at: Int) -> Bytes {
+  let c = byte(src, at)
+  let size = if c < 192 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+  src.slice(at, at + size)
+}
+
+fn utf8(scalar: Int) -> Bytes {
+  if scalar < 0x80 { return Bytes.from_list([scalar.low_byte()]) }
+  let last = (0x80 + scalar % 64).low_byte()
+  if scalar < 0x800 { return Bytes.from_list([(0xc0 + scalar / 64).low_byte(), last]) }
+  let third = (0x80 + scalar / 64 % 64).low_byte()
+  if scalar < 0x10000 { return Bytes.from_list([(0xe0 + scalar / 4096).low_byte(), third, last]) }
+  Bytes.from_list([(0xf0 + scalar / 262144).low_byte(), (0x80 + scalar / 4096 % 64).low_byte(), third, last])
+}
+
+/// The source is checked to be UTF-8 when it is read, and is only ever cut
+/// between characters.
+fn text(bytes: Bytes) -> String {
+  match String.from_utf8(bytes) {
+    Some(s) => s
+    None => "\u{fffd}"
+  }
+}
+
+// ---- command line
+
+task main() -> Unit {
+  let given = args()
+  let path = match (given.get(0), given.get(1)) {
+    (Some("tokens"), Some(path)) => path
+    _ => usage()
+  }
+  let src = read(path)
+  if String.from_utf8(src) == None { fail("\(path): not UTF-8") }
+  match lex(src, Pos(line = 1, col = 1), keywords()) {
+    Ok(toks) => { for tok in toks { print(text(tok.encode_json())) } }
+    Err(err) => fail("\(err.pos.line):\(err.pos.col): \(err.message)")
+  }
+}
+
+fn usage() -> Never {
+  eprint("usage: uvstack tokens FILE")
+  exit(2)
+}
+
+fn fail(message: String) -> Never {
+  eprint(message)
+  exit(1)
+}
+
+/// The whole of a file.
+task read(path: String) -> Bytes {
+  let opening = fs.open(path, Read)
+  let file = wait {
+    opening.Opened(file) => file
+    opening.Error(err) => { log(err); exit(1) }
+  }
+  defer file.close()
+  let chunks = Map<Int, Bytes>.new()
+  let mut count = 0
+  loop {
+    let reading = file.read(1048576)
+    wait {
+      reading.Data(chunk) => {
+        chunks.set(count, chunk)
+        count = count + 1
+      }
+      reading.Eof => break
+      reading.Error(err) => { log(err); exit(1) }
+    }
+  }
+  Bytes.concat(chunks.values())
+}

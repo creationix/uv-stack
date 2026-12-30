@@ -26,6 +26,7 @@ export function lex(src, line0 = 1, col0 = 1) {
   const pos = () => ({ line, col });
   const err = (msg, at = pos()) => { throw new CompileError(msg, at); };
   const adv = (n = 1) => { for (let i = 0; i < n; i++) { if (src[p++] === '\n') { line++; col = 1; } else col++; } };
+  const char = () => (p < src.length ? String.fromCodePoint(src.codePointAt(p)) : ''); // whole, for a message
   const push = (t, v, at) => toks.push({ t, v, line: at.line, col: at.col });
 
   const escape = (bytesMode) => {
@@ -45,7 +46,7 @@ export function lex(src, line0 = 1, col0 = 1) {
       adv(m[0].length);
       return cp;
     }
-    return err(`unknown escape \\${c ?? ''}`, at);
+    return err(`unknown escape \\${char()}`, at);
   };
 
   while (p < src.length) {
@@ -119,7 +120,7 @@ export function lex(src, line0 = 1, col0 = 1) {
       continue;
     }
     const op = PUNCT.find((s) => src.startsWith(s, p));
-    if (!op) err(`unexpected character ${JSON.stringify(c)}`);
+    if (!op) err(`unexpected character ${JSON.stringify(char())}`);
     adv(op.length);
     if ('([{'.includes(op)) open.push(op);
     else if (')]}'.includes(op)) open.pop();
