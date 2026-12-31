@@ -8,6 +8,8 @@ const module = @import("module.zig");
 const cat = @import("catalog.zig");
 const verify = @import("verify.zig");
 const value = @import("value.zig");
+const map = @import("map.zig");
+const lower = @import("lower.zig");
 const wire = @import("wire.zig");
 const json = @import("json.zig");
 const corelib = @import("corelib.zig");
@@ -16,18 +18,23 @@ const host = @import("host.zig");
 const Ty = types.Ty;
 const Value = value.Value;
 const Obj = value.Obj;
+const Ins = lower.Ins;
 const K = cat.K;
 
 pub const Trap = error{Trap};
 
-const quantum = 10_000; // guest instructions per dispatch
+const quantum = 10_000; // fuel per dispatch: about as many guest instructions
+const call_cost = 8;
 const turn_dispatches = 256; // task dispatches per loop iteration
-const validation_fuel = 5_000_000; // instructions per refinement validation
+const validation_fuel = 5_000_000; // fuel per refinement validation
 const call_depth = 10_000;
-/// Collect after allocating three times what the last collection found in use:
-/// at least `gc_step`, and at most `gc_extra` more than was in use, so that a
-/// large heap does not fill several times its size with garbage.
+/// A minor collection is due after this many bytes, or a quarter of what is in
+/// use if that is more.
 const gc_step = 4 << 20;
+/// A major one is due once minor ones have found twice as much in use as the
+/// last major one did: at least `old_step` more, and at most `gc_extra`, so
+/// that a large heap does not fill with old garbage.
+const old_step = 8 << 20;
 const gc_extra = 32 << 20;
 /// Objects swept, and objects or list entries marked, per turn: each well
 /// under a millisecond, though marking does more when allocation calls for it.
@@ -112,16 +119,20 @@ pub const Wait = struct { task: *Task, arms: []Arm };
 
 // -------------------------------------------------------------------- tasks
 
-fn truth(b: bool) Value {
-    return .{ .int = @intFromBool(b) };
-}
-
 pub const Frame = struct {
-    func: *const verify.Function,
+    code: *const lower.Code,
     pc: u32 = 0,
-    /// This frame's first scalar local and first reference local.
+    /// This frame's first scalar slot and first reference slot.
     sbase: usize,
     rbase: usize,
+
+    inline fn at(frame: *const Frame, ip: [*]const Ins) u32 {
+        return @intCast(ip - frame.code.ins.ptr);
+    }
+    /// The place in the body of what the frame is doing, for cleanup ranges.
+    fn place(frame: *const Frame) u32 {
+        return frame.code.places[frame.pc].at;
+    }
 };
 
 /// A guest call stack: one array of scalars and one of references. Each
@@ -168,35 +179,50 @@ pub const Stack = struct {
         st.resize(func.stack_s, func.stack_r);
         st.frames.list.ensureTotalCapacityPrecise(util.gpa, func.depth) catch util.oom();
     }
-    /// Enter `func`, whose arguments are on top of the two stacks.
-    fn enter(st: *Stack, func: *const verify.Function) void {
-        const sbase = st.sp - func.scalar_params;
-        const rbase = st.rp - func.ref_params;
-        const s_operands = sbase + func.scalar_locals;
-        const r_operands = rbase + func.ref_locals;
-        st.ensure(s_operands + func.max_s, r_operands + func.max_r);
-        @memset(st.s[st.sp..s_operands], Value.unit);
-        @memset(st.r[st.rp..r_operands], Value.nil);
-        st.sp = s_operands;
-        st.rp = r_operands;
-        st.frames.push(.{ .func = func, .sbase = sbase, .rbase = rbase });
+    /// Enter `code`, whose arguments are its first slots, at the two bases.
+    inline fn enter(st: *Stack, code: *const lower.Code, sbase: usize, rbase: usize) void {
+        if (sbase + code.scalars > st.s.len or rbase + code.refs > st.r.len) {
+            // What is there to move ends with the arguments.
+            st.sp = sbase + code.func.scalar_params;
+            st.rp = rbase + code.func.ref_params;
+            st.ensure(sbase + code.scalars, rbase + code.refs);
+        }
+        st.frames.push(.{ .code = code, .sbase = sbase, .rbase = rbase });
     }
-    fn init(func: *const verify.Function, scalars: []const Value, refs: []const Value) Stack {
+    inline fn top(st: *Stack) *Frame {
+        const frames = st.frames.slice();
+        return &frames.ptr[frames.len - 1];
+    }
+    /// Say that the innermost frame has nothing but its locals.
+    fn settle(st: *Stack, frame: *const Frame) void {
+        st.sp = frame.sbase + frame.code.func.scalar_locals;
+        st.rp = frame.rbase + frame.code.func.ref_locals;
+    }
+    /// The task's slice ends with the innermost frame about to run `ip`.
+    fn leave(st: *Stack, frame: *Frame, ip: [*]const Ins) Status {
+        frame.pc = frame.at(ip);
+        st.settle(frame);
+        const depth = frame.code.func.depths[frame.code.place(frame.pc, false)];
+        st.sp += depth.s;
+        st.rp += depth.r;
+        return .yield;
+    }
+    fn init(code: *const lower.Code, scalars: []const Value, refs: []const Value) Stack {
         var st: Stack = .{};
-        st.reserve(func);
+        st.reserve(code.func);
         @memcpy(st.s[0..scalars.len], scalars);
         @memcpy(st.r[0..refs.len], refs);
-        st.sp = scalars.len;
-        st.rp = refs.len;
-        st.enter(func);
+        st.enter(code, 0, 0);
+        st.settle(st.top());
         return st;
     }
     /// Like `init`, with the arguments in declaration order.
-    fn initOrdered(func: *const verify.Function, args: []const Value) Stack {
+    fn initOrdered(code: *const lower.Code, args: []const Value) Stack {
         var st: Stack = .{};
-        st.reserve(func);
-        for (func.params, args) |t, v| st.push(v, t.isRef());
-        st.enter(func);
+        st.reserve(code.func);
+        for (code.func.params, args) |t, v| st.push(v, t.isRef());
+        st.enter(code, 0, 0);
+        st.settle(st.top());
         return st;
     }
     fn deinit(st: *Stack) void {
@@ -216,45 +242,10 @@ pub const Stack = struct {
     }
 };
 
-/// Pop `dst.len` values, last on top, each from the stack its mask bit names.
-fn gather(dst: []Value, mask: u64, sp: *[*]Value, rp: *[*]Value) void {
-    var i = dst.len;
-    while (i > 0) {
-        i -= 1;
-        if (value.refAt(mask, i)) {
-            rp.* -= 1;
-            dst[i] = rp.*[0];
-        } else {
-            sp.* -= 1;
-            dst[i] = sp.*[0];
-        }
-    }
-}
-/// Push `src` in order, each value onto the stack its mask bit names.
-fn spread(src: []const Value, mask: u64, sp: *[*]Value, rp: *[*]Value) void {
-    for (src, 0..) |v, i| {
-        if (value.refAt(mask, i)) {
-            rp.*[0] = v;
-            rp.* += 1;
-        } else {
-            sp.*[0] = v;
-            sp.* += 1;
-        }
-    }
-}
-/// Pop the arguments of a call in declaration order.
-fn gatherArgs(dst: []Value, params: []const *const Ty, sp: *[*]Value, rp: *[*]Value) void {
-    var i = dst.len;
-    while (i > 0) {
-        i -= 1;
-        if (params[i].isRef()) {
-            rp.* -= 1;
-            dst[i] = rp.*[0];
-        } else {
-            sp.* -= 1;
-            dst[i] = sp.*[0];
-        }
-    }
+/// Fill `dst` from the slots that an instruction lists.
+inline fn gather(dst: []Value, slots: []const u32, s: [*]const Value, r: [*]const Value) void {
+    @setRuntimeSafety(false);
+    for (dst, slots[0..dst.len]) |*v, slot| v.* = if (slot & lower.ref_bit != 0) r[slot & ~lower.ref_bit] else s[slot];
 }
 
 const Failure = struct { trap: TrapInfo, seq: u64, observed: bool = false };
@@ -278,6 +269,8 @@ pub const Task = struct {
     queues: [2]KindQ = .{ .{}, .{} },
     /// On `Runtime.retrace`.
     retrace: bool = false,
+    /// No collection has started since it was made.
+    young: bool = true,
 
     pub fn of(v: Value) *Task {
         return @fieldParentPtr("src", Source.of(v));
@@ -295,7 +288,8 @@ pub const Runtime = struct {
     loop: *uv.uv_loop_t,
     args: []const []const u8,
     heap: value.Heap = .{},
-    consts: [][]Value = &.{},
+    /// Each function as it runs, and its constants.
+    codes: []lower.Code = &.{},
     idle: uv.uv_idle_t = undefined,
     quiet: uv.uv_timer_t = undefined,
     scheduled: bool = false,
@@ -323,45 +317,56 @@ pub const Runtime = struct {
     finishing: bool = false,
     /// The trap being propagated while `error.Trap` unwinds.
     cur: TrapInfo = .{ .code = "", .message = "" },
+    /// Bytes allocated that make a collection due.
     gc_threshold: usize = gc_step,
-    /// Handles created since the last collection, and how many trigger the next.
+    /// How much the last collection left in use, and how much makes a major one due.
+    in_use: usize = 0,
+    major_at: usize = old_step,
+    /// Handles created since the last major collection, and how many trigger the next.
     handles_new: usize = 0,
     handle_threshold: usize = handle_step,
     gc_stress: bool = false,
     gc_trace: bool = false,
-    /// What the last collection left to sweep: its marked objects survive.
-    sweeping: ?*Obj = null,
+    /// The large objects the last collection left to sweep: the marked ones survive.
+    sweeping: util.Vec(*Obj) = .{},
+    /// After a major collection, the old ones too.
+    sweeping_old: util.Vec(*Obj) = .{},
     /// The collection under way.
     gc: Cycle = .{},
     /// Where marking's walks of the task and handle lists stand; whatever
     /// unlinks a task or handle moves these past it.
     task_cursor: ?*Task = null,
     handle_cursor: ?*host.Handle = null,
-    /// Tasks marking had reached that have run since: traced again when marking ends.
+    /// Marked tasks that have run since: traced again when marking ends.
     retrace: util.Vec(*Task) = .{},
-    /// How many objects and list entries the last collection went through.
-    gc_work: usize = 0,
+    /// How many objects and list entries the last minor and the last major
+    /// collection went through.
+    gc_work: [2]usize = .{ 0, 0 },
+    cycles: usize = 0,
     scratch: [65536]u8 = undefined,
 
-    pub fn init(rt: *Runtime, prog: *const verify.Program, loop: *uv.uv_loop_t, args: []const []const u8, stress: bool) void {
+    pub fn init(rt: *Runtime, prog: *const verify.Program, loop: *uv.uv_loop_t, args: []const []const u8, stress: bool, pooled: bool) void {
         rt.* = .{ .prog = prog, .loop = loop, .args = args, .gc_stress = stress };
-        rt.heap.pooled = !stress;
+        rt.heap.pooled = pooled;
+        rt.heap.pages.poison = stress;
         _ = uv.uv_idle_init(loop, &rt.idle);
         rt.idle.data = rt;
         _ = uv.uv_timer_init(loop, &rt.quiet);
         rt.quiet.data = rt;
         uv.uv_unref(@ptrCast(&rt.quiet)); // never keeps the loop alive by itself
+        lower.plan(prog);
         // Constants are materialized once; string and byte constants stay pinned.
-        rt.consts = util.alloc([]Value, prog.functions.len);
-        for (prog.functions, rt.consts) |f, *slots| {
-            slots.* = util.alloc(Value, f.consts.len);
-            for (f.consts, slots.*) |c, *slot| switch (c) {
+        rt.codes = util.alloc(lower.Code, prog.functions.len);
+        for (prog.functions, rt.codes) |*f, *code| {
+            const consts = util.alloc(Value, f.consts.len);
+            for (f.consts, consts) |c, *slot| switch (c) {
                 .int => |n| slot.* = .{ .int = n },
                 .string, .bytes => |data| {
                     slot.* = rt.heap.bytes(data);
                     rt.heap.pin(slot.obj);
                 },
             };
+            code.* = .{ .func = f, .consts = consts, .scalars = f.scalar_locals + f.max_s, .refs = f.ref_locals + f.max_r };
         }
     }
 
@@ -402,7 +407,7 @@ pub const Runtime = struct {
         ev.seq = rt.seq;
         if (src.disposed) return rt.discard(ev);
         rt.seq += 1;
-        if (ev.payload) |v| if (!ev.scalar) rt.heap.shade(v.obj);
+        if (ev.payload) |v| if (!ev.scalar) rt.heap.shade(&src.obj, v.obj);
         const k = &src.kinds[kind];
         k.q.push(ev);
         if (src.one_shot) rt.spend(src, &.{}) else if (k.waiter) |w| rt.reevaluate(w);
@@ -443,7 +448,7 @@ pub const Runtime = struct {
         task.* = .{ .src = .{ .role = .task, .one_shot = true }, .result_ref = func.result.isRef() };
         task.src.kinds = &task.queues; // Done, Error
         rt.heap.track(&task.src.obj, @sizeOf(Task));
-        task.stack = Stack.init(func, scalars, refs);
+        task.stack = Stack.init(rt.codeOf(fi), scalars, refs);
         task.next = rt.tasks;
         if (rt.tasks) |head| head.prev = task;
         rt.tasks = task;
@@ -482,20 +487,29 @@ pub const Runtime = struct {
         // finishes at once if the program, between its slices, allocates
         // another threshold of bytes, or half a threshold of handles: a
         // dropped handle holds a descriptor until a collection closes it.
+        // A minor one also makes way for the major one that handles call for.
         const g = &rt.gc;
         if (g.phase == .idle) {
             const due = rt.heap.recent > rt.gc_threshold or rt.handles_new > rt.handle_threshold;
-            if (due or (rt.gc_stress and rt.ready.count() > 0)) rt.startCycle();
-        } else if (rt.heap.recent - g.recent0 > rt.gc_threshold or rt.handles_new - g.handles0 > rt.handle_threshold / 2) {
+            // A dropped handle may be old, so handles call for a major one, and
+            // minor ones leave the count alone.
+            // Under stress, one in four is.
+            const major = rt.in_use > rt.major_at or rt.handles_new > rt.handle_threshold or (rt.gc_stress and rt.cycles % 4 == 0);
+            if (due or (rt.gc_stress and rt.ready.count() > 0)) rt.startCycle(major);
+        } else if (rt.heap.recent - g.recent0 > rt.gc_threshold or rt.handles_new - g.handles0 > rt.handle_threshold / 2 or
+            (!g.major and rt.handles_new > rt.handle_threshold))
+        {
             g.forced = true;
             rt.collect();
         }
-        if (rt.gc_stress and g.phase == .marking) rt.checkEdges();
+        if (rt.gc_stress and g.phase != .closing) rt.checkEdges();
         // Under stress, mark one object or list entry per turn, besides what
         // allocation calls for, and sweep 16, so the program runs against a
         // collection and a sweep half done.
         const owed = rt.assist();
-        rt.collectStep((if (rt.gc_stress) @as(usize, 1) else collect_step) + owed, owed);
+        // A minor collection has little to do, and what is made before it ends
+        // survives it, so it gets all of a slice's time.
+        rt.collectStep((if (rt.gc_stress) @as(usize, 1) else if (g.major) collect_step else std.math.maxInt(usize) - owed) + owed, owed);
         rt.sweep(if (rt.gc_stress) 16 else sweep_step);
         // The turn ends early once it has allocated a quarter of what makes
         // a collection due, however few instructions that took: a loop that
@@ -509,7 +523,7 @@ pub const Runtime = struct {
         }
         if (rt.ready.count() > 0) return; // stay scheduled
         // Stay scheduled until the collection and sweep are done.
-        if ((rt.gc.phase != .idle or rt.sweeping != null) and rt.task_count > 0) return;
+        if ((rt.gc.phase != .idle or rt.unswept()) and rt.task_count > 0) return;
         rt.scheduled = false;
         _ = uv.uv_idle_stop(&rt.idle);
         if (rt.task_count == 0) return rt.finish();
@@ -525,7 +539,7 @@ pub const Runtime = struct {
     fn onQuiet(t: [*c]uv.uv_timer_t) callconv(.c) void {
         const rt: *Runtime = @ptrCast(@alignCast(t.*.data));
         if (rt.scheduled or rt.gc.phase != .idle) return;
-        rt.startCycle();
+        rt.startCycle(true);
         rt.gc.quiet = true;
         rt.schedule(); // turns run its slices
 
@@ -583,16 +597,13 @@ pub const Runtime = struct {
     }
     /// Continue unwinding from where the innermost frame stopped: its pc is
     /// the instruction that trapped, RESUME, the wait a parked task is at, or
-    /// the next instruction of a preempted one. A caller is stopped at its call.
+    /// the next instruction of a preempted one, and a caller's its call.
     fn unwindFrames(rt: *Runtime, st: *Stack) bool {
-        var innermost = true;
-        while (st.frames.len() > 0) : (innermost = false) {
-            const frame = &st.frames.slice()[st.frames.len() - 1];
-            const at = if (innermost) frame.pc else frame.pc - 1;
-            if (verify.handlerAt(frame.func.cleanups, at)) |handler| {
-                frame.pc = handler;
-                st.sp = frame.sbase + frame.func.scalar_locals;
-                st.rp = frame.rbase + frame.func.ref_locals;
+        while (st.frames.len() > 0) {
+            const frame = st.top();
+            if (verify.cleanupAt(frame.code.func.cleanups, frame.place())) |i| {
+                frame.pc = frame.code.handlers[i];
+                st.settle(frame);
                 return true;
             }
             st.sp = frame.sbase;
@@ -610,10 +621,7 @@ pub const Runtime = struct {
     fn masked(st: *Stack) bool {
         if (st.unwinding != null) return true;
         const frames = st.frames.slice();
-        for (frames, 0..) |f, i| {
-            const at = if (i == frames.len - 1) f.pc else f.pc - 1;
-            if (verify.inRange(f.func.masked, at)) return true;
-        }
+        for (frames) |*f| if (verify.inRange(f.code.func.masked, f.place())) return true;
         return false;
     }
 
@@ -768,7 +776,7 @@ pub const Runtime = struct {
     /// Run a non-suspending function to completion (deferred calls, validators).
     /// `args` are in declaration order.
     pub fn callSync(rt: *Runtime, fi: u32, args: []const Value, fuel: u64) Trap!Value {
-        var stack = Stack.initOrdered(&rt.prog.functions[fi], args);
+        var stack = Stack.initOrdered(rt.codeOf(fi), args);
         const status = rt.exec(&stack, null, fuel) catch |e| {
             const info = rt.cur;
             rt.unwind(&stack);
@@ -791,19 +799,6 @@ pub const Runtime = struct {
         return (try rt.callSync(ty.validator, &.{s}, validation_fuel)).boolean;
     }
 
-    fn constsOf(rt: *const Runtime, func: *const verify.Function) [*]const Value {
-        const index = (@intFromPtr(func) - @intFromPtr(rt.prog.functions.ptr)) / @sizeOf(verify.Function);
-        return rt.consts[index].ptr;
-    }
-
-    /// The interpreter loop. The verifier has already proved operand types,
-    /// stack depths and branch targets, so no handler inspects a value to
-    /// find out what it is. The innermost frame's state is kept in locals
-    /// (`pc`, the two stack pointers, the two local bases, `code`) and written
-    /// back only when control leaves the frame.
-    ///
-    /// `sp` and `sl` are the scalar stack and this frame's scalar locals;
-    /// `rp` and `rl` are the same for references.
     fn exec(rt: *Runtime, st: *Stack, running: ?*Task, limit: u64) Trap!Status {
         var fuel = limit;
         // Only a task's slice may be cut short: a validator's fuel is its limit.
@@ -822,426 +817,577 @@ pub const Runtime = struct {
         }
     }
 
+    /// The interpreter loop, over the register code that `lower` makes of a
+    /// function. The verifier has already proved types, stack depths and
+    /// branch targets, so no handler inspects a value to find out what it is.
+    ///
+    /// `s` and `r` are the scalar and reference slots of the innermost frame,
+    /// and `ip` its next instruction: they are written back only when control
+    /// leaves the frame. Fuel is spent by loops and calls, so there, and at a
+    /// wait, is where a task can be interrupted.
     fn run(rt: *Runtime, st: *Stack, running: ?*Task, fuel: *u64) Trap!Status {
-        const prog = rt.prog;
-        const tys = prog.tys;
+        @setRuntimeSafety(false);
+        const heap = &rt.heap;
+        const tys = rt.prog.tys;
 
-        var frame: *Frame = &st.frames.slice()[st.frames.len() - 1];
-        var code: [*]const module.Instr = frame.func.code.ptr;
-        var consts = rt.constsOf(frame.func);
-        var sl: [*]Value = st.s.ptr + frame.sbase;
-        var rl: [*]Value = st.r.ptr + frame.rbase;
-        var sp: [*]Value = st.s.ptr + st.sp; // one past the top scalar
-        var rp: [*]Value = st.r.ptr + st.rp; // one past the top reference
-        var pc: u32 = frame.pc;
+        var frame = st.top();
+        var s: [*]Value = st.s.ptr + frame.sbase;
+        var r: [*]Value = st.r.ptr + frame.rbase;
+        var ip: [*]const Ins = frame.code.ins.ptr + frame.pc;
         // A trap leaves the innermost frame at the instruction that raised it.
-        errdefer frame.pc = pc - 1;
+        errdefer frame.pc = frame.at(ip);
 
-        while (fuel.* > 0) : (fuel.* -= 1) {
-            const ins = code[pc];
-            pc += 1;
-            switch (ins.op) {
-                // ---- constants
-                .unit => {
-                    sp[0] = .unit;
-                    sp += 1;
-                },
-                .boolean => {
-                    sp[0] = .{ .int = ins.a };
-                    sp += 1;
-                },
-                .byte => {
-                    sp[0] = .{ .int = ins.a };
-                    sp += 1;
-                },
-                .int => {
-                    sp[0] = consts[ins.a];
-                    sp += 1;
-                },
-                .string, .bytes => {
-                    rp[0] = consts[ins.a];
-                    rp += 1;
-                },
+        sw: switch (ip[0].op) {
+            .ext => unreachable,
+            .mov => {
+                s[ip[0].a] = s[ip[0].b];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .movr => {
+                r[ip[0].a] = r[ip[0].b];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .loadi => {
+                s[ip[0].a] = .{ .int = ip[0].int() };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .loadr => {
+                r[ip[0].a] = frame.code.consts[ip[0].b];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- the scalar stack
-                .get => {
-                    sp[0] = sl[ins.a];
-                    sp += 1;
-                },
-                .set => {
-                    sp -= 1;
-                    sl[ins.a] = sp[0];
-                },
-                .drop => sp -= 1,
-                .dup => {
-                    sp[0] = (sp - 1)[0];
-                    sp += 1;
-                },
-                .swap => std.mem.swap(Value, &(sp - 1)[0], &(sp - 2)[0]),
+            // ---- Int arithmetic and Bool negation
+            .add => {
+                const x = @addWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
+                if (x[1] != 0) return rt.overflow();
+                s[ip[0].a].int = x[0];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .addi => {
+                const x = @addWithOverflow(s[ip[0].b].int, Ins.small(ip[0].c));
+                if (x[1] != 0) return rt.overflow();
+                s[ip[0].a].int = x[0];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .sub => {
+                const x = @subWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
+                if (x[1] != 0) return rt.overflow();
+                s[ip[0].a].int = x[0];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .mul => {
+                const x = @mulWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
+                if (x[1] != 0) return rt.overflow();
+                s[ip[0].a].int = x[0];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .div => {
+                const a = s[ip[0].b].int;
+                const b = s[ip[0].c].int;
+                if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
+                if (b == -1 and a == std.math.minInt(i64)) return rt.overflow();
+                s[ip[0].a].int = @divTrunc(a, b);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .rem => {
+                const a = s[ip[0].b].int;
+                const b = s[ip[0].c].int;
+                if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
+                s[ip[0].a].int = if (b == -1) 0 else @rem(a, b);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .lowb => {
+                s[ip[0].a].int = s[ip[0].b].int & 0xff;
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .not => {
+                s[ip[0].a].int = s[ip[0].b].int ^ 1;
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- the reference stack
-                .getr => {
-                    rp[0] = rl[ins.a];
-                    rp += 1;
-                },
-                .setr => {
-                    rp -= 1;
-                    rl[ins.a] = rp[0];
-                },
-                .dropr => rp -= 1,
-                .dupr => {
-                    rp[0] = (rp - 1)[0];
-                    rp += 1;
-                },
-                .swapr => std.mem.swap(Value, &(rp - 1)[0], &(rp - 2)[0]),
+            // ---- comparison
+            .lt => {
+                s[ip[0].a] = Value.of(s[ip[0].b].int < s[ip[0].c].int);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .le => {
+                s[ip[0].a] = Value.of(s[ip[0].b].int <= s[ip[0].c].int);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .eq => {
+                s[ip[0].a] = Value.of(s[ip[0].b].int == s[ip[0].c].int);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .eqs => {
+                s[ip[0].a] = Value.of(sameBytes(r[ip[0].b], r[ip[0].c]));
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .is => {
+                s[ip[0].a] = Value.of(r[ip[0].b].variant().tag == ip[0].c);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- fused forms: each does what the sequence in its comment does
-                .tee => sl[ins.a] = (sp - 1)[0], // SET a; GET a
-                .teer => rl[ins.a] = (rp - 1)[0], // SETR a; GETR a
-                .iaddi => { // INT k; IADD
-                    const r = @addWithOverflow((sp - 1)[0].int, consts[ins.a].int);
-                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0].int = r[0];
-                },
-                .inc => { // GET a; INT k; IADD; SET a
-                    const r = @addWithOverflow(sl[ins.a].int, consts[ins.b].int);
-                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    sl[ins.a].int = r[0];
-                },
-                .jilt => { // ILT; JTRUE
-                    sp -= 2;
-                    if (sp[0].int < sp[1].int) pc = ins.a;
-                },
-                .jigt => {
-                    sp -= 2;
-                    if (sp[0].int > sp[1].int) pc = ins.a;
-                },
-                .jile => {
-                    sp -= 2;
-                    if (sp[0].int <= sp[1].int) pc = ins.a;
-                },
-                .jige => {
-                    sp -= 2;
-                    if (sp[0].int >= sp[1].int) pc = ins.a;
-                },
-                .jieq => {
-                    sp -= 2;
-                    if (sp[0].int == sp[1].int) pc = ins.a;
-                },
-                .jine => {
-                    sp -= 2;
-                    if (sp[0].int != sp[1].int) pc = ins.a;
-                },
+            // ---- control
+            .jmp => {
+                ip = frame.code.ins.ptr + ip[0].a;
+                continue :sw ip[0].op;
+            },
+            inline .loop_lt, .loop_len, .loop_gt => |op| {
+                const x = @addWithOverflow(s[ip[0].a].int, Ins.small(ip[0].c));
+                if (x[1] != 0) return rt.overflow();
+                s[ip[0].a].int = x[0];
+                const more = switch (op) {
+                    .loop_lt => x[0] < s[ip[0].b].int,
+                    .loop_len => x[0] < r[ip[0].b].array().len,
+                    else => x[0] > Ins.small(ip[0].b),
+                };
+                if (!more) {
+                    ip = frame.code.ins.ptr + ip[1].c;
+                    continue :sw ip[0].op;
+                }
+                const cost = ip[1].b;
+                const head = frame.code.ins.ptr + ip[1].a;
+                if (fuel.* <= cost) return st.leave(frame, head);
+                fuel.* -= cost;
+                ip = head + 1; // the test there has been done
+                continue :sw ip[0].op;
+            },
+            .loop => {
+                const cost = ip[0].b;
+                ip = frame.code.ins.ptr + ip[0].a;
+                if (fuel.* <= cost) return st.leave(frame, ip);
+                fuel.* -= cost;
+                continue :sw ip[0].op;
+            },
+            inline .jlt, .jle, .jeq, .jne => |op| {
+                const a = s[ip[0].a].int;
+                const b = s[ip[0].b].int;
+                ip = if (switch (op) {
+                    .jlt => a < b,
+                    .jle => a <= b,
+                    .jeq => a == b,
+                    else => a != b,
+                }) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            inline .jlti, .jlei, .jgti, .jgei, .jeqi, .jnei => |op| {
+                const a = s[ip[0].a].int;
+                const b = Ins.small(ip[0].b);
+                ip = if (switch (op) {
+                    .jlti => a < b,
+                    .jlei => a <= b,
+                    .jgti => a > b,
+                    .jgei => a >= b,
+                    .jeqi => a == b,
+                    else => a != b,
+                }) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            inline .jeqs, .jnes => |op| {
+                ip = if (sameBytes(r[ip[0].a], r[ip[0].b]) == (op == .jeqs)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            inline .jeqk, .jnek => |op| {
+                ip = if (sameBytes(r[ip[0].a], frame.code.consts[ip[0].b]) == (op == .jeqk)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            .jgelen => {
+                ip = if (s[ip[0].a].int >= r[ip[0].b].array().len) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            inline .jis, .jisnt => |op| {
+                ip = if ((r[ip[0].a].variant().tag == ip[0].b) == (op == .jis)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            inline .jempty, .jfull => |op| {
+                ip = if ((r[ip[0].a].blob().len == 0) == (op == .jempty)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            .@"switch" => {
+                ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + r[ip[0].a].variant().tag];
+                continue :sw ip[0].op;
+            },
+            .switchi => {
+                ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + @as(usize, @intCast(s[ip[0].a].int))];
+                continue :sw ip[0].op;
+            },
+            .search => {
+                const case: u32 = if (ip[0].d != 0) @intCast(s[ip[0].a].int) else r[ip[0].a].variant().tag;
+                const listed = frame.code.args[ip[0].c + 1 ..][0..frame.code.args[ip[0].c]];
+                ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + lower.search(listed, case)];
+                continue :sw ip[0].op;
+            },
+            .part => {
+                s[ip[0].a] = r[ip[0].b].variant().fields()[ip[0].c];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .partr => {
+                r[ip[0].a] = r[ip[0].b].variant().fields()[ip[0].c];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- Int arithmetic and Bool negation
-                .iadd => {
-                    sp -= 1;
-                    const r = @addWithOverflow((sp - 1)[0].int, sp[0].int);
-                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0].int = r[0];
-                },
-                .isub => {
-                    sp -= 1;
-                    const r = @subWithOverflow((sp - 1)[0].int, sp[0].int);
-                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0].int = r[0];
-                },
-                .imul => {
-                    sp -= 1;
-                    const r = @mulWithOverflow((sp - 1)[0].int, sp[0].int);
-                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0].int = r[0];
-                },
-                .idiv => {
-                    sp -= 1;
-                    const a = (sp - 1)[0].int;
-                    const b = sp[0].int;
-                    if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
-                    if (b == -1 and a == std.math.minInt(i64)) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0].int = @divTrunc(a, b);
-                },
-                .irem => {
-                    sp -= 1;
-                    const a = (sp - 1)[0].int;
-                    const b = sp[0].int;
-                    if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
-                    (sp - 1)[0].int = if (b == -1) 0 else @rem(a, b);
-                },
-                .not => (sp - 1)[0] = truth(!(sp - 1)[0].boolean),
+            // ---- aggregates
+            .record => {
+                const mask = tys[ip[0].b].mask;
+                const args = frame.code.args[ip[0].c..];
+                const made = heap.newArray(args[0], mask);
+                gather(made.items(), args[1..], s, r);
+                r[ip[0].a] = .{ .obj = &made.obj };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .case => {
+                const args = frame.code.args[ip[0].c..];
+                const tag = args[args[0] + 1];
+                const made = heap.newVariant(tag, args[0]);
+                made.mask = tys[ip[0].b].cases[tag].mask;
+                gather(made.fields(), args[1..], s, r);
+                r[ip[0].a] = .{ .obj = &made.obj };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .empty => {
+                r[ip[0].a] = heap.variant(ip[0].c, &.{}, 0);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .field => {
+                s[ip[0].a] = r[ip[0].b].array()[ip[0].c];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .fieldr => {
+                r[ip[0].a] = r[ip[0].b].array()[ip[0].c];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .put => {
+                r[ip[0].a].array()[ip[0].c] = s[ip[0].b];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .putr => {
+                const into = r[ip[0].a];
+                const v = r[ip[0].b];
+                into.array()[ip[0].c] = v;
+                heap.shade(into.obj, v.obj);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .list_len => {
+                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].array().len) };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .list_at => {
+                const items = r[ip[0].b].array();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                s[ip[0].a] = items[i];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .list_atr => {
+                const items = r[ip[0].b].array();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                r[ip[0].a] = items[i];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .list_new => {
+                const args = frame.code.args[ip[0].c..];
+                const made = heap.newArray(args[0], if (ip[0].b != 0) ~@as(u64, 0) else 0);
+                gather(made.items(), args[1..], s, r);
+                r[ip[0].a] = .{ .obj = &made.obj };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- ordered comparison
-                .ilt => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].int < sp[0].int);
-                },
-                .igt => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].int > sp[0].int);
-                },
-                .ile => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].int <= sp[0].int);
-                },
-                .ige => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].int >= sp[0].int);
-                },
-                .blt => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].byte < sp[0].byte);
-                },
-                .bgt => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].byte > sp[0].byte);
-                },
-                .ble => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].byte <= sp[0].byte);
-                },
-                .bge => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].byte >= sp[0].byte);
-                },
+            // ---- refinements and codecs
+            .refine => {
+                const x = r[ip[0].b]; // stays in its slot while the validator runs
+                r[ip[0].a] = if (try rt.validate(tys[ip[0].c], x)) heap.some(x, true) else heap.none();
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .encode, .encode_json => |op| {
+                const x = if (ip[0].d == 1) s[ip[0].b] else r[ip[0].b];
+                const t = tys[ip[0].c];
+                r[ip[0].a] = if (op == .encode) try wire.encode(rt, t, x) else try json.encode(rt, t, x);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .decode, .decode_json => |op| {
+                const data = r[ip[0].b].blob();
+                const t = tys[ip[0].c];
+                r[ip[0].a] = if (op == .decode) try wire.decode(rt, t, data) else try json.decode(rt, t, data);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- equality
-                .eq_int => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].int == sp[0].int);
-                },
-                .eq_bool => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].boolean == sp[0].boolean);
-                },
-                .eq_byte => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].byte == sp[0].byte);
-                },
-                .eq_bytes => {
-                    rp -= 2;
-                    sp[0] = truth(std.mem.eql(u8, rp[0].blob(), rp[1].blob()));
-                    sp += 1;
-                },
+            // ---- calls, tasks and waits
+            .call => {
+                if (fuel.* <= call_cost) return st.leave(frame, ip);
+                fuel.* -= call_cost;
+                if (st.frames.len() >= call_depth) return rt.trap("StackOverflow", "call depth limit exceeded", .{});
+                frame.pc = frame.at(ip); // a caller stands at its call
+                const callee = rt.codeOf(ip[0].a);
+                // Its arguments are in place: they are its first locals.
+                st.enter(callee, frame.sbase + ip[0].c, frame.rbase + ip[1].a);
+                frame = st.top();
+                s = st.s.ptr + frame.sbase;
+                r = st.r.ptr + frame.rbase;
+                ip = callee.ins.ptr;
+                continue :sw ip[0].op;
+            },
+            inline .ret, .retr, .reti => |op| {
+                const result: Value = switch (op) {
+                    .ret => s[ip[0].a],
+                    .retr => r[ip[0].a],
+                    else => .{ .int = Ins.small(ip[0].a) },
+                };
+                _ = st.frames.pop();
+                if (st.frames.len() == 0) return .{ .done = result };
+                frame = st.top();
+                s = st.s.ptr + frame.sbase;
+                r = st.r.ptr + frame.rbase;
+                ip = frame.code.ins.ptr + frame.pc;
+                (if (op == .retr) r else s)[ip[0].b] = result;
+                ip += 2;
+                continue :sw ip[0].op;
+            },
+            .spawn => {
+                const callee = &rt.prog.functions[ip[0].a];
+                const task = rt.spawn(ip[0].a, (s + ip[0].c)[0..callee.scalar_params], (r + ip[1].a)[0..callee.ref_params]);
+                r[ip[0].b] = task.src.val();
+                ip += 2;
+                continue :sw ip[0].op;
+            },
+            .fail => return rt.trap("Fail", "{s}", .{r[ip[0].a].blob()}),
+            .@"resume" => {
+                frame.pc = frame.at(ip);
+                return .unwind;
+            },
+            .cancel => {
+                rt.cancel(Task.of(r[ip[0].a]));
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .native => {
+                const imp = &rt.prog.imports[ip[0].b];
+                const slots = frame.code.args[ip[0].c..];
+                var few: [8]Value = undefined;
+                const args = if (slots[0] <= few.len) few[0..slots[0]] else util.alloc(Value, slots[0]);
+                defer if (args.len > few.len) util.gpa.free(args);
+                gather(args, slots[1..], s, r);
+                const result = try corelib.call(rt, imp, args);
+                if (ip[0].d == 1) s[ip[0].a] = result;
+                if (ip[0].d == 2) r[ip[0].a] = result;
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .wait => {
+                const task = running.?;
+                const specs = frame.code.waits[ip[0].a];
+                const arms = util.alloc(Arm, specs.len);
+                errdefer util.gpa.free(arms);
+                // Validate every arm before touching any queue or registration.
+                for (specs, 0..) |spec, i| {
+                    const src = Source.of(r[spec.local]);
+                    if (src.disposed) return rt.trap("ClosedSource", "wait on a disposed source", .{});
+                    const q = &src.kinds[spec.kind];
+                    for (arms[0..i]) |prev| if (prev.q == q) return rt.trap("DuplicateArm", "two arms name the same source and kind", .{});
+                    if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
+                    arms[i] = .{ .q = q, .target = spec.target };
+                }
+                st.settle(frame);
+                frame.pc = frame.at(ip); // parked at the wait itself, for unwinding
+                return rt.waitOn(st, task, arms);
+            },
+            .await => {
+                // Submit a UV operation and wait for whichever event its request publishes.
+                const task = running.?;
+                const imp = &rt.prog.imports[ip[0].a];
+                const slots = frame.code.args[ip[0].c..];
+                var few: [8]Value = undefined;
+                const args = if (slots[0] <= few.len) few[0..slots[0]] else util.alloc(Value, slots[0]);
+                defer if (args.len > few.len) util.gpa.free(args);
+                gather(args, slots[1..], s, r);
+                const src = Source.of(try corelib.call(rt, imp, args));
+                const targets = frame.code.targets[ip[0].b..][0..src.kinds.len];
+                const arms = util.alloc(Arm, targets.len);
+                errdefer util.gpa.free(arms);
+                for (targets, arms, src.kinds) |target, *arm, *q| {
+                    if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
+                    arm.* = .{ .q = q, .target = target };
+                }
+                st.settle(frame);
+                task.awaiting = src; // no local holds the request, so the task keeps it alive
+                frame.pc = frame.at(ip); // parked at the wait itself, for unwinding
+                return rt.waitOn(st, task, arms);
+            },
 
-                // ---- control
-                .jmp => pc = ins.a,
-                .jtrue => {
-                    sp -= 1;
-                    if (sp[0].boolean) pc = ins.a;
-                },
-                .jfalse => {
-                    sp -= 1;
-                    if (!sp[0].boolean) pc = ins.a;
-                },
-                .@"switch" => {
-                    // Replace the value with its case's fields and branch on the case.
-                    rp -= 1;
-                    const v = rp[0].variant();
-                    spread(v.fields(), v.mask, &sp, &rp);
-                    pc = frame.func.tables[ins.b][v.tag];
-                },
-
-                // ---- aggregates
-                .record => {
-                    const t = tys[ins.a];
-                    const made = rt.heap.newArray(t.items.len, t.mask);
-                    gather(made.items(), t.mask, &sp, &rp);
-                    rp[0] = .{ .obj = &made.obj };
-                    rp += 1;
-                },
-                .field => {
-                    rp -= 1;
-                    sp[0] = rp[0].array()[ins.b];
-                    sp += 1;
-                },
-                .fieldr => {
-                    const item = (rp - 1)[0].array()[ins.b];
-                    (rp - 1)[0] = item;
-                },
-                .case => {
-                    const c = &tys[ins.a].cases[ins.b];
-                    const made = rt.heap.newVariant(ins.b, c.fields.len);
-                    if (c.fields.len > 0) {
-                        gather(made.fields(), c.mask, &sp, &rp);
-                        made.mask = c.mask;
-                    }
-                    rp[0] = .{ .obj = &made.obj };
-                    rp += 1;
-                },
-                .list_len => {
-                    rp -= 1;
-                    sp[0] = .{ .int = @intCast(rp[0].array().len) };
-                    sp += 1;
-                },
-                .list_at => {
-                    rp -= 1;
-                    const items = rp[0].array();
-                    const index = (sp - 1)[0].int;
-                    if (index < 0 or index >= items.len) return rt.trap("IndexOutOfRange", "list index {d} is out of range for length {d}", .{ index, items.len });
-                    (sp - 1)[0] = items[@intCast(index)];
-                },
-                .list_atr => {
-                    sp -= 1;
-                    const items = (rp - 1)[0].array();
-                    const index = sp[0].int;
-                    if (index < 0 or index >= items.len) return rt.trap("IndexOutOfRange", "list index {d} is out of range for length {d}", .{ index, items.len });
-                    (rp - 1)[0] = items[@intCast(index)];
-                },
-
-                // ---- refinements and codecs
-                .refine => {
-                    const s = (rp - 1)[0]; // stays on the stack while the validator runs
-                    const refined = if (try rt.validate(tys[ins.a], s)) rt.heap.some(s, true) else rt.heap.none();
-                    (rp - 1)[0] = refined;
-                },
-                .base => {}, // a refinement is represented by its base string
-                .encode, .encode_json => {
-                    // The root is usually a reference; a scalar root moves from one stack to the other.
-                    const t = tys[ins.a];
-                    if (!t.isRef()) {
-                        sp -= 1;
-                        rp[0] = sp[0];
-                        rp += 1;
-                    }
-                    const packet = if (ins.op == .encode) try wire.encode(rt, t, (rp - 1)[0]) else try json.encode(rt, t, (rp - 1)[0]);
-                    (rp - 1)[0] = packet;
-                },
-                .decode => {
-                    const result = try wire.decode(rt, tys[ins.a], (rp - 1)[0].blob());
-                    (rp - 1)[0] = result;
-                },
-                .decode_json => {
-                    const result = try json.decode(rt, tys[ins.a], (rp - 1)[0].blob());
-                    (rp - 1)[0] = result;
-                },
-
-                // ---- calls, tasks and waits
-                .call => {
-                    if (st.frames.len() >= call_depth) return rt.trap("StackOverflow", "call depth limit exceeded", .{});
-                    frame.pc = pc;
-                    st.sp = sp - st.s.ptr;
-                    st.rp = rp - st.r.ptr;
-                    st.enter(&prog.functions[ins.a]); // may move the frame list and both value arrays
-                    frame = &st.frames.slice()[st.frames.len() - 1];
-                    code = frame.func.code.ptr;
-                    consts = rt.constsOf(frame.func);
-                    sl = st.s.ptr + frame.sbase;
-                    rl = st.r.ptr + frame.rbase;
-                    sp = st.s.ptr + st.sp;
-                    rp = st.r.ptr + st.rp;
-                    pc = 0;
-                },
-                .spawn => {
-                    const callee = &prog.functions[ins.a];
-                    sp -= callee.scalar_params;
-                    rp -= callee.ref_params;
-                    const task = rt.spawn(ins.a, sp[0..callee.scalar_params], rp[0..callee.ref_params]);
-                    rp[0] = task.src.val();
-                    rp += 1;
-                },
-                .ret, .retr, .ret_unit => {
-                    const result = switch (ins.op) {
-                        .ret => (sp - 1)[0],
-                        .retr => (rp - 1)[0],
-                        else => Value.unit,
-                    };
-                    const finished = st.frames.pop().?;
-                    st.sp = finished.sbase;
-                    st.rp = finished.rbase;
-                    if (st.frames.len() == 0) return .{ .done = result };
-                    // The result lands where the callee's arguments began.
-                    frame = &st.frames.slice()[st.frames.len() - 1];
-                    code = frame.func.code.ptr;
-                    consts = rt.constsOf(frame.func);
-                    sl = st.s.ptr + frame.sbase;
-                    rl = st.r.ptr + frame.rbase;
-                    sp = st.s.ptr + st.sp;
-                    rp = st.r.ptr + st.rp;
-                    pc = frame.pc;
-                    if (ins.op == .retr) {
-                        rp[0] = result;
-                        rp += 1;
-                    } else {
-                        sp[0] = result;
-                        sp += 1;
-                    }
-                },
-                .fail => return rt.trap("Fail", "{s}", .{(rp - 1)[0].blob()}),
-                .@"resume" => {
-                    frame.pc = pc - 1;
-                    st.sp = sp - st.s.ptr;
-                    st.rp = rp - st.r.ptr;
-                    return .unwind;
-                },
-                .cancel => {
-                    rp -= 1;
-                    rt.cancel(Task.of(rp[0]));
-                    sp[0] = .unit;
-                    sp += 1;
-                },
-                .uv, .native => {
-                    // Imports take their arguments in declaration order.
-                    const imp = &prog.imports[ins.a];
-                    var few: [8]Value = undefined;
-                    const args = if (imp.params.len <= few.len) few[0..imp.params.len] else util.alloc(Value, imp.params.len);
-                    defer if (imp.params.len > few.len) util.gpa.free(args);
-                    gatherArgs(args, imp.params, &sp, &rp);
-                    const result = try corelib.call(rt, imp, args);
-                    if (imp.result.isRef()) {
-                        rp[0] = result;
-                        rp += 1;
-                    } else {
-                        sp[0] = result;
-                        sp += 1;
-                    }
-                },
-                .wait_event => {
-                    const task = running.?;
-                    const specs = frame.func.waits[ins.a];
-                    const arms = util.alloc(Arm, specs.len);
-                    errdefer util.gpa.free(arms);
-                    // Validate every arm before touching any queue or registration.
-                    for (specs, 0..) |spec, i| {
-                        const src = Source.of(rl[spec.local]);
-                        if (src.disposed) return rt.trap("ClosedSource", "wait on a disposed source", .{});
-                        const q = &src.kinds[spec.kind];
-                        for (arms[0..i]) |prev| if (prev.q == q) return rt.trap("DuplicateArm", "two arms name the same source and kind", .{});
-                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
-                        arms[i] = .{ .q = q, .target = spec.target };
-                    }
-                    st.sp = sp - st.s.ptr;
-                    st.rp = rp - st.r.ptr;
-                    frame.pc = pc - 1; // parked at the wait itself, for unwinding
-                    return rt.waitOn(st, task, arms);
-                },
-                .await => {
-                    // Submit a UV operation and wait for whichever event its request publishes.
-                    const task = running.?;
-                    const imp = &prog.imports[ins.a];
-                    var few: [8]Value = undefined;
-                    const args = if (imp.params.len <= few.len) few[0..imp.params.len] else util.alloc(Value, imp.params.len);
-                    defer if (imp.params.len > few.len) util.gpa.free(args);
-                    gatherArgs(args, imp.params, &sp, &rp);
-                    const src = Source.of(try corelib.call(rt, imp, args));
-                    const targets = frame.func.tables[ins.b];
-                    const arms = util.alloc(Arm, targets.len);
-                    errdefer util.gpa.free(arms);
-                    for (targets, arms, src.kinds) |target, *arm, *q| {
-                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
-                        arm.* = .{ .q = q, .target = target };
-                    }
-                    st.sp = sp - st.s.ptr;
-                    st.rp = rp - st.r.ptr;
-                    task.awaiting = src; // no local holds the request, so the task keeps it alive
-                    frame.pc = pc - 1; // parked at the wait itself, for unwinding
-                    return rt.waitOn(st, task, arms);
-                },
-                _ => unreachable, // rejected by the verifier
-            }
+            // ---- the library's most frequent operations
+            .bytes_len => {
+                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].blob().len) };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .map_len => {
+                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].map().len) };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .map_get => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                r[ip[0].a] = if (find(how, r[ip[0].b], s, r, ip[0].c)) |v| heap.some(v, how.ref) else heap.none();
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .map_get_to => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                if (find(how, r[ip[0].b], s, r, ip[0].c)) |v| {
+                    if (how.ref) r[ip[0].a] = v else s[ip[0].a] = v;
+                    ip = frame.code.ins.ptr + ip[1].a;
+                } else ip = frame.code.ins.ptr + ip[1].b;
+                continue :sw ip[0].op;
+            },
+            .map_set => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                const m = r[ip[0].a].map();
+                const v = if (how.ref) r[ip[0].c] else s[ip[0].c];
+                if (how.string) m.put(heap, map.Bytes, .{}, r[ip[0].b], v) else m.put(heap, map.Int, .{}, s[ip[0].b], v);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .set_has => {
+                s[ip[0].a] = Value.of(find(@bitCast(ip[0].d), r[ip[0].b], s, r, ip[0].c) != null);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .set_add => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                const m = r[ip[0].a].map();
+                if (how.string) m.put(heap, map.Bytes, .{}, r[ip[0].b], .unit) else m.put(heap, map.Int, .{}, s[ip[0].b], .unit);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .array_at => {
+                const items = r[ip[0].b].map().items().?;
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                s[ip[0].a] = items[i];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .array_atr => {
+                const items = r[ip[0].b].map().items().?;
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                r[ip[0].a] = items[i];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .array_set => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                const m = r[ip[0].a].map();
+                const at = s[ip[0].b];
+                if (@as(u64, @bitCast(at.int)) >= m.len) return rt.outOfRange(at.int, m.len);
+                m.put(heap, map.Int, .{}, at, if (how.ref) r[ip[0].c] else s[ip[0].c]);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .array_push => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                r[ip[0].a].map().push(heap, if (how.ref) r[ip[0].b] else s[ip[0].b]);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .bytes_at => {
+                const data = r[ip[0].b].blob();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i >= data.len) return rt.outOfRange(@bitCast(i), data.len);
+                s[ip[0].a] = Value.of(data[i]);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .bytes_get => {
+                const data = r[ip[0].b].blob();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                r[ip[0].a] = if (i < data.len) heap.some(Value.of(data[i]), false) else heap.none();
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .bytes_get_to => {
+                const data = r[ip[0].b].blob();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i < data.len) {
+                    s[ip[0].a] = Value.of(data[i]);
+                    ip = frame.code.ins.ptr + ip[1].a;
+                } else ip = frame.code.ins.ptr + ip[1].b;
+                continue :sw ip[0].op;
+            },
+            .list_get => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                const items = r[ip[0].b].array();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                r[ip[0].a] = if (i < items.len) heap.some(items[i], how.ref) else heap.none();
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .list_get_to => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                const items = r[ip[0].b].array();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i < items.len) {
+                    if (how.ref) r[ip[0].a] = items[i] else s[ip[0].a] = items[i];
+                    ip = frame.code.ins.ptr + ip[1].a;
+                } else ip = frame.code.ins.ptr + ip[1].b;
+                continue :sw ip[0].op;
+            },
         }
-        frame.pc = pc;
-        st.sp = sp - st.s.ptr;
-        st.rp = rp - st.r.ptr;
-        return .yield;
+    }
+    fn overflow(rt: *Runtime) Trap {
+        @branchHint(.cold);
+        return rt.trap("Overflow", "integer overflow", .{});
+    }
+    pub fn outOfRange(rt: *Runtime, index: i64, len: usize) Trap {
+        @branchHint(.cold);
+        return rt.trap("IndexOutOfRange", "index {d} is out of range for length {d}", .{ index, len });
+    }
+    inline fn find(how: lower.Keyed, m: Value, s: [*]const Value, r: [*]const Value, k: u32) ?Value {
+        return if (how.string) m.map().find(map.Bytes, .{}, r[k]) else m.map().find(map.Int, .{}, s[k]);
+    }
+    inline fn sameBytes(a: Value, b: Value) bool {
+        const x = a.blob();
+        const y = b.blob();
+        return x.len == y.len and std.mem.eql(u8, x, y);
+    }
+    /// The register code of a function, made when it first runs.
+    inline fn codeOf(rt: *Runtime, index: usize) *const lower.Code {
+        const code = &rt.codes[index];
+        if (code.ins.len == 0) lower.lower(rt.prog, rt.codes, code);
+        return code;
     }
 
     // ------------------------------------------------------------- GC
@@ -1252,11 +1398,16 @@ pub const Runtime = struct {
     ///
     /// - New objects are marked and queued for tracing (`Heap.color`).
     /// - Arrays, variants and blobs never change once filled. A reference
-    ///   stored later, in a map, a source's queue or a handle, or pinned,
-    ///   passes through `Heap.shade`, which queues it.
-    /// - A stack changes only when its task runs or is made ready: a task
-    ///   that marking has reached and that then runs is traced again in
-    ///   the one pause, when marking ends (`retrace`).
+    ///   stored later, in a map, a source's queue or a handle, passes through
+    ///   `Heap.shade`, which queues it.
+    /// - A stack changes only when its task runs or is made ready: a marked
+    ///   task that does is traced again when marking ends (`retrace`).
+    ///
+    /// Most collections are minor. What the last one marked is still marked,
+    /// and marking passes over it, so the work is in proportion to what is new
+    /// and still in use. The same two rules, kept between collections too, see
+    /// to what is old and has changed. A major collection starts with nothing
+    /// marked, and finds what was old and has died since.
     ///
     /// Then the handles nothing reached are closed, a slice at a time, and
     /// the objects that existed when marking ended are swept, a slice at a
@@ -1266,11 +1417,13 @@ pub const Runtime = struct {
     /// it, and native work by pinning a request that names it as owner. One
     /// that nothing reaches is closed, exactly as `close()` would, and kept
     /// until libuv has released it. A closed handle stays a root until then.
-    fn startCycle(rt: *Runtime) void {
+    fn startCycle(rt: *Runtime, major: bool) void {
         rt.sweep(std.math.maxInt(usize));
+        rt.cycles += 1;
         const g = &rt.gc;
         g.* = .{
             .phase = .marking,
+            .major = major,
             .recent0 = rt.heap.recent,
             .handles0 = rt.handles_new,
             .recent_seen = rt.heap.recent,
@@ -1278,21 +1431,32 @@ pub const Runtime = struct {
             .started = uv.uv_hrtime(),
         };
         rt.heap.color = .gray;
-        for (rt.stdio) |s| if (s) |handle| rt.heap.shade(&handle.src.obj);
+        if (major) {
+            rt.heap.pages.restart();
+            rt.heap.gray.clear();
+        }
+        // Tasks that have run are marked, or were: a minor collection traces
+        // them again, and once more those that run while it marks.
+        for (rt.retrace.slice()) |task| {
+            task.retrace = false;
+            if (!major) rt.heap.gray.push(&task.src.obj);
+        }
+        rt.retrace.clear();
+        for (rt.stdio) |s| if (s) |handle| rt.heap.root(&handle.src.obj);
         // Drop what native code has since unpinned, and mark the rest.
         const pinned = rt.heap.pinned.slice();
         var still: usize = 0;
         for (pinned) |obj| if (obj.pins > 0) {
-            rt.heap.shade(obj);
+            rt.heap.root(obj);
             pinned[still] = obj;
             still += 1;
         } else {
-            obj.listed = false;
+            obj.flags.listed = false;
         };
         rt.heap.pinned.list.shrinkRetainingCapacity(still);
         // Last, so traced first: the root task then runs against a marking
         // that has already traced it, which is when a missing barrier shows.
-        if (rt.root) |root| rt.heap.shade(&root.src.obj);
+        if (rt.root) |root| rt.heap.root(&root.src.obj);
         // Every task is a root, as is every closed handle: both lists are
         // walked a slice at a time.
         rt.task_cursor = rt.tasks;
@@ -1310,12 +1474,13 @@ pub const Runtime = struct {
         const handles = rt.handles_new - g.handles_seen;
         g.recent_seen = rt.heap.recent;
         g.handles_seen = rt.handles_new;
-        return 2 * rt.gc_work * bytes / rt.gc_threshold + 2 * rt.gc_work * handles / @max(1, rt.handle_threshold / 2);
+        const work = rt.gc_work[@intFromBool(g.major)];
+        return 2 * work * bytes / rt.gc_threshold + 2 * work * handles / @max(1, rt.handle_threshold / 2);
     }
 
     /// Run a whole collection now, finishing the one under way if any.
     pub fn collect(rt: *Runtime) void {
-        if (rt.gc.phase == .idle) rt.startCycle();
+        if (rt.gc.phase == .idle) rt.startCycle(true);
         rt.collectStep(std.math.maxInt(usize), std.math.maxInt(usize));
     }
 
@@ -1344,15 +1509,17 @@ pub const Runtime = struct {
                     rt.gc.big_at = 0;
                 } else trace(gray, obj);
             } else if (rt.task_cursor) |task| {
-                rt.task_cursor = task.next;
-                rt.heap.shade(&task.src.obj);
+                // New tasks are at the front of the list.
+                rt.task_cursor = if (task.young or rt.gc.major) task.next else null;
+                task.young = false;
+                rt.heap.root(&task.src.obj);
             } else if (rt.handle_cursor) |handle| {
                 rt.handle_cursor = handle.next;
-                if (handle.closed) rt.heap.shade(&handle.src.obj);
+                if (handle.closed) rt.heap.root(&handle.src.obj);
             } else rt.finishMarking(),
             .closing => if (rt.handle_cursor) |handle| {
                 rt.handle_cursor = handle.next;
-                if (!handle.src.obj.marked) {
+                if (!handle.src.obj.marked()) {
                     // Nothing reached it: keep it, and what it holds, for its close.
                     mark(gray, &handle.src.obj);
                     rt.gc.live.add_all(gray);
@@ -1362,24 +1529,21 @@ pub const Runtime = struct {
         };
     }
 
-    /// How many references a map or array holds.
+    /// How many references a store or array holds.
     fn refCount(obj: *Obj) usize {
         return switch (obj.kind) {
             .array => {
                 const a: *value.Array = @fieldParentPtr("obj", obj);
                 return if (a.mask != 0) a.len else 0;
             },
-            .map => {
-                const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                return if (m.key_ref or m.val_ref) m.count() else 0;
-            },
+            .store => @as(*map.Store, @fieldParentPtr("obj", obj)).refCount(),
             else => 0,
         };
     }
     fn chunk(rt: *const Runtime) usize {
         return if (rt.gc_stress) stress_chunk else trace_chunk;
     }
-    /// Trace the next chunk of the large map or array under way.
+    /// Trace the next chunk of the large store or array under way.
     fn traceChunk(rt: *Runtime, obj: *Obj) void {
         const g = &rt.gc;
         const gray = &rt.heap.gray;
@@ -1391,29 +1555,18 @@ pub const Runtime = struct {
                 const a: *value.Array = @fieldParentPtr("obj", obj);
                 const items = a.items();
                 len = items.len;
-                const to = @min(len, from + step);
-                for (items[from..to], from..) |v, i| if (value.refAt(a.mask, i)) mark(gray, v.obj);
+                for (items[from..@min(len, from + step)], from..) |v, i| if (value.refAt(a.mask, i)) mark(gray, v.obj);
             },
-            .map => {
-                const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                len = m.count();
-                const to = @min(len, from + step);
-                if (m.list.len() > 0) {
-                    for (m.list.slice()[from..to]) |v| mark(gray, v.obj);
-                } else for (m.entries.values()[from..to]) |e| {
-                    if (m.key_ref) mark(gray, e.key.obj);
-                    if (m.val_ref) mark(gray, e.val.obj);
-                }
+            .store => {
+                const held: *map.Store = @fieldParentPtr("obj", obj);
+                len = held.used;
+                // A list may have lost its end since the last chunk.
+                if (from < len) held.trace(from, @min(len, from + step), gray, mark);
             },
             else => unreachable,
         }
         g.big_at = @min(len, from + step);
         if (g.big_at == len) g.big = null;
-    }
-    /// A map is about to remove entry `i`: if marking is part way through
-    /// it, the entries after `i` move back one, and so must its place.
-    pub fn mapRemoving(rt: *Runtime, m: *value.MapObj, i: usize) void {
-        if (rt.gc.big == &m.obj and i < rt.gc.big_at) rt.gc.big_at -= 1;
     }
 
     /// The pause that ends marking: trace again every task that ran since
@@ -1438,23 +1591,29 @@ pub const Runtime = struct {
 
     fn finishCycle(rt: *Runtime) void {
         const g = &rt.gc;
-        std.debug.assert(rt.sweeping == null);
-        rt.sweeping = rt.heap.head;
-        rt.heap.head = null;
+        std.debug.assert(!rt.unswept());
+        std.mem.swap(util.Vec(*Obj), &rt.sweeping, &rt.heap.large);
+        if (g.major) std.mem.swap(util.Vec(*Obj), &rt.sweeping_old, &rt.heap.large_old);
+        rt.heap.pages.finish();
         rt.heap.color = .white;
-        rt.heap.live = g.live.bytes;
         // What was allocated while this collection ran survived it unexamined:
         // it counts toward the next, and keeps the quiet-spell collection due.
-        // It is no measure of what the program keeps, so it does not put the
-        // next one off: that would let more survive that one, and so on.
+        // It is no measure of what the program keeps, so it does not put a
+        // major one off: that would let more survive that one, and so on.
         rt.heap.recent -= g.recent0;
-        const kept = g.live.bytes -| g.born;
-        rt.gc_threshold = @max(gc_step, kept + @min(2 * kept, gc_extra));
-        rt.handles_new -= g.handles0;
-        rt.handle_threshold = @max(handle_step, g.open);
-        rt.gc_work = g.work;
+        if (g.major) {
+            rt.in_use = g.live.bytes;
+            const kept = g.live.bytes -| g.born;
+            rt.major_at = rt.in_use + std.math.clamp(kept, old_step, gc_extra);
+            rt.handles_new -= g.handles0;
+            rt.handle_threshold = @max(handle_step, g.open);
+        } else rt.in_use += g.live.bytes;
+        rt.gc_threshold = @max(gc_step, @min(rt.in_use / 4, gc_extra));
+        rt.gc_work[@intFromBool(g.major)] = g.work;
         g.phase = .idle;
-        if (rt.gc_trace) std.debug.print("gc: live {d} objects, {d}KB | {d} slices over {d}us, longest {d}us | pause {d}us retracing {d} tasks{s}{s}\n", .{
+        if (rt.gc_trace) std.debug.print("gc: live {d}KB | {s}: marked {d} objects, {d}KB | {d} slices over {d}us, longest {d}us | pause {d}us retracing {d} tasks{s}{s}\n", .{
+            rt.in_use / 1024,
+            if (g.major) "major" else "minor",
             g.live.objects,
             g.live.bytes / 1024,
             g.slices,
@@ -1487,57 +1646,65 @@ pub const Runtime = struct {
             seen.push(obj);
             trace(&gray, obj);
         }
-        for (seen.slice()) |obj| obj.seen = false;
+        for (seen.slice()) |obj| obj.flags.seen = false;
     }
 
-    /// Under stress, between slices of marking: no object marking has
+    /// Under stress, between turns: no object marking has
     /// traced may refer to one it has not marked, except a task whose stack
     /// will be traced again. A missing barrier breaks this at once, though
     /// it may lose an object only rarely.
     fn checkEdges(rt: *Runtime) void {
         const gray = &rt.heap.gray;
-        for (gray.slice()) |obj| obj.seen = true; // still to trace
+        for (gray.slice()) |obj| obj.flags.seen = true; // still to trace
         defer for (gray.slice()) |obj| {
-            obj.seen = false;
+            obj.flags.seen = false;
         };
         checking = .edges;
         defer checking = .off;
-        var scratch: util.Vec(*Obj) = .{};
-        defer scratch.deinit();
-        var o = rt.heap.head;
-        while (o) |obj| : (o = obj.next) {
-            if (!obj.marked or obj.seen or obj == rt.gc.big) continue;
-            if (obj.kind == .source) {
-                const src: *Source = @fieldParentPtr("obj", obj);
-                if (src.role == .task and @as(*Task, @fieldParentPtr("src", src)).retrace) continue;
-            }
-            trace(&scratch, obj);
+        for ([_]*util.Vec(*Obj){ &rt.heap.large, &rt.heap.large_old, &rt.sweeping, &rt.sweeping_old }) |list| {
+            for (list.slice()) |obj| if (obj.marked()) rt.checkEdgesOf(obj);
         }
+        rt.heap.pages.forMarked(rt, struct {
+            fn each(self: *Runtime, cell: *anyopaque) void {
+                // Every kind that lives in a page begins with its header.
+                self.checkEdgesOf(@ptrCast(@alignCast(cell)));
+            }
+        }.each);
+    }
+    fn checkEdgesOf(rt: *Runtime, obj: *Obj) void {
+        if (obj.flags.seen or obj == rt.gc.big) return;
+        if (obj.kind == .source) {
+            const src: *Source = @fieldParentPtr("obj", obj);
+            if (src.role == .task and @as(*Task, @fieldParentPtr("src", src)).retrace) return;
+        }
+        var none: util.Vec(*Obj) = .{};
+        trace(&none, obj);
     }
 
-    /// A task's stack is about to change: if marking has traced it, trace it again when marking ends.
+    /// A task's stack is about to change: if marking has been there, it must look again.
     fn touch(rt: *Runtime, task: *Task) void {
-        if (rt.gc.phase != .marking or !task.src.obj.marked or task.retrace) return;
+        if (task.retrace or !task.src.obj.marked()) return;
         task.retrace = true;
         rt.retrace.push(task);
     }
 
-    /// Free up to `budget` of the objects the last collection left to
-    /// sweep. Survivors go back on the heap's list, unmarked.
+    /// Whether the last collection left anything to sweep.
+    fn unswept(rt: *const Runtime) bool {
+        return rt.sweeping.len() + rt.sweeping_old.len() + rt.heap.pages.unswept > 0;
+    }
+    /// Sweep up to `budget` pages, and as many large objects: what is marked
+    /// is old now.
     fn sweep(rt: *Runtime, budget: usize) void {
-        var n = budget;
-        while (n > 0) : (n -= 1) {
-            const obj = rt.sweeping orelse return;
-            rt.sweeping = obj.next;
-            if (obj.marked) {
-                obj.marked = false;
-                rt.heap.link(obj);
-            } else rt.freeObj(obj);
+        rt.heap.pages.sweep(budget);
+        for (0..@min(budget, rt.sweeping.len() + rt.sweeping_old.len())) |_| {
+            const obj = rt.sweeping.pop() orelse rt.sweeping_old.pop().?;
+            if (obj.marked()) rt.heap.large_old.push(obj) else rt.freeObj(obj);
         }
     }
 
     const Cycle = struct {
         phase: enum { idle, marking, closing } = .idle,
+        major: bool = true,
         live: Live = .{},
         /// Open handles found reachable.
         open: usize = 0,
@@ -1551,7 +1718,7 @@ pub const Runtime = struct {
         born: usize = 0,
         /// Objects and list entries this collection has gone through.
         work: usize = 0,
-        /// A large map or array marking is part way through, and how far.
+        /// A large store or array marking is part way through, and how far.
         big: ?*Obj = null,
         big_at: usize = 0,
         // For UVSTACK_GC_TRACE: started by a quiet spell, or finished at once.
@@ -1593,13 +1760,10 @@ pub const Runtime = struct {
                 const v: *value.Variant = @fieldParentPtr("obj", obj);
                 for (v.fields(), 0..) |f, i| if (value.refAt(v.mask, i)) mark(gray, f.obj);
             },
-            .map => {
-                const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                if (m.val_ref) for (m.list.slice()) |v| mark(gray, v.obj);
-                if (m.key_ref or m.val_ref) for (m.entries.values()) |e| {
-                    if (m.key_ref) mark(gray, e.key.obj);
-                    if (m.val_ref) mark(gray, e.val.obj);
-                };
+            .map => if (@as(*map.Map, @fieldParentPtr("obj", obj)).store) |held| mark(gray, &held.obj),
+            .store => {
+                const held: *map.Store = @fieldParentPtr("obj", obj);
+                held.trace(0, held.used, gray, mark);
             },
             .source => {
                 const src: *Source = @fieldParentPtr("obj", obj);
@@ -1626,11 +1790,9 @@ pub const Runtime = struct {
     fn traceStack(gray: *util.Vec(*Obj), st: *Stack) void {
         const frames = st.frames.slice();
         for (frames, 0..) |fr, k| {
-            const f = fr.func;
+            const f = fr.code.func;
             const caller = k + 1 < frames.len;
-            // A caller stands at its call; the innermost frame at the
-            // instruction it runs next, or the wait it is parked on.
-            const live = if (f.live_words == 0) &[_]u64{} else f.liveAt(if (caller) fr.pc - 1 else fr.pc);
+            const live = if (f.live_words == 0) &[_]u64{} else f.liveAt(fr.code.place(fr.pc, caller));
             for (st.r[fr.rbase..][0..f.ref_locals], 0..) |*slot, i| {
                 if ((live[i / 64] >> @intCast(i % 64)) & 1 == 1) {
                     if (slot.ref()) |held| mark(gray, held);
@@ -1645,41 +1807,35 @@ pub const Runtime = struct {
         switch (checking) {
             .off => {},
             .reachable => {
-                if (obj.seen) return;
-                obj.seen = true;
-                if (!obj.marked) std.debug.panic("the collector missed a reachable {s}", .{@tagName(obj.kind)});
+                if (obj.flags.seen) return;
+                obj.flags.seen = true;
+                if (!obj.marked()) std.debug.panic("the collector missed a reachable {s}", .{@tagName(obj.kind)});
                 return gray.push(obj);
             },
             .edges => {
-                if (!obj.marked) std.debug.panic("a traced object refers to an unmarked {s}: a write barrier is missing", .{@tagName(obj.kind)});
+                if (!obj.marked()) std.debug.panic("a traced object refers to an unmarked {s}: a write barrier is missing", .{@tagName(obj.kind)});
                 return;
             },
         }
-        if (obj.marked) return;
-        obj.marked = true;
-        gray.push(obj);
+        if (obj.mark()) gray.push(obj);
     }
     fn sizeOf(obj: *Obj) usize {
         return switch (obj.kind) {
             .blob => value.Heap.blobSize(@as(*value.Blob, @fieldParentPtr("obj", obj)).len),
             .array => value.Heap.arraySize(@as(*value.Array, @fieldParentPtr("obj", obj)).len),
             .variant => value.Heap.variantSize(@as(*value.Variant, @fieldParentPtr("obj", obj)).len),
-            .map => @as(*value.MapObj, @fieldParentPtr("obj", obj)).size(),
+            .map => @sizeOf(map.Map),
+            .store => @as(*map.Store, @fieldParentPtr("obj", obj)).size(),
             .source => @sizeOf(Task),
         };
     }
-    fn freeObj(rt: *Runtime, obj: *Obj) void {
+    fn freeObj(_: *Runtime, obj: *Obj) void {
         switch (obj.kind) {
-            .blob => rt.heap.free(@as(*value.Blob, @fieldParentPtr("obj", obj)), sizeOf(obj)),
-            .array => rt.heap.free(@as(*value.Array, @fieldParentPtr("obj", obj)), sizeOf(obj)),
-            .variant => rt.heap.free(@as(*value.Variant, @fieldParentPtr("obj", obj)), sizeOf(obj)),
-            .map => {
-                const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                for (m.entries.keys()) |k| util.gpa.free(k);
-                m.entries.deinit(util.gpa);
-                m.list.deinit();
-                util.gpa.destroy(m);
-            },
+            .blob => std.c.free(@as(*value.Blob, @fieldParentPtr("obj", obj))),
+            .array => std.c.free(@as(*value.Array, @fieldParentPtr("obj", obj))),
+            .variant => std.c.free(@as(*value.Variant, @fieldParentPtr("obj", obj))),
+            .map => std.c.free(@as(*map.Map, @fieldParentPtr("obj", obj))),
+            .store => std.c.free(@as(*map.Store, @fieldParentPtr("obj", obj))),
             .source => {
                 const src: *Source = @fieldParentPtr("obj", obj);
                 for (src.kinds) |*k| k.q.deinit();

@@ -40,6 +40,7 @@ const gen = (k, a, b) => intern(k, b ? [a, b] : [a], () => ({ k, a, b }));
 export const Option = (a) => gen('Option', a);
 export const Result = (a, b) => gen('Result', a, b);
 export const List = (a) => gen('List', a);
+export const ArrayT = (a) => gen('Array', a);
 export const MapT = (a, b) => gen('Map', a, b);
 export const SetT = (a) => gen('Set', a);
 export const Task = (a) => gen('Task', a);
@@ -49,17 +50,19 @@ const vars = new Map();
 /** A variable of a catalog pattern, such as the T of `List<$T>`. */
 export const Var = (n) => vars.get(n) ?? vars.set(n, Object.freeze({ k: 'var', n })).get(n);
 // These two are looked up by names from a source: with no prototype, `toString` is not in one.
-export const GENERICS = { __proto__: null, Option, Result, List, Map: MapT, Set: SetT, Task, Source };
-export const GENERIC_ARITY = { __proto__: null, Option: 1, Result: 2, List: 1, Map: 2, Set: 1, Task: 1, Source: 1 };
+export const GENERICS = { __proto__: null, Option, Result, List, Array: ArrayT, Map: MapT, Set: SetT, Task, Source };
+export const GENERIC_ARITY = { __proto__: null, Option: 1, Result: 2, List: 1, Array: 1, Map: 2, Set: 1, Task: 1, Source: 1 };
 
 
-// A record or enum is `recursive` when it contains itself, directly or through
+// A record, object or enum is `recursive` when it contains itself, directly or through
 // other types. Its values nest without bound, so it is no key. While the
 // compiler is still resolving declarations that is not yet
 // known: the type is `open`, and passes no check.
 
 /** fields: [[name, Ty]] */
 export const record = (key, wire, fields) => ({ k: 'record', key, wire: !!wire, fields });
+/** A shared value whose `mut` fields change. fields: [[name, Ty, mut]] */
+export const object = (key, fields) => ({ k: 'object', key, wire: false, fields });
 /** cases: [[name, [Ty], wireTag?]] */
 export const enumT = (key, wire, cases) => ({
   k: 'enum', key, wire: !!wire,
@@ -67,6 +70,12 @@ export const enumT = (key, wire, cases) => ({
 });
 export const newtype = (key, wire, base, validator) => ({ k: 'newtype', key, wire: !!wire, base, validator });
 export const opaque = (key) => ({ k: 'opaque', key });
+
+/**
+ * An enum none of whose cases has a field. Its values are the cases' ordinals: scalars,
+ * compared and matched as numbers, where a value of any other sum type is an object.
+ */
+export const isPlain = (ty) => ty.k === 'enum' && ty.cases.every((c) => c.fields.length === 0);
 
 const caseCache = new WeakMap();
 /** Uniform view of sum types: [{name, fields, tag}] or null. */
@@ -85,10 +94,10 @@ export function casesOf(ty) {
 
 export function children(ty) {
   switch (ty.k) {
-    case 'Option': case 'List': case 'Set': case 'Task': case 'Source': return [ty.a];
+    case 'Option': case 'List': case 'Array': case 'Set': case 'Task': case 'Source': return [ty.a];
     case 'Result': case 'Map': return [ty.a, ty.b];
     case 'Tuple': return ty.items;
-    case 'record': return ty.fields.map((f) => f[1]);
+    case 'record': case 'object': return ty.fields.map((f) => f[1]);
     case 'enum': return ty.cases.flatMap((c) => c.fields);
     case 'newtype': return [ty.base];
     default: return [];
@@ -162,7 +171,7 @@ export function hasRef(ty) {
   const seen = new Set();
   const visit = (t) => {
     switch (t.k) {
-      case 'Map': case 'Set': case 'Task': case 'Source': case 'opaque': return true;
+      case 'object': case 'Array': case 'Map': case 'Set': case 'Task': case 'Source': case 'opaque': return true;
     }
     if (seen.has(t)) return false;
     seen.add(t);
@@ -181,9 +190,9 @@ export function unify(pat, ty, binds) {
   }
   if (pat.k !== ty.k) return false;
   switch (pat.k) {
-    case 'record': case 'enum': case 'newtype': case 'opaque': return pat.key === ty.key;
+    case 'record': case 'object': case 'enum': case 'newtype': case 'opaque': return pat.key === ty.key;
     case 'Tuple': return pat.items.length === ty.items.length && pat.items.every((p, i) => unify(p, ty.items[i], binds));
-    case 'Option': case 'List': case 'Set': case 'Task': case 'Source': return unify(pat.a, ty.a, binds);
+    case 'Option': case 'List': case 'Array': case 'Set': case 'Task': case 'Source': return unify(pat.a, ty.a, binds);
     case 'Result': case 'Map': return unify(pat.a, ty.a, binds) && unify(pat.b, ty.b, binds);
     default: return true;
   }
@@ -194,7 +203,7 @@ export function subst(pat, binds) {
   switch (pat.k) {
     case 'var': return binds[pat.n] ?? null;
     case 'Tuple': { const items = pat.items.map((p) => subst(p, binds)); return items.includes(null) ? null : Tuple(items); }
-    case 'Option': case 'List': case 'Set': case 'Task': case 'Source': { const a = subst(pat.a, binds); return a && GENERICS[pat.k](a); }
+    case 'Option': case 'List': case 'Array': case 'Set': case 'Task': case 'Source': { const a = subst(pat.a, binds); return a && GENERICS[pat.k](a); }
     case 'Result': case 'Map': { const a = subst(pat.a, binds), b = subst(pat.b, binds); return a && b && GENERICS[pat.k](a, b); }
     default: return pat;
   }

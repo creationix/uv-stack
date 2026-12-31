@@ -1,9 +1,9 @@
 // Recursive-descent parser for the source grammar. Every node carries `pos`.
 import { lex, CompileError } from './lexer.js';
 
-const COMPARE = new Set(['<', '<=', '>', '>=']);
-const EQUALITY = new Set(['==', '!=']);
-const isUpper = (s) => /^[A-Z]/.test(s);
+/** How tightly each binary operator binds. */
+const BINDS = new Map([['||', 1], ['&&', 2], ['==', 3], ['!=', 3], ['<', 4], ['<=', 4], ['>', 4], ['>=', 4], ['+', 5], ['-', 5], ['*', 6], ['/', 6], ['%', 6]]);
+const isUpper = (s) => s >= 'A' && s < '[';
 
 export function parse(source) {
   return new Parser(lex(source)).module();
@@ -75,7 +75,7 @@ class Parser {
     }
     if (this.eat('record', 'kw')) {
       const name = this.ident();
-      return { k: 'record', name, wire, fields: this.braced(() => this.field()), pos };
+      return { k: 'record', name, wire, fields: this.braced(() => this.kw('mut') ? this.err('the fields of a record do not change: declare it as an object to have `mut` ones') : this.field()), pos };
     }
     if (this.eat('newtype', 'kw')) {
       const name = this.ident();
@@ -86,6 +86,10 @@ class Parser {
       return { k: 'newtype', name, wire, base, pred: this.ident('a predicate function'), pos };
     }
     if (wire) this.err('@wire applies to enum, record and newtype declarations');
+    if (this.eat('object', 'kw')) {
+      const name = this.ident();
+      return { k: 'object', name, wire, pos, fields: this.braced(() => { const mut = this.eat('mut', 'kw'); return { ...this.field(), mut }; }) };
+    }
     if (this.kw('fn') || this.kw('task')) {
       const task = this.toks[this.i++].v === 'task';
       const name = this.ident();
@@ -96,6 +100,15 @@ class Parser {
       return { k: 'routine', task, name, params, ret, body: this.block(), pos };
     }
     return this.err(`expected a declaration but found ${this.describe()}`);
+  }
+
+  /** The `by 2` or `by -1` of a `for`, if it has one. `by` is a name anywhere else. */
+  step() {
+    if (!this.eat('by', 'id')) return null;
+    const pos = this.tok, down = this.eat('-');
+    if (this.tok.t !== 'int') this.err(`expected a whole number to step by but found ${this.describe()}`);
+    const v = this.toks[this.i++].v;
+    return { k: 'int', v: down ? -v : v, pos };
   }
 
   field() {
@@ -179,27 +192,28 @@ class Parser {
       this.i++;
       return { k: 'assign', name, value: this.expr(), pos };
     }
-    return this.expr();
+    const e = this.expr();
+    if ((e.k === 'index' || e.k === 'member') && this.eat('=')) return { k: 'put', target: e, value: this.expr(), pos: e.pos };
+    return e;
   }
 
   // ------------------------------------------------------------- expressions
 
-  expr() { return this.binary(0); }
+  expr() { return this.binary(1); }
 
-  binary(level) {
-    const LEVELS = [['||'], ['&&'], EQUALITY, COMPARE, ['+', '-'], ['*', '/', '%']];
-    if (level === LEVELS.length) return this.unary();
-    const ops = LEVELS[level], has = (v) => (ops.has ? ops.has(v) : ops.includes(v));
-    let left = this.binary(level + 1);
-    while (this.tok.t === 'op' && has(this.tok.v)) {
-      const pos = this.tok, op = this.toks[this.i++].v;
+  /** An expression of operators that bind at least as tightly as `least`. */
+  binary(least) {
+    let left = this.unary();
+    for (;;) {
+      const pos = this.tok, binds = pos.t === 'op' ? BINDS.get(pos.v) : undefined;
+      if (binds === undefined || binds < least) return left;
+      this.i++;
       this.nl();
-      left = { k: 'binary', op, left, right: this.binary(level + 1), pos };
-      if ((ops === EQUALITY || ops === COMPARE) && this.tok.t === 'op' && has(this.tok.v)) {
+      left = { k: 'binary', op: pos.v, left, right: this.binary(binds + 1), pos };
+      if ((binds === 3 || binds === 4) && this.tok.t === 'op' && BINDS.get(this.tok.v) === binds) {
         this.err('comparisons cannot be chained without parentheses');
       }
     }
-    return left;
   }
 
   unary() {
@@ -228,6 +242,12 @@ class Parser {
           return { name: null, value: this.expr() };
         });
         e = { k: 'call', callee: e, args, pos };
+      } else if (this.eat('[')) { // on the same line: a newline is a token of its own
+        this.nl();
+        const at = this.expr();
+        this.nl();
+        this.expect(']');
+        e = { k: 'index', obj: e, at, pos };
       } else if (this.eat('?')) e = { k: 'try', value: e, pos };
       else return e;
     }
@@ -292,7 +312,7 @@ class Parser {
         case 'for': {
           const name = this.ident('a loop variable');
           this.expect('in', 'kw');
-          return { k: 'for', name, iter: this.expr(), body: this.block(), pos };
+          return { k: 'for', name, iter: this.expr(), by: this.step(), body: this.block(), pos };
         }
         case 'match': {
           const subject = this.expr();

@@ -38,7 +38,7 @@ pub const Budget = struct {
 pub fn finish(rt: *Runtime, ty: *const Ty, outcome: Fail!Value, err: DecodeError) vm.Trap!Value {
     if (outcome) |v| return rt.heap.ok(v, ty.isRef()) else |e| switch (e) {
         error.Trap => return error.Trap,
-        error.Decode => return rt.heap.err(rt.heap.variant(@backingInt(err), &.{}, 0), true),
+        error.Decode => return rt.heap.err(.{ .int = @backingInt(err) }, false),
     }
 }
 
@@ -82,10 +82,9 @@ const Encoder = struct {
             },
             .tuple, .record => for (ty.items, v.array()) |t, x| try e.enc(t, x, depth + 1),
             .option, .result, .enumeration => {
-                const x = v.variant();
-                const c = &ty.cases[x.tag];
+                const c = &ty.cases[value.ordinal(ty, v)];
                 e.uvar(c.tag);
-                for (c.fields, x.fields()) |t, f| try e.enc(t, f, depth + 1);
+                if (c.fields.len > 0) for (c.fields, v.variant().fields()) |t, f| try e.enc(t, f, depth + 1);
             },
             else => unreachable, // the verifier only admits wire types
         }
@@ -151,9 +150,9 @@ const Decoder = struct {
             .boolean => {
                 const b = try d.byte();
                 if (b > 1) return d.fail(.InvalidTag);
-                return .{ .boolean = b == 1 };
+                return Value.of(b == 1);
             },
-            .byte => return .{ .byte = try d.byte() },
+            .byte => return Value.of(try d.byte()),
             .int => {
                 const z = try d.uvar(10, 0x01);
                 return .{ .int = @as(i64, @bitCast(z >> 1)) ^ -@as(i64, @intCast(z & 1)) };
@@ -193,7 +192,7 @@ const Decoder = struct {
                 const c = &ty.cases[ord];
                 const vals = try d.fields(c.fields, depth);
                 defer util.gpa.free(vals);
-                return heap.variant(@intCast(ord), vals, types.maskOf(c.fields));
+                return heap.case(ty, ord, vals);
             },
             else => unreachable,
         }

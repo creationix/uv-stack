@@ -104,7 +104,7 @@ fn codec(rt: *vm.Runtime, store: *types.Store, argv: []const []const u8) u8 {
         const result = (if (is_json) json.decode(rt, ty, packet) else wire.decode(rt, ty, packet)) catch break :blk null;
         const r = result.variant();
         if (r.tag == 1) {
-            print(1, "err {s}", .{store.find("core.DecodeError").?.cases[r.fields()[0].variant().tag].name});
+            print(1, "err {s}", .{store.find("core.DecodeError").?.cases[@intCast(r.fields()[0].int)].name});
             return 0;
         }
         const binary = wire.encode(rt, ty, r.fields()[0]) catch break :blk null;
@@ -244,16 +244,18 @@ fn run(loop: *uv.uv_loop_t, bytes: []const u8, name: []const u8, argv: []const [
     for (argv, guest_args) |arg, *slot| slot.* = arg;
 
     // UVSTACK_GC_STRESS=1 collects before every scheduler turn and gives every object its own
-    // malloc block (for testing the collector, ideally under Valgrind).
+    // malloc block (for testing the collector, ideally under Valgrind). With 2, small objects
+    // stay in pages, as they usually are, and what is swept there is overwritten.
     var env_buf: [8]u8 = undefined;
     var env_len: usize = env_buf.len;
     const stress = uv.uv_os_getenv("UVSTACK_GC_STRESS", &env_buf, &env_len) == 0 and env_len > 0 and env_buf[0] != '0';
+    const pooled = !stress or env_buf[0] == '2';
     // UVSTACK_GC_TRACE=1 prints how long each collection's phases took, to standard error.
     env_len = env_buf.len;
     const trace = uv.uv_os_getenv("UVSTACK_GC_TRACE", &env_buf, &env_len) == 0 and env_len > 0 and env_buf[0] != '0';
 
     const rt = util.create(vm.Runtime);
-    rt.init(&program, loop, guest_args, stress);
+    rt.init(&program, loop, guest_args, stress, pooled);
     rt.gc_trace = trace;
     rt.program_name = name;
     if (mode == .codec) return codec(rt, &store, guest_args);

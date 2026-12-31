@@ -39,7 +39,7 @@ function applet(name, args = [], opts = {}) {
 test('runtime compatibility info is readable from the bytes', async () => {
   const info = runtimeInfo(runtime);
   assert.equal(info.format, 1);
-  assert.equal(info.uvsb, '0.4');
+  assert.equal(info.uvsb, '0.5');
   assert.equal(info.catalog, await catalogFingerprint());
   assert.match(exec(VM_PATH, ['--version']).stdout.toString(), /"catalog":"[0-9a-f]{64}"/);
 });

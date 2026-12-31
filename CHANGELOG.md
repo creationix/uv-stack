@@ -19,7 +19,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
   }
   ```
 
-  Values are still immutable and built from their parts, so they are trees, never cycles. Equality compares them however deep they go. A type that contains itself cannot be a map or set key, and one that could never be built, such as `record Node { next: Node }`, is an error. The bytecode format is unchanged, but a module that uses such a type needs a VM from this version on: an older one rejects it as recursive.
+  Values are still immutable and built from their parts, so they are trees, never cycles. Equality compares them however deep they go. A type that contains itself cannot be a map or set key, and one that could never be built, such as `record Node { next: Node }`, is an error.
 - A type that contains itself may be `@wire`, in both encodings. This encodes and decodes like any other record:
 
   ```uvs
@@ -36,17 +36,72 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
     Bytes.concat([Bytes.from_list([(n % 128 + 128).low_byte()]), leb128(n / 128)])
   }
   ```
+- `Array<T>` is a sequence that changes: `push`, `pop`, `get`, `len`, `to_list` and `Array.from_list(xs)`. It is shared like a `Map`, so passing one passes the same array. Before, a program built a list in a `Map<Int, T>`:
+
+  ```uvs
+  fn squares(n: Int) -> List<Int> {
+    let made = Array<Int>.new()
+    for x in n { made.push(x * x) }
+    made.to_list()
+  }
+  ```
+
+  `for x in a` visits an array too. It reads the length once, so what the loop pushes is not visited.
+- `xs[i]` reads an item of a `List`, an `Array` or `Bytes`, and stops the program with `IndexOutOfRange` when there is none. `get` still gives an `Option`. `a[i] = x` replaces an item of an `Array`. A `Map` has only `get`, since a missing key is ordinary.
+- An `object` is like a record, but it is shared, and its `mut` fields change:
+
+  ```uvs
+  object Cursor {
+    text: Bytes
+    mut at: Int
+  }
+
+  fn next(from: Cursor) -> Int {
+    from.at = from.at + 1
+    from.text[from.at - 1].to_int()
+  }
+  ```
+
+  Passing an object passes the same object, and `==` asks whether two are the same one. A record is still a value that never changes, and is still what goes in a message or a map's key: an object is neither. Before, state that several functions change had to live in a `Map` or an `Array`, which could only hold one type.
+- **Breaking:** `Array` is now a built-in type name, and `object` is a keyword.
+- An enum none of whose cases has a field costs no more than an `Int`. Its values are numbers, on the stack, in a record's field, in a list or as a map's key, where each used to be a reference to an object. So a set of names is best written as an enum, not as strings or as numbers with a comment:
+
+  ```uvs
+  enum Cond { Less; Greater; Equal }
+  enum Step { Load(Int); Compare(Cond); Jump(Cond, Int); Stop }
+  ```
+
+  Nothing about how such an enum is written, encoded or compared has changed.
+- A `match` tests each part of its subject once, however many arms ask about it. Each arm used to test the value again from the start, so the last of sixty arms cost sixty branches. `match (a, b)` no longer makes the pair, unless an arm names it whole. `x == None`, or a comparison with any case that has no fields, only looks at which case `x` holds.
+- `for x in n` counts: `n` is an `Int`, and `x` goes from 0 to `n - 1`. It reads `n` once, and does nothing when `n` is zero or negative. It allocates nothing, and compiles to instructions every VM of this version has. A newtype's predicate can't count, because a predicate has to end.
+
+  ```uvs
+  let names = ["ann", "ben", "cat"]
+  for i in names.len() {
+    match names.get(i) { Some(name) => print("\(i + 1). \(name)"); None => {} }
+  }
+  ```
+- `by` sets how far a `for` moves each time, and which way. `for x in 5 by -1` counts down: 4, 3, 2, 1, 0. `for x in 10 by 3` gives 0, 3, 6, 9. It works on lists too, so `for x in xs by -1` visits a list from its end. The step is a number written in place, and can't be 0.
 - `s.contains(x)` asks whether a `Set` holds a value, and `m.len()` counts the keys of a `Map`. So `m.set(m.len(), x)` adds to a map that is used to build a list.
 - `m.keys()` and `m.values()` on a `Map` return its keys and its values as lists, in the order the keys were first set. Before, a program could look a key up but not walk a map. A `Map<Int, T>` filled in order also builds a long list in time in proportion to its length, where `append` takes the square:
 
   ```uvs
   let parts = Map<Int, Bytes>.new()
   parts.set(0, b"UVSB")
-  parts.set(1, b"\x00\x04")
+  parts.set(1, b"\x00\x05")
   let module = Bytes.concat(parts.values())
   ```
 - A line may end in the `>` that closes type arguments, as a record's `items: List<Item>` does. The next field used to be read as part of that line.
 - A routine may take a newtype whose predicate is declared below it. The compiler used to stop with an internal error.
+
+### Bytecode
+
+- **Breaking:** UVSB 0.5. A VM of this version refuses older modules, so compile them again.
+  - An enum none of whose cases has a field is a scalar: its value is the ordinal of its case, on the scalar stack.
+  - `EQ` compares two scalars of one type. It takes the place of `EQ_INT`, `EQ_BOOL` and `EQ_BYTE`. `JEQ` and `JNE` do the same with a jump, in place of `JIEQ` and `JINE`, which took only Ints.
+  - **New:** `IS T case` tells whether a value holds a case, and leaves no fields to drop.
+  - **New:** `SELECT T other case:target ...` is a `SWITCH` for some of the cases. The others go to one place with nothing on the stack, so a `match` with a `_` arm needs no code to drop the fields of the cases it doesn't name. The UVStack compiler's module went from 108,439 bytes to 86,991 with these, and with its own instructions written as an enum.
+  - **New:** the type tag `1D` is an object. `PUT` and `PUTR` change one of its fields; `RECORD`, `FIELD` and `FIELDR` make one and read it as they do a record.
 
 ### Examples
 
@@ -54,6 +109,8 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 ### Runtime
 
+- The VM runs register code. It turns each function's stack code into it the first time the function is called: values stay in registers instead of moving through a stack, a comparison and its jump are one instruction, and so are the end of a counting loop and a lookup whose `Option` is taken apart at once, which no longer makes the `Option`. Small functions run in place of the calls to them. A module is still stack code, and is still verified as that. The UVStack compiler, compiling itself, runs in 50 million instructions, and [an article](/blog/compiler.md) shows how.
+- Most collections look only at what was allocated since the last one, and what was changed since. Small objects live in pages by size, with their marks at the head of the page, and maps keep their entries in memory that the collector owns. `UVSTACK_GC_STRESS=2` tests the collector as mode 1 does, but keeps small objects in those pages, and overwrites what it frees there.
 - An idle connection costs less: 3.5 KB of memory in the broker benchmark, down from 4.4 KB, measured with 100,000 connections on Linux. A coroutine's stacks are reserved once, at the size the verifier computes from its call graph, unless it recurses, and never grow; a parked task keeps only what it can use. A small map or set grows to 1, 2, 4 and then 8 entries instead of 12 at once. An event queue is 40 bytes instead of 56 and gives its buffer back when it empties. A task holds its two event queues itself, and the trap records it rarely needs behind pointers.
 - The collector no longer stops the program for a whole collection. In the broker benchmark it used to stop for 31 ms with 10,000 connections open. Now it marks and sweeps a slice at a time between scheduler turns, each slice at most about a millisecond, and stops only to trace again the tasks that ran while it marked: 36 µs with 100,000 connections open. New objects are marked as they are made, and a reference stored into a map, a set, a source's queue or a handle is marked if marking might have passed it by. Marking does more in each slice the faster the program allocates, and marks large maps and lists 64 entries at a time. Pinned objects have their own list, so finding them no longer walks the heap.
 - `UVSTACK_GC_TRACE=1` prints how long each collection took, in how many slices, and its longest slice and pause, to standard error. Under `UVSTACK_GC_STRESS=1` a collection marks one object per turn and checks, between turns and when marking ends, that nothing marking has traced refers to anything it has not marked.
@@ -68,6 +125,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 ### Compiler
 
+- The JavaScript compiler compiles the UVStack compiler in 144 ms where it took 262, under Bun, and in 283 ms where it took 354, under Node. It finds which locals are live for whole blocks before single instructions, keeps them as bits, looks an import up by its key instead of searching the catalog, and reads a token without copying the rest of the source. Its output is unchanged.
 - The compiler works out which locals each instruction may still read, as the verifier does for the collector, including a trap's path to its cleanup handler. A store nothing reads again is removed, such as a wait arm's binding of a field that is used once from the stack, and locals of the same type that are never live together share a slot. Over the examples and the UVBox applets, modules shrink from 17,120 to 16,806 bytes and 2,955 to 2,863 instructions, and the locals they declare from 330 to 209. A parked task's frames are smaller by as much: the echo task's goes from 7 slots to 3. Run times are unchanged within measurement noise. No change to the language or the bytecode.
 - Checking whether a type has a wire schema, can be a map or set key, or can hold a reference takes time in proportion to the declarations. It used to double with each declaration that used another one twice, in the compiler and in the VM's verifier, so sixty such declarations never finished.
 - A pair of the pair before it, such as `let b = (a, a)`, no longer doubles the cost of every pair after it. The compiler and the VM's verifier named a type by a string spelled out from its parts, twice as long each time: 24 such lines took 471 MB to compile and 197 MB to verify, and 26 stopped the compiler with an internal error. A type is now found by its parts, and sixty such lines verify in 3 MB. Modules compile to the same bytes as before. A message that names a type stops after 200 characters. In the JavaScript API a type from `types` has no `sig`: compare two with `===` and print one with `types.show`.

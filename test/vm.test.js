@@ -531,6 +531,67 @@ task main() -> Unit {
   assert.deepEqual(out, ['20000 good']);
 });
 
+test('what an old map comes to hold is kept', async () => {
+  // Between turns a minor collection passes over what earlier ones found, so
+  // it must be told of a new value or key stored there. Each kind of map
+  // outlives many collections while every value and key in it is replaced.
+  // Under 1, objects are blocks of their own; under 2 they stay in pages.
+  for (const mode of ['1', '2']) {
+    const out = await runSource(`
+task turn() -> Unit {
+  let t = timer.start(0, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+}
+task main() -> Unit {
+  let list = Map<Int, String>.new()
+  let sparse = Map<Int, String>.new()
+  let names = Map<String, String>.new()
+  let many = Map<String, Int>.new()
+  let set = Set<String>.new()
+  let mut i = 0
+  loop {
+    if i == 6 { break }
+    list.set(i, "old")
+    sparse.set(i * 7 + 1, "old")
+    names.set("name \\(i)", "old")
+    i = i + 1
+  }
+  let mut round = 0
+  let mut good = 0
+  loop {
+    if round == 60 { break }
+    turn()
+    let k = round % 6
+    list.set(k, "list \\(round)")
+    turn()
+    sparse.set(k * 7 + 1, "sparse \\(round)")
+    turn()
+    names.set("name \\(k)", "names \\(round)")
+    turn()
+    many.set("many \\(round)", round)
+    if round >= 20 { many.remove("many \\(round - 20)") }
+    turn()
+    set.insert("set \\(round)")
+    if round >= 5 { set.remove("set \\(round - 5)") }
+    turn()
+    if round >= 20 {
+      let then = round - 5
+      if list.get(then % 6) == Some("list \\(then)") { good = good + 1 }
+      if sparse.get(then % 6 * 7 + 1) == Some("sparse \\(then)") { good = good + 1 }
+      if names.get("name \\(then % 6)") == Some("names \\(then)") { good = good + 1 }
+      if many.get("many \\(round - 19)") == Some(round - 19) { good = good + 1 }
+      if set.contains("set \\(round - 4)") { good = good + 1 }
+      for key in many.keys() { if many.get(key) == None { print("lost \\(key)") } }
+    }
+    round = round + 1
+  }
+  print("\\(good) good, \\(many.len()) kept")
+}`, { env: { UVSTACK_GC_STRESS: mode } });
+    assert.deepEqual(out, ['200 good, 20 kept'], `UVSTACK_GC_STRESS=${mode}`);
+  }
+});
+
 test('a record or an enum may contain itself', async () => {
   // Directly, through a list or an option, and through each other. The
   // collector's stress mode checks every edge of the trees as they are built.
@@ -946,6 +1007,412 @@ ${lines.join('\n')}
 }`;
   assert.deepEqual(await runSource(source), expected);
   assert.deepEqual((await runSource(source, { env: { UVSTACK_GC_STRESS: '1' } })), expected);
+});
+
+test('for counts from 0 up to an Int', async () => {
+  const out = await runSource(`
+fn three(m: Map<Int, Int>) -> Int { m.set(m.len(), 0); 3 }
+task tick() -> Unit {
+  let t = timer.start(0, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+}
+task main() -> Unit {
+  let asked = Map<Int, Int>.new()
+  for x in three(asked) { print("\\(x)") }
+  print("asked \\(asked.len())")
+  for x in 0 { print("none \\(x)") }
+  for x in -5 { print("none \\(x)") }
+  let mut n = 3 // changing it does not change how often the loop runs
+  let mut sum = 0
+  for x in n { n = n + 10; sum = sum + x }
+  print("n \\(n), sum \\(sum)")
+  let words = ["a", "b", "c", "d", "e"]
+  for i in words.len() {
+    if i == 1 { continue }
+    if i == 4 { break }
+    for _ in i { tick() }
+    print("\\(i) \\(words.get(i) == Some("d"))")
+  }
+  for x in 9223372036854775807 { if x == 2 { print("stopped at \\(x)"); break } }
+}`);
+  assert.deepEqual(out, ['0', '1', '2', 'asked 1', 'n 33, sum 3', '0 false', '2 false', '3 true', 'stopped at 2']);
+  const error = (source, message) => assert.throws(() => compile(source), (e) => e.message.includes(message));
+  error('task main() -> Unit { for x in true {} }', 'for needs a List, an Array or an Int, found Bool');
+  error('fn f(b: Byte) -> Unit { for x in b {} }\ntask main() -> Unit {}', 'for needs a List, an Array or an Int, found Byte');
+  // A predicate must end, and a count can be as good as endless.
+  error('fn ok(s: String) -> Bool { for x in 3 {}; true }\nnewtype N(String) where ok\ntask main() -> Unit {}', 'counting is not allowed in validator code');
+});
+
+test('by sets how far a for moves, and which way', async () => {
+  const out = await runSource(`
+fn show(label: String, seen: Map<Int, String>) -> Unit { print("\\(label): \\(String.join(seen.values(), " "))") }
+task main() -> Unit {
+  let seen = Map<Int, String>.new()
+  for x in 5 by -1 { seen.set(seen.len(), "\\(x)") }
+  for x in 10 by 3 { seen.set(seen.len(), "\\(x)") }
+  for x in 9 by 3 { seen.set(seen.len(), "\\(x)") }
+  for x in 6 by -2 { seen.set(seen.len(), "\\(x)") }
+  for x in 5 by -2 { seen.set(seen.len(), "\\(x)") }
+  for x in 2 by 7 { seen.set(seen.len(), "\\(x)") }
+  for x in 2 by -7 { seen.set(seen.len(), "\\(x)") }
+  show("counts", seen)
+  let words = Map<Int, String>.new()
+  let list = ["a", "b", "c", "d", "e"]
+  for w in list by -1 { words.set(words.len(), w) }
+  for w in list by 2 { words.set(words.len(), w) }
+  for w in list by -3 { words.set(words.len(), w) }
+  show("words", words)
+  for x in 0 by -1 { print("none \\(x)") }
+  for x in -3 by -1 { print("none \\(x)") }
+  for x in -3 by 2 { print("none \\(x)") }
+  let by = 3 // a name like any other
+  for x in by by -1 { if x == 1 { continue }; print("by \\(x)") }
+  // No step may overflow, at either end.
+  for x in 9223372036854775807 by 4611686018427387904 { print("up \\(x)") }
+  for x in 9223372036854775807 by -9223372036854775808 { print("down \\(x)") }
+  for x in -9223372036854775808 by -1 { print("none \\(x)") }
+}`);
+  assert.deepEqual(out, ['counts: 4 3 2 1 0 0 3 6 9 0 3 6 5 3 1 4 2 0 0 1', 'words: e d c b a a c e e b', 'by 2', 'by 0',
+    'up 0', 'up 4611686018427387904', 'down 9223372036854775806']);
+  assert.throws(() => compile('task main() -> Unit { for x in 3 by 0 {} }'), /a step of 0 would never end/);
+  assert.throws(() => compile('task main() -> Unit { let n = 2; for x in 3 by n {} }'), /expected a whole number to step by but found "n"/);
+});
+
+test('an array grows, shrinks and is shared', async () => {
+  const out = await runSource(`
+record Tree { name: String; kids: Array<Tree> }
+fn show(xs: Array<Int>) -> Unit {
+  let words = Array<String>.new()
+  for x in xs { words.push("\\(x)") }
+  print("\\(xs.len()): \\(String.join(words.to_list(), " "))")
+}
+fn add(xs: Array<Int>, x: Int) -> Unit { xs.push(x) }
+fn size(t: Tree) -> Int {
+  let mut n = 1
+  for kid in t.kids { n = n + size(kid) }
+  n
+}
+task main() -> Unit {
+  let xs = Array<Int>.new()
+  show(xs)
+  for x in 5 { add(xs, x * x) }
+  let same = xs
+  same[1] = -1
+  xs[xs.len() - 1] = xs[2] + xs[3]
+  show(xs)
+  print("\\(xs == same) \\(xs == Array.from_list(xs.to_list())) \\(xs.get(1) == Some(-1)) \\(xs.get(5) == None) \\(xs.get(-1) == None)")
+  let was = xs.to_list()
+  loop { match xs.pop() { Some(x) => print("popped \\(x)"); None => break } }
+  print("\\(xs.len()) \\(was.len()) \\(xs.pop() == None)")
+  xs.push(7)
+  show(xs)
+  for w in Array.from_list(["a", "b", "c", "d", "e"]) by -2 { print(w) }
+  for x in Array.from_list([1, 2, 3]) by 2 { print("\\(x)") }
+  let empty: Array<String> = Array.from_list([])
+  for w in empty { print(w) }
+  for w in empty by -1 { print(w) }
+  let bytes = Array<Byte>.from_list([104, 105])
+  bytes[1] = 111
+  bytes.push(33)
+  print(match String.from_utf8(Bytes.from_list(bytes.to_list())) { Some(s) => s; None => "?" })
+  // What the loop adds is not visited.
+  let growing = Array.from_list([1, 2])
+  for x in growing { growing.push(x) }
+  show(growing)
+  let nested = Array<Array<String>>.new()
+  for i in 3 { nested.push(Array<String>.new()); nested[i].push("n\\(i)") }
+  nested[2][0] = nested[0][0]
+  print("\\(nested[1][0]) \\(nested[2][0])")
+  let root = Tree(name = "root", kids = Array<Tree>.new())
+  for i in 3 { root.kids.push(Tree(name = "\\(i)", kids = Array<Tree>.new())) }
+  root.kids[1].kids.push(Tree(name = "leaf", kids = Array<Tree>.new()))
+  print("\\(size(root)) \\(root.kids[1].kids[0].name)")
+}`);
+  assert.deepEqual(out, ['0: ', '5: 0 -1 4 9 13', 'true false true true true', 'popped 13', 'popped 9', 'popped 4', 'popped -1', 'popped 0',
+    '0 5 true', '1: 7', 'e', 'c', 'a', '1', '3', 'ho!', '4: 1 2 1 2', 'n1 n0', '5 leaf']);
+});
+
+test('an index reads an item, and stops the program when there is none', async () => {
+  assert.deepEqual(await runSource(`
+record P { xs: List<Int> }
+fn list() -> List<String> { ["a", "b"] }
+task main() -> Unit {
+  let p = P(xs = [10, 20, 30])
+  let az = b"az"
+  print("\\(p.xs[0] + p.xs[2]) \\(list()[1]) \\(az[1]) \\([[1], [2, 3]][1][0])")
+  let i = 1
+  let last = p.xs[
+    i + 1
+  ]
+  print("\\(last)")
+  // On a line of its own, a bracket starts a list.
+  let all = p.xs
+  [i]
+  print("\\(all.len())")
+}`), ['40 b 122 2', '30', '3']);
+  const body = (code) => runSource(`fn at(n: Int) -> Int { n }\ntask main() -> Unit { let xs = Array.from_list(["a", "b"]); let ns = Array.from_list([1, 2]); let l = ["a"]; let ls = [1]; let b = b"ab"\n${code}\nprint("on") }`);
+  const none = (i, n) => new RegExp(`IndexOutOfRange: index ${i} is out of range for length ${n}`);
+  for (const [code, i, n] of [['print(xs[at(2)])', 2, 2], ['print(xs[at(-1)])', -1, 2], ['print("\\(ns[at(2)])")', 2, 2], ['print("\\(ns[at(-9223372036854775808)])")', '-9223372036854775808', 2],
+    ['xs[at(2)] = "c"', 2, 2], ['xs[at(-1)] = "c"', -1, 2], ['ns[ns.len()] = 1', 2, 2], ['Array<Int>.new()[0] = 1', 0, 0], ['let _ = Array<Int>.new()[0]', 0, 0],
+    ['print(l[at(1)])', 1, 1], ['print("\\(ls[at(-1)])")', -1, 1], ['print("\\(b[at(2)])")', 2, 2], ['print("\\(b[at(-1)])")', -1, 2],
+    ['let _ = xs[at(5)]', 5, 2], // an index that nothing reads is checked too
+    ['for x in ns { let _ = ns.pop() }', 1, 1]]) await assert.rejects(body(code), none(i, n), code);
+  const bad = (code, why) => assert.throws(() => compile(`task main() -> Unit { let m = Map<Int, Int>.new(); let l = [1]; let a = Array.from_list(l); ${code} }`), why);
+  bad('let _ = m[1]', /Map<Int,Int> cannot be indexed; use get, since a key may be missing/);
+  bad('let _ = 1[1]', /Int cannot be indexed/);
+  bad('let _ = l["s"]', /index has type String, expected Int/);
+  bad('l[0] = 1', /only the items of an Array can be replaced, not those of List<Int>/);
+  bad('b"a"[0] = 1', /not those of Bytes/);
+  bad('a[0] = "s"', /expression has type String, expected Int/);
+  bad('let s = Set<Array<Int>>.new()', /Array<Int> cannot be a Set key/);
+  bad('let _ = a.encode()', /no method encode/);
+  assert.throws(() => compile('fn ok(s: String) -> Bool { s.bytes()[0] == 65 }\nnewtype N(String) where ok\ntask main() -> Unit {}'), /indexing is not allowed in validator code/);
+  assert.throws(() => compile('fn ok(s: String) -> Bool { Array.from_list([1]).len() == 1 }\nnewtype N(String) where ok\ntask main() -> Unit {}'), /not allowed in validator code/);
+  assert.throws(() => compile('@wire record R { a: Array<Int> }\ntask main() -> Unit {}'), /wire/);
+  assert.throws(() => compile('record Array { a: Int }\ntask main() -> Unit {}'), /Array is a built-in type name/);
+});
+
+test('what an old array comes to hold is kept, and its order of evaluation', async () => {
+  assert.deepEqual(await runSource(`
+fn say(s: String, n: Int) -> Int { print(s); n }
+task main() -> Unit {
+  let rows = Array<Array<String>>.new()
+  let words = Array<String>.new()
+  for i in 40 { rows.push(Array<String>.new()); words.push("") }
+  for round in 60 {
+    for i in 40 {
+      rows[i].push("\\(round).\\(i)")
+      words[i] = "\\(i):\\(round)"
+      if round % 3 == 0 { let _ = rows[i].pop() }
+      if round % 20 == 19 { rows[i] = Array.from_list(rows[i].to_list()) }
+    }
+    let tick = timer.start(0, 0)
+    defer tick.close()
+    wait { tick.Tick => {} }
+  }
+  let mut right = 0
+  for i in 40 {
+    if rows[i].len() == 40 && rows[i][39] == "59.\\(i)" && rows[i][0] == "1.\\(i)" && words[i] == "\\(i):59" { right = right + 1 }
+  }
+  print("\\(right)")
+  let ns = Array.from_list([1, 2, 3])
+  ns[say("index", 1)] = say("value", 5)
+  print("\\(ns[1])")
+}`), ['40', 'index', 'value', '5']);
+});
+
+test('an enum with no fields is a number wherever a value can be', async () => {
+  const out = await runSource(`
+enum Color { Red; Green; Blue }
+@wire enum Level { Low = 7; High = 300 }
+@wire record Reading { level: Level; more: List<Level>; last: Option<Level>; pair: (Level, Int) }
+record Car { color: Color; name: String; spare: Option<Color> }
+enum Job { Paint(Color, Car, Color); Wait }
+fn shown(c: Color) -> String { match c { Red => "red"; Green => "green"; Blue => "blue" } }
+fn next(c: Color) -> Color { match c { Red => Green; Green => Blue; Blue => Red } }
+fn of(level: Level) -> String { if level == High { "high" } else { "low" } }
+fn painted(job: Job) -> Car {
+  match job {
+    Paint(from, car, to) => Car(color = if car.color == from { to } else { car.color }, name = car.name, spare = Some(from))
+    Wait => Car(color = Red, name = "none", spare = None)
+  }
+}
+task later(c: Color) -> Color { next(c) }
+task main() -> Unit {
+  let car = Car(color = Red, name = "a", spare = None)
+  let blue = painted(Job.Paint(Red, car, Blue))
+  print("\\(shown(blue.color)) \\(blue.spare == Some(Red)) \\(blue == car) \\(blue == Car(color = Blue, name = "a", spare = Some(Red)))")
+  let all = [Color.Red, Green, Blue]
+  print("\\(all[1] == Green) \\(all == [Red, Green]) \\(all.append(Red).len()) \\(all.get(5) == None) \\(all.get(2) == Some(Blue))")
+  let changing = Array.from_list(all)
+  changing[0] = Blue
+  changing.push(next(Blue))
+  for c in changing { print(shown(c)) }
+  let count = Map<Color, Int>.new()
+  for c in changing { count.set(c, match count.get(c) { Some(n) => n + 1; None => 1 }) }
+  for c in count.keys() { print("\\(shown(c)) \\(count.get(c) == Some(2))") }
+  count.remove(Blue)
+  let seen = Set<Color>.new()
+  seen.insert(Green)
+  print("\\(count.len()) \\(count.get(Blue) == None) \\(seen.contains(Green)) \\(seen.contains(Red))")
+  let named = Map<Int, Color>.new()
+  named.set(4, Blue)
+  named.set(9, Green)
+  print("\\(named.values() == [Blue, Green]) \\(named.get(4) == Some(Blue)) \\(named.get(5) == None)")
+  let pairs = Map<(Color, Bool), String>.new()
+  pairs.set((Red, true), "yes")
+  print("\\(pairs.get((Red, true)) == Some("yes")) \\(pairs.get((Green, true)) == None) \\(pairs.get((Red, false)) == None)")
+  let reading = Reading(level = High, more = [Low, High], last = Some(Low), pair = (High, 5))
+  match String.from_utf8(reading.encode_json()) { Some(json) => print(json); None => {} }
+  print("\\(reading.encode() == Bytes.from_list([172, 2, 2, 7, 172, 2, 1, 7, 172, 2, 10])) \\(Reading.decode(reading.encode()) == Ok(reading))")
+  print("\\(Reading.decode_json(reading.encode_json()) == Ok(reading)) \\(Reading.decode(b"\\x08")  == Err(InvalidTag))")
+  match Level.decode(b"") { Ok(level) => print(of(level)); Err(why) => print("\\(why == UnexpectedEnd) \\(why == InvalidTag)") }
+  print(shown(later(Green)))
+  let task_of = spawn later(Blue)
+  wait { task_of.Done(c) => print(shown(c)); task_of.Error(e) => log(e) }
+}`);
+  assert.deepEqual(out, ['blue true false true', 'true false 4 true true', 'blue', 'green', 'blue', 'red', 'blue true', 'green false', 'red false', '2 true true false', 'true true true', 'true true true',
+    '{"level":"High","more":["Low","High"],"last":{"Some":"Low"},"pair":["High","5"]}', 'true true', 'true true', 'true false', 'blue', 'red']);
+});
+
+test('a match tests a value once and takes the first arm that fits', async () => {
+  const out = await runSource(`
+enum Op { Add; Push(Int); Jump(Int, Bool); Call(String, List<Int>); Nop }
+fn name(op: Op) -> String {
+  match op {
+    Jump(0, _) => "start"
+    Push(0) => "zero"
+    Jump(to, true) => "back \\(to)"
+    Push(n) => if n < 0 { "minus" } else { "push" }
+    Call("print", args) => "print \\(args.len())"
+    Add => "add"
+    Jump(_, back) => "on \\(back)"
+
+    other => if other == Op.Nop { "nop" } else { "call" }
+  }
+}
+task main() -> Unit {
+  for op in [Op.Add, Op.Push(0), Op.Push(3), Op.Push(-1), Op.Jump(0, true), Op.Jump(2, true), Op.Jump(2, false), Op.Call("print", [1, 2]), Op.Call("f", []), Op.Nop] { print(name(op)) }
+}`);
+  assert.deepEqual(out, ['add', 'zero', 'push', 'minus', 'start', 'back 2', 'on false', 'print 2', 'call', 'nop']);
+  // Sixty arms, and one switch between them.
+  const cases = Array.from({ length: 60 }, (_, i) => `C${i}`);
+  const module = compile(`enum Big { ${cases.map((c, i) => (i % 2 ? c : `${c}(Int)`)).join('; ')} }
+fn at(b: Big) -> Int { match b { ${cases.map((c, i) => (i % 2 ? `${c} => ${i}` : `${c}(n) => n + ${i}`)).join('; ')} } }
+task main() -> Unit { print("\\(at(Big.C59)) \\(at(Big.C10(5)))") }`);
+  assert.equal(module.functions[0].code.filter((ins) => ins[0] === 'SWITCH').length, 1);
+  // A few of very many, by name and with what they hold.
+  const many = Array.from({ length: 3000 }, (_, i) => `C${i}`);
+  assert.deepEqual(await runSource(`enum Plain { ${many.join('; ')} }
+enum Held { ${many.map((c, i) => (i % 3 ? c : `${c}(Int, String)`)).join('; ')} }
+fn plain(p: Plain) -> Int { match p { C2999 => 1; C0 => 2; C1500 => 3; _ => 4 } }
+fn held(h: Held) -> String { match h { C2997(n, s) => "\\(s)\\(n)"; C1 => "one"; C0(5, _) => "five"; C0(_, s) => s; C1500(n, _) => "\\(n)"; _ => "none" } }
+fn only(h: Held) -> Int { match h { C1500(n, _) => n; _ => -1 } }
+task main() -> Unit {
+  print("\\(plain(C0)) \\(plain(C1)) \\(plain(C1499)) \\(plain(C1500)) \\(plain(C2998)) \\(plain(C2999))")
+  for h in [Held.C2997(7, "n"), Held.C2999, Held.C1, Held.C2, Held.C0(5, "a"), Held.C0(6, "b"), Held.C1500(9, "c"), Held.C3(1, "d")] { print("\\(held(h)) \\(only(h))") }
+}`.replaceAll(/plain\((C\d+)\)/g, 'plain(Plain.$1)')), ['2 4 4 3 4 1', 'n7 -1', 'none -1', 'one -1', 'none -1', 'five -1', 'b -1', '9 9', 'none -1']);
+  // A pair that is only taken apart is never made.
+  const pair = compile('fn f(a: Int, b: Option<Int>) -> Int { match (a, b) { (0, Some(n)) => n; (_, None) => 1; (n, _) => n } }\ntask main() -> Unit { f(1, None); }');
+  assert.ok(!pair.functions[0].code.some((ins) => ins[0] === 'RECORD'));
+});
+
+test('an object is shared, and only its mut fields change', async () => {
+  assert.deepEqual(await runSource(`object Count { mut n: Int; name: String; mut last: String }
+object Empty {}
+record Held { count: Count }
+fn bump(c: Count, by: Int) -> Int { c.n = c.n + by; c.last = "by \\(by)"; c.n }
+fn say(what: String) -> Int { print(what); what.bytes().len() }
+fn pick(c: Count, what: String) -> Count { print(what); c }
+task later(c: Count) -> Unit { let t = timer.start(0, 1); defer t.close(); wait { t.Tick => { c.n = 100 } } }
+task main() -> Unit {
+  let a = Count(n = 1, name = "a", last = "")
+  let b = a
+  let held = Held(count = a)
+  let all = [a, b, held.count]
+  print("\\(bump(b, 2)) \\(bump(held.count, 3)) \\(a.n) \\(all[2].last) \\(all[0].name)")
+  // The old value is read before the new one is stored, and the object before the value.
+  print("\\(a.n + { a.n = 50; a.n } + a.n)")
+  pick(a, "object").n = say("value")
+  print("\\(a.n)")
+  // Two are equal when they are one.
+  let twin = Count(n = a.n, name = a.name, last = a.last)
+  print("\\(a == b) \\(a == twin) \\(a != twin) \\(Some(a) == Some(b)) \\([a] == [twin]) \\(held == Held(count = b)) \\(Empty() == Empty())")
+  later(a)
+  print("\\(b.n)")
+}`), ['3 6 6 by 3 a', '106', 'object', 'value', '5', 'true false true true false true false', '100']);
+  const error = (src, message) => assert.throws(() => compile(`object O { mut n: Int; m: Int }\nrecord R { n: Int }\ntask main() -> Unit {}\n${src}`), (e) => e instanceof CompileError && e.message.includes(message), message);
+  error('fn f(r: R) -> Unit { r.n = 1 }', 'the fields of a record do not change: declare app.R as an object with `mut n`');
+  error('fn f(o: O) -> Unit { o.m = 1 }', 'm is not declared `mut` in app.O');
+  error('fn f(o: O) -> Unit { o.x = 1 }', 'app.O has no field x');
+  error('fn f(o: O) -> Unit { o.n = "s" }', 'expected Int');
+  error('fn f(o: Set<O>) -> Unit {}', 'app.O cannot be a Set key');
+  error('@wire record W { o: O }', 'without a wire schema');
+  error('@wire object W { n: Int }', '@wire applies to enum, record and newtype declarations');
+  error('record Q { mut n: Int }', 'declare it as an object');
+  error('object Q { mut next: Q }', 'can never be built');
+});
+
+test('objects refer to one another in cycles, and are collected with what they hold', async () => {
+  assert.deepEqual(await runSource(`object Node { value: Int; mut prev: Option<Node>; mut next: Option<Node>; mut note: String }
+object Ring { mut first: Option<Node>; mut size: Int }
+fn add(r: Ring, value: Int) -> Unit {
+  let made = Node(value = value, prev = None, next = None, note = "")
+  match r.first {
+    None => { made.next = Some(made); made.prev = Some(made); r.first = Some(made) }
+    Some(first) => match first.prev {
+      Some(last) => { made.prev = Some(last); made.next = Some(first); last.next = Some(made); first.prev = Some(made) }
+      None => {}
+    }
+  }
+  r.size = r.size + 1
+}
+fn drop(r: Ring, node: Node) -> Unit {
+  match (node.prev, node.next) {
+    (Some(p), Some(n)) => { p.next = Some(n); n.prev = Some(p); r.size = r.size - 1; if r.first == Some(node) { r.first = Some(n) } }
+    _ => {}
+  }
+}
+fn sum(r: Ring) -> Int {
+  let mut total = 0
+  let mut at = r.first
+  for _ in r.size { match at { Some(n) => { total = total + n.value; n.note = "\\(n.note)."; at = n.next }; None => {} } }
+  total
+}
+task tick() -> Unit { let t = timer.start(0, 1); defer t.close(); wait { t.Tick => {} } }
+task main() -> Unit {
+  let kept = Ring(first = None, size = 0)
+  for i in 300 { add(kept, i) }
+  for round in 40 {
+    // A ring that nothing keeps, and an old one that comes to hold what is new.
+    let lost = Ring(first = None, size = 0)
+    for i in 50 { add(lost, i) }
+    match kept.first { Some(first) => { drop(kept, first); add(kept, first.value) }; None => {} }
+    if round % 8 == 0 { print("\\(sum(kept)) \\(kept.size) \\(sum(lost))"); tick() }
+  }
+  match kept.first { Some(first) => print("\\(first.value) \\(first.note)"); None => {} }
+}`), [...Array(5).fill('44850 300 1225'), '40 .....']);
+  // A timer that only a dropped cycle holds is closed, so the program ends.
+  assert.deepEqual(await runSource(`object Holder { t: Timer; mut me: Option<Holder> }
+fn make() -> Unit { let h = Holder(t = timer.start(3600000, 0), me = None); h.me = Some(h) }
+task main() -> Unit { for i in 20 { make() }; print("done") }`), ['done']);
+});
+
+test('random changes to objects end as a model of them says', async () => {
+  let seed = 7;
+  const random = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >> 8) % n; };
+  const objects = Array.from({ length: 6 }, (_, i) => ({ id: i, n: i, b: false, s: `s${i}`, xs: [i], next: null, c: 'Red', y: i }));
+  const body = [], colors = ['Red', 'Green', 'Blue'];
+  const show = (o) => `${o.id} ${o.n} ${o.b} ${o.s} ${o.xs.length} ${o.next ? o.next.n : 'none'} ${colors.indexOf(o.c)} ${o.y}`;
+  const out = [];
+  for (let i = 0; i < 600; i++) {
+    const a = random(6), b = random(6), x = objects[a], y = objects[b], k = random(100);
+    switch (random(10)) {
+      case 0: body.push(`o${a}.n = o${b}.n + ${k}`); x.n = y.n + k; break;
+      case 1: body.push(`o${a}.b = o${b}.n > ${k * 5}`); x.b = y.n > k * 5; break;
+      case 2: body.push(`o${a}.s = "\\(o${b}.s.bytes().slice(0, 1).len())-${k}"`); x.s = `1-${k}`; break;
+      case 3: body.push(`o${a}.xs = o${b}.xs.append(${k})`); x.xs = [...y.xs, k]; break;
+      case 4: body.push(`o${a}.next = ${k % 4 ? `Some(o${b})` : 'None'}`); x.next = k % 4 ? y : null; break;
+      case 5: body.push(`match o${a}.next { Some(n) => { n.n = n.n - ${k}; n.y = ${k} }; None => { o${a}.y = ${k * 2} } }`); if (x.next) { x.next.n -= k; x.next.y = k; } else x.y = k * 2; break;
+      case 6: body.push(`o${a}.c = ${colors[k % 3]}`); x.c = colors[k % 3]; break;
+      case 7: body.push(`o${a}.xs = o${b}.xs`); x.xs = y.xs; break;
+      case 8: body.push(`o${a}.y = twice(o${a}, o${b})`); x.n = Math.trunc(x.n / 2); y.n += 1; x.y = x.n + y.n; break;
+      default: body.push(`print(show(o${a}))`); out.push(show(x));
+    }
+  }
+  assert.deepEqual(await runSource(`enum Color { Red; Green; Blue }
+object O { id: Int; mut n: Int; mut b: Bool; mut s: String; mut xs: List<Int>; mut next: Option<O>; mut c: Color; mut y: Int }
+fn twice(p: O, q: O) -> Int { p.n = p.n / 2; q.n = q.n + 1; p.n + q.n }
+fn show(o: O) -> String {
+  let next = match o.next { Some(n) => "\\(n.n)"; None => "none" }
+  let c = match o.c { Red => 0; Green => 1; Blue => 2 }
+  "\\(o.id) \\(o.n) \\(o.b) \\(o.s) \\(o.xs.len()) \\(next) \\(c) \\(o.y)"
+}
+task main() -> Unit {
+${objects.map((_, i) => `  let o${i} = O(id = ${i}, n = ${i}, b = false, s = "s${i}", xs = [${i}], next = None, c = Red, y = ${i})`).join('\n')}
+  ${body.join('\n  ')}
+}`), out);
 });
 
 test('continue can be the last thing in a loop', async () => {

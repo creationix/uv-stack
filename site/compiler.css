@@ -1,0 +1,90 @@
+/* The figures of blog/compiler.md, drawn by site/compiler.js. UVStack, Bun and Node keep one colour each. */
+.fig { --uvstack: light-dark(#0a7ea4, #1fa3c4); --bun: light-dark(#b45309, #c98412); --node: light-dark(#b0256f, #d4579c);
+  margin: 1.8rem 0; border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel); overflow: hidden; }
+.fig figcaption { padding: 0.8rem 1.1rem; border-top: 1px solid var(--line); font-size: 0.88rem; line-height: 1.5; color: var(--ink-2); }
+.fig .bar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.7rem 1.1rem; border-bottom: 1px solid var(--line); font: 0.78rem/1.4 var(--mono); }
+.fig .bar-row strong { margin-right: auto; }
+.fig button { min-height: 2.2rem; padding: 0.3rem 0.7rem; border: 1px solid var(--line-2); border-radius: 4px; background: var(--panel); color: var(--ink-2); font: 600 0.75rem/1.2 var(--mono); cursor: pointer; }
+.fig button[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--ground); }
+@media (hover: hover) { .fig button:hover { border-color: var(--accent); } }
+@media (pointer: coarse) { .fig button { min-height: 2.75rem; } }
+.fig pre { margin: 0; border-radius: 0; font-size: 0.76rem; }
+.doc article .fig table { margin: 0; padding: 0 1.1rem 0.8rem; font-size: 0.8rem; }
+.fig details { border-top: 1px solid var(--line); }
+.fig summary { padding: 0.7rem 1.1rem; font: 600 0.75rem/1.4 var(--mono); color: var(--muted); cursor: pointer; }
+
+/* The race, replayed */
+.lanes { padding: 1rem 1.1rem 0.6rem; display: grid; gap: 0.8rem; }
+.lane-row { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr) 4.5rem; gap: 0.7rem; align-items: center; font: 0.8rem/1.2 var(--mono); }
+.lane-row small { display: block; color: var(--muted); font-size: 0.68rem; }
+.track { height: 20px; background: var(--inset); }
+.track i { display: block; height: 100%; width: 100%; background: var(--c); border-radius: 0 4px 4px 0; transform-origin: left; }
+.lane-row output { text-align: right; font-variant-numeric: tabular-nums; }
+.lane-row.first output { font-weight: 700; }
+
+/* Line charts */
+.plot { position: relative; padding: 0.6rem 0.6rem 0; }
+.plot svg { display: block; width: 100%; touch-action: pan-y; }
+.plot text { font: 11px var(--mono); fill: var(--muted); }
+.plot .grid { stroke: var(--line); stroke-width: 1; }
+.plot .line { fill: none; stroke: var(--c); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.plot .dot { fill: var(--c); stroke: var(--panel); stroke-width: 2; }
+.plot .ref { stroke: var(--ink-2); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.plot .cross { stroke: var(--line-2); stroke-width: 1; visibility: hidden; }
+.plot .tip { position: absolute; top: 3.6rem; padding: 0.5rem 0.7rem; background: var(--panel); border: 1px solid var(--line-2); border-radius: 4px; font: 0.74rem/1.55 var(--mono); pointer-events: none; white-space: nowrap; }
+.plot .tip[hidden] { display: none; }
+.plot .tip b { display: inline-block; min-width: 4.6rem; }
+#size-bar .key:last-of-type { margin-right: auto; }
+.key { display: inline-flex; align-items: center; gap: 0.35rem; color: var(--ink-2); }
+.key svg { width: 12px; height: 12px; fill: var(--c); }
+.key.uvstack, .lane-row.uvstack, .plot .uvstack { --c: var(--uvstack); }
+.key.bun, .lane-row.bun, .plot .bun { --c: var(--bun); }
+.key.node, .lane-row.node, .plot .node { --c: var(--node); }
+
+/* Six lines at every stage */
+.stage { min-height: 21rem; }
+.stage pre { min-height: 21rem; border: 0; }
+.stage .chips { display: flex; flex-wrap: wrap; gap: 0.35rem; align-content: start; padding: 1rem 1.1rem; min-height: 21rem; }
+.stage .chips span { padding: 0.15rem 0.45rem; border-radius: 3px; background: var(--inset); font: 0.74rem/1.6 var(--mono); }
+.stage .chips small { color: var(--muted); }
+.stage .ln.gone { text-decoration: line-through; opacity: 0.45; }
+@media (prefers-reduced-motion: no-preference) {
+  .stage.play > * { animation: arrive 0.35s ease-out; }
+  @keyframes arrive { from { opacity: 0; transform: translateX(1rem); } }
+}
+
+/* Two machines */
+.machines { display: grid; grid-template-columns: 1fr 1fr; }
+.machine { min-width: 0; padding: 0.8rem 1.1rem; }
+.machine + .machine { border-left: 1px solid var(--line); }
+.machine h4 { margin: 0 0 0.5rem; font-size: 0.8rem; }
+.machine .count { float: right; font-variant-numeric: tabular-nums; }
+.machine ol { list-style: none; margin: 0; padding: 0; height: 15.5rem; overflow: hidden; position: relative; font: 0.72rem/1.55 var(--mono); }
+.doc article .machine li { margin: 0; padding: 0 0.4rem; white-space: nowrap; color: var(--ink-2); }
+.machine li.lit { background: var(--ch1-wash); box-shadow: inset 3px 0 var(--ch1); color: var(--ink); }
+.machine .state { margin: 0.6rem 0 0; padding-top: 0.5rem; border-top: 1px dashed var(--line-2); font: 0.72rem/1.6 var(--mono); min-height: 3.9rem; color: var(--ink-2); }
+.word { display: flex; justify-content: center; gap: 2px; padding: 0.9rem; border-bottom: 1px solid var(--line); font: 600 1.1rem/1 var(--mono); }
+.word span { padding: 0.35rem 0.5rem; background: var(--inset); border-radius: 2px; }
+.word span.a { box-shadow: inset 0 -3px var(--ch2); }
+.word span.b { box-shadow: inset 0 3px var(--ch1); }
+.word span.a.b { box-shadow: inset 0 -3px var(--ch2), inset 0 3px var(--ch1); }
+@media (max-width: 560px) {
+  .machines { grid-template-columns: 1fr; }
+  .machine + .machine { border-left: 0; border-top: 1px solid var(--line); }
+  .machine ol { height: 9.4rem; }
+  .word { padding-inline: 0.5rem; font-size: 0.9rem; }
+  .word span { padding-inline: 0.35rem; }
+  .lane-row { grid-template-columns: 5rem minmax(0, 1fr) 3.8rem; gap: 0.5rem; }
+}
+
+/* Source with notes: a note lights its lines */
+.notes pre { background: var(--inset); }
+.doc article .notes ol { list-style: none; counter-reset: note; margin: 0; padding: 0.4rem 0; }
+.doc article .notes li { counter-increment: note; margin: 0; padding: 0.55rem 1.1rem 0.55rem 3rem; position: relative; font-size: 0.92rem; line-height: 1.5; border-left: 3px solid transparent; }
+.notes li::before { content: counter(note); position: absolute; left: 1.1rem; top: 0.65rem; width: 1.25rem; height: 1.25rem; border-radius: 50%; background: var(--ink); color: var(--ground); font: 700 0.7rem/1.25rem var(--mono); text-align: center; }
+.notes li[tabindex] { cursor: pointer; }
+.notes li.on { background: var(--ch1-wash); border-left-color: var(--ch1); }
+.doc article .notes li strong:first-child { color: var(--ink); }
+.notes .ln { --ch: var(--ch1); --ch-wash: var(--ch1-wash); position: relative; padding-left: 2.6rem; }
+.notes .ln:last-child:empty { display: none; } /* after the newline that ends the block */
+.notes .ln[data-note]::before { content: attr(data-note); position: absolute; left: 0.75rem; top: 0; width: 1.25rem; height: 1.25rem; border-radius: 50%; background: var(--ink); color: var(--ground); font: 700 0.65rem/1.25rem var(--mono); text-align: center; }

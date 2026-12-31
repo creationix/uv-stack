@@ -27,7 +27,7 @@ at the UVSB binary module format:
 | Source compiler | `src/compiler/` | Lexer, parser, type and effect checking, lowering to typed stack code, peephole pass |
 | Compiler in UVStack | `compiler/uvstack.uvs` | The same compiler in its own language: it makes the same modules, byte for byte, and compiles itself |
 | Assembler | `src/asm.js` | Text assembly with labels and named wait tables, plus a disassembler |
-| Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.3 writer and reader |
+| Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.5 writer and reader |
 | Verifier and linker | `native/src/verify.zig`, `catalog.zig` | Declaration checks, import linking, forward-worklist body verification |
 | VM | `native/src/vm.zig` | Interpreter, source-specific waits, tasks, `defer`, cancellation, stall detection, garbage collector |
 | Host | `native/src/host.zig`, `corelib.zig` | Timers, TCP, UDP, files and processes on libuv, and the `core.*` library |
@@ -100,11 +100,15 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 
 * Values are untagged 8-byte slots. Unit, Bool, Byte and Int are inline; strings, bytes, aggregates,
   variants, maps, sources, tasks and handles are heap objects under an incremental mark-and-sweep
-  collector that marks and sweeps a slice at a time between scheduler turns. Requests in flight
+  collector that marks and sweeps a slice at a time between scheduler turns. Most collections look only
+  at what is new or was changed since the last. Requests in flight
   pin their source and their buffer, so a write buffer stays alive even if the guest drops it.
   `UVSTACK_GC_STRESS=1` keeps a collection running whenever a task is ready, marks one object per turn,
   checks that marking has missed nothing, and gives each object its own block, which is the mode to run
-  under Valgrind. `UVSTACK_GC_TRACE=1` prints each collection's timings.
+  under Valgrind. With 2, small objects stay in pages by size, and what is freed there is overwritten.
+  `UVSTACK_GC_TRACE=1` prints each collection's timings.
+* A function's verified stack code becomes register code when it is first called (`native/src/lower.zig`),
+  with small functions put in place of their calls. That is what the interpreter runs.
 * Each task has two stacks, one of scalars and one of references. A frame's locals begin where its
   arguments were pushed on the stack of their kind, so a call allocates nothing unless a stack grows.
   The collector scans the reference stack and never has to ask what a slot holds.

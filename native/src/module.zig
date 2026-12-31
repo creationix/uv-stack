@@ -39,16 +39,15 @@ pub const Op = enum(u8) {
     bgt = 0x1d,
     ble = 0x1e,
     bge = 0x1f,
-    // equality; eq_bytes also compares String and refinement values
-    eq_int = 0x20,
-    eq_bool = 0x21,
-    eq_byte = 0x22,
+    // equality of scalars, and of String, Bytes and refinement values
+    eq = 0x20,
     eq_bytes = 0x23,
     // control
     jmp = 0x28,
     jtrue = 0x29,
     jfalse = 0x2a,
     @"switch" = 0x2b,
+    select = 0x2c,
     // aggregates
     record = 0x30,
     field = 0x31,
@@ -57,6 +56,7 @@ pub const Op = enum(u8) {
     list_at = 0x34,
     fieldr = 0x35,
     list_atr = 0x36,
+    is = 0x37,
     // refinements and codecs
     refine = 0x38,
     base = 0x39,
@@ -64,6 +64,9 @@ pub const Op = enum(u8) {
     decode = 0x3b,
     encode_json = 0x3c,
     decode_json = 0x3d,
+    // replacing a field of an object
+    put = 0x3e,
+    putr = 0x3f,
     // calls, tasks and waits
     call = 0x40,
     spawn = 0x41,
@@ -86,8 +89,8 @@ pub const Op = enum(u8) {
     jigt = 0x59,
     jile = 0x5a,
     jige = 0x5b,
-    jieq = 0x5c,
-    jine = 0x5d,
+    jeq = 0x5c,
+    jne = 0x5d,
     _,
 };
 
@@ -95,10 +98,18 @@ pub const Op = enum(u8) {
 /// ordinal in that source's event set) and the instruction to resume at.
 pub const Arm = struct { local: u32, kind: u32, target: u32 };
 
+/// Where the listed cases of a type go, by ordinal, and where all the others do.
+pub const Select = struct {
+    other: u32,
+    arms: []const Listed,
+    pub const Listed = struct { case: u32, target: u32 };
+};
+
 /// One decoded instruction: 12 bytes, with large operands moved to
 /// per-function side tables.
 ///   INT, STRING, BYTES   a = index into Function.consts
 ///   SWITCH               a = type, b = index into Function.tables
+///   SELECT               a = type, b = index into Function.selects
 ///   AWAIT                a = import, b = index into Function.tables
 ///   IADDI                a = index into Function.consts
 ///   INC                  a = local, b = index into Function.consts
@@ -125,9 +136,11 @@ pub const tag = struct {
     pub const task = 0x19;
     pub const source = 0x1a;
     pub const tuple = 0x1b;
+    pub const array = 0x1c;
+    pub const object = 0x1d;
 };
 
-pub const FieldDef = struct { name: []const u8, type: u32 };
+pub const FieldDef = struct { name: []const u8, type: u32, mut: bool = false };
 pub const CaseDef = struct { name: []const u8, wire_tag: u32, fields: []const u32 };
 pub const TypeDef = struct {
     tag: u8,
@@ -149,6 +162,7 @@ pub const Function = struct {
     code: []const Instr = &.{},
     consts: []const Const = &.{},
     tables: []const []const u32 = &.{},
+    selects: []const Select = &.{},
     waits: []const []const Arm = &.{},
     cleanups: []const Cleanup = &.{},
     masked: []const Range = &.{},
@@ -166,7 +180,7 @@ pub const Module = struct {
     entry: u32,
 };
 
-const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x04 };
+const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x05 };
 
 const Reader = struct {
     buf: []const u8,
@@ -297,6 +311,12 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                 for (fields) |*f| f.* = .{ .name = try strs.get(rt, false), .type = try rt.uint() };
                 t.fields = fields;
             },
+            tag.object => {
+                t.key = try strs.get(rt, false);
+                const fields = util.alloc(FieldDef, try rt.count());
+                for (fields) |*f| f.* = .{ .name = try strs.get(rt, false), .type = try rt.uint(), .mut = try rt.bit("field mutability") == 1 };
+                t.fields = fields;
+            },
             tag.enumeration => {
                 t.key = try strs.get(rt, false);
                 t.flags = try rt.bit("type flags");
@@ -312,7 +332,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
             },
             tag.handle => t.key = try strs.get(rt, false),
             tag.tuple => t.args = try rt.vecU(),
-            tag.option, tag.list, tag.set, tag.task, tag.source => t.args = util.dupe(u32, &.{try rt.uint()}),
+            tag.option, tag.list, tag.array, tag.set, tag.task, tag.source => t.args = util.dupe(u32, &.{try rt.uint()}),
             tag.result, tag.map => {
                 const a = try rt.uint();
                 t.args = util.dupe(u32, &.{ a, try rt.uint() });
@@ -355,6 +375,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
         if (code.len == 0) return invalid("a body needs at least one instruction", .{});
         var consts: util.Vec(Const) = .{};
         var tables: util.Vec([]const u32) = .{};
+        var selects: util.Vec(Select) = .{};
         var waits: util.Vec([]const Arm) = .{};
         for (code) |*ins| {
             const opcode = try rb.byte();
@@ -363,7 +384,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
             switch (op) {
                 .unit, .drop, .dup, .swap, .dropr, .dupr, .swapr, .iadd, .isub, .imul, .idiv, .irem, .not => {},
                 .ilt, .igt, .ile, .ige, .blt, .bgt, .ble, .bge => {},
-                .eq_int, .eq_bool, .eq_byte, .eq_bytes, .list_len, .list_at, .list_atr, .ret, .retr, .ret_unit, .fail, .cancel, .@"resume" => {},
+                .eq, .eq_bytes, .list_len, .list_at, .list_atr, .ret, .retr, .ret_unit, .fail, .cancel, .@"resume" => {},
                 .boolean => ins.a = try rb.bit("BOOL operand"),
                 .byte => ins.a = try rb.byte(),
                 .int, .string, .bytes => {
@@ -374,7 +395,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                         else => .{ .bytes = try rb.blob() },
                     });
                 },
-                .get, .set, .getr, .setr, .tee, .teer, .jilt, .jigt, .jile, .jige, .jieq, .jine, .jmp, .jtrue, .jfalse, .record, .refine, .base => ins.a = try rb.uint(),
+                .get, .set, .getr, .setr, .tee, .teer, .jilt, .jigt, .jile, .jige, .jeq, .jne, .jmp, .jtrue, .jfalse, .record, .refine, .base => ins.a = try rb.uint(),
                 .encode, .decode, .encode_json, .decode_json => ins.a = try rb.uint(),
                 .call, .spawn, .uv, .native => ins.a = try rb.uint(),
                 .iaddi => {
@@ -386,7 +407,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                     ins.b = @intCast(consts.len());
                     consts.push(.{ .int = try rb.sint() });
                 },
-                .field, .fieldr, .case => {
+                .field, .fieldr, .put, .putr, .case, .is => {
                     ins.a = try rb.uint();
                     ins.b = try rb.uint();
                 },
@@ -394,6 +415,14 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                     ins.a = try rb.uint();
                     ins.b = @intCast(tables.len());
                     tables.push(try rb.vecU());
+                },
+                .select => {
+                    ins.a = try rb.uint();
+                    ins.b = @intCast(selects.len());
+                    const other = try rb.uint();
+                    const arms = util.alloc(Select.Listed, try rb.count());
+                    for (arms) |*arm| arm.* = .{ .case = try rb.uint(), .target = try rb.uint() };
+                    selects.push(.{ .other = other, .arms = arms });
                 },
                 .wait_event => {
                     const arms = util.alloc(Arm, try rb.count());
@@ -407,6 +436,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
         f.code = code;
         f.consts = consts.toOwned();
         f.tables = tables.toOwned();
+        f.selects = selects.toOwned();
         f.waits = waits.toOwned();
         const n: u32 = @intCast(code.len);
         const cleanups = util.alloc(Cleanup, try rb.count());

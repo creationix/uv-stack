@@ -23,6 +23,7 @@ pub const Function = struct {
     code: []const module.Instr,
     consts: []const module.Const,
     tables: []const []const u32,
+    selects: []const module.Select,
     waits: []const []const module.Arm,
     cleanups: []const module.Cleanup = &.{},
     masked: []const module.Range = &.{},
@@ -53,6 +54,14 @@ pub const Function = struct {
     /// these, so a reference a body is done with stops keeping its value alive.
     live: []const u64 = &.{},
     live_words: u32 = 0,
+    /// How many operands are on each stack before each instruction.
+    depths: []const Depth = &.{},
+    /// How many instructions lead to each one, or 2 for any more than one.
+    preds: []const u8 = &.{},
+    /// How many instructions this is where a call to it is replaced by its body, or 0 where none is.
+    inlined: u32 = 0,
+
+    pub const Depth = struct { s: u32, r: u32 };
 
     /// The live reference slots before instruction `pc`.
     pub fn liveAt(f: *const Function, pc: u32) []const u64 {
@@ -183,7 +192,7 @@ const TypeResolver = struct {
                 for (r.refs.of(id)) |part| {
                     if (part >= r.tys.len) return invalid("type ID {d} is out of range", .{part});
                     if (r.tys[part] != null) continue;
-                    if (r.visiting[part]) return invalid("type {d} contains itself, which only a record or enum of the module's own may", .{part});
+                    if (r.visiting[part]) return invalid("type {d} contains itself, which only a record, object or enum of the module's own may", .{part});
                     work.push(part);
                 }
             }
@@ -200,10 +209,13 @@ const TypeResolver = struct {
     fn register(r: *TypeResolver) void {
         for (types.prims, 0..) |p, id| r.declare(id, p) catch unreachable;
         for (r.mod.types, 6..) |*d, id| {
-            if (d.tag != tag.record and d.tag != tag.enumeration) continue;
+            if (d.tag != tag.record and d.tag != tag.object and d.tag != tag.enumeration) continue;
             // A key that is reserved or already taken is only compared with the one known.
             if (r.store.find(d.key) != null or isReserved(d.key)) continue;
-            const p = r.store.reserve(if (d.tag == tag.record) .record else .enumeration, d.key, d.flags == 1);
+            const plain = d.tag == tag.enumeration and for (d.cases) |c| {
+                if (c.fields.len > 0) break false;
+            } else true;
+            const p = r.store.reserve(if (d.tag == tag.record) .record else if (d.tag == tag.object) .object else .enumeration, d.key, d.flags == 1, plain);
             r.own[id] = p;
             r.declare(id, p) catch unreachable;
         }
@@ -333,7 +345,7 @@ const TypeResolver = struct {
     /// record or enum of the module's own.
     fn build(r: *TypeResolver, d: *const module.TypeDef, own: ?*Ty) Invalid!*const Ty {
         switch (d.tag) {
-            tag.record => {
+            tag.record, tag.object => {
                 if (d.fields.len > types.max_fields) return invalid("{s} has more than {d} fields", .{ d.key, types.max_fields });
                 const names = util.alloc([]const u8, d.fields.len);
                 const items = util.alloc(*const Ty, d.fields.len);
@@ -344,10 +356,11 @@ const TypeResolver = struct {
                     items[i] = try r.get(f.type);
                 }
                 if (own) |p| {
+                    for (d.fields, 0..) |f, i| p.muts |= @as(u64, @intFromBool(f.mut)) << @intCast(i);
                     Store.finish(p, names, items, &.{});
                     return p;
                 }
-                return r.nominal(.{ .kind = .record, .name = d.key, .wire = d.flags == 1, .names = names, .items = items });
+                return r.nominal(.{ .kind = if (d.tag == tag.record) .record else .object, .name = d.key, .wire = d.flags == 1, .names = names, .items = items });
             },
             tag.enumeration => {
                 if (d.cases.len == 0) return invalid("enum {s} has no cases", .{d.key});
@@ -396,6 +409,7 @@ const TypeResolver = struct {
                     tag.option => .option,
                     tag.result => .result,
                     tag.list => .list,
+                    tag.array => .array,
                     tag.map => .map,
                     tag.set => .set,
                     tag.task => .task,
@@ -472,7 +486,7 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
         const locals = util.alloc(*const Ty, params.len + extra.len);
         @memcpy(locals[0..params.len], params);
         @memcpy(locals[params.len..], extra);
-        fns[i] = .{ .name = f.name, .mode = f.mode, .params = params, .locals = locals, .result = try typeAt(tys, f.result), .code = f.code, .consts = f.consts, .tables = f.tables, .waits = f.waits, .cleanups = f.cleanups, .masked = f.masked };
+        fns[i] = .{ .name = f.name, .mode = f.mode, .params = params, .locals = locals, .result = try typeAt(tys, f.result), .code = f.code, .consts = f.consts, .tables = f.tables, .selects = f.selects, .waits = f.waits, .cleanups = f.cleanups, .masked = f.masked };
         const slots = util.alloc(u32, locals.len);
         for (locals, slots, 0..) |t, *slot, n| {
             const count = if (t.isRef()) &fns[i].ref_locals else &fns[i].scalar_locals;
@@ -730,6 +744,12 @@ const Body = struct {
         const got = if (want.isRef()) try b.popRef() else try b.popScalar();
         if (got != want) return b.err("expected {s} on the stack, found {s}", .{ want.written(), got.written() });
     }
+    /// Pop two scalars of one type that can be compared.
+    fn sameScalars(b: *Body, comptime op: []const u8) Invalid!void {
+        const t = try b.popScalar();
+        if (t.kind == .unit) return b.err(op ++ " is not defined for Unit", .{});
+        try b.expect(t);
+    }
     /// Push without flowing on.
     fn put(b: *Body, t: *const Ty) void {
         b.operands.push(if (t.isRef()) &b.rs else &b.ss, t);
@@ -853,7 +873,12 @@ const Body = struct {
                 try b.initialized(ins.a);
                 try b.next();
             },
-            .jilt, .jigt, .jile, .jige, .jieq, .jine => {
+            .jeq, .jne => {
+                try b.sameScalars("JEQ");
+                try b.flow(ins.a);
+                try b.next();
+            },
+            .jilt, .jigt, .jile, .jige => {
                 try b.expect(&T.int_t);
                 try b.expect(&T.int_t);
                 try b.flow(ins.a);
@@ -909,19 +934,8 @@ const Body = struct {
                 try b.expect(&T.byte_t);
                 try b.push(&T.bool_t);
             },
-            .eq_int => {
-                try b.expect(&T.int_t);
-                try b.expect(&T.int_t);
-                try b.push(&T.bool_t);
-            },
-            .eq_bool => {
-                try b.expect(&T.bool_t);
-                try b.expect(&T.bool_t);
-                try b.push(&T.bool_t);
-            },
-            .eq_byte => {
-                try b.expect(&T.byte_t);
-                try b.expect(&T.byte_t);
+            .eq => {
+                try b.sameScalars("EQ");
                 try b.push(&T.bool_t);
             },
             .eq_bytes => {
@@ -943,18 +957,43 @@ const Body = struct {
             },
             .record => {
                 const t = try b.ty(ins.a);
-                if (!t.isAggregate()) return b.err("{s} is not a record or tuple", .{t.written()});
+                if (!t.isAggregate()) return b.err("{s} is not a record, an object or a tuple", .{t.written()});
+                if (t.kind == .object and b.f.mode == 2) return b.err("a pure function cannot make an object", .{});
                 try b.popArgs(t.items);
                 try b.push(t);
             },
             .field, .fieldr => {
                 const t = try b.ty(ins.a);
-                if (!t.isAggregate()) return b.err("{s} is not a record or tuple", .{t.written()});
+                if (!t.isAggregate()) return b.err("{s} is not a record, an object or a tuple", .{t.written()});
                 if (ins.b >= t.items.len) return b.err("field ordinal {d} is out of range", .{ins.b});
                 const item = t.items[ins.b];
                 if (item.isRef() != (ins.op == .fieldr)) return b.err("field {d} has type {s}: scalars use FIELD and references use FIELDR", .{ ins.b, item.written() });
                 try b.expect(t);
                 try b.push(item);
+            },
+            .put, .putr => {
+                const t = try b.ty(ins.a);
+                if (t.kind != .object) return b.err("{s} is not an object", .{t.written()});
+                if (ins.b >= t.items.len) return b.err("field ordinal {d} is out of range", .{ins.b});
+                if (t.muts >> @intCast(ins.b) & 1 == 0) return b.err("field {s} of {s} cannot change", .{ t.names[ins.b], t.written() });
+                const item = t.items[ins.b];
+                if (item.isRef() != (ins.op == .putr)) return b.err("field {d} has type {s}: scalars use PUT and references use PUTR", .{ ins.b, item.written() });
+                try b.expect(item);
+                try b.expect(t);
+                try b.next();
+            },
+            .select => {
+                const t = try b.ty(ins.a);
+                if (!t.isSum()) return b.err("{s} is not a sum type", .{t.written()});
+                const select = b.f.selects[ins.b];
+                if (select.arms.len == 0 or select.arms.len >= t.cases.len) return b.err("SELECT lists some of the cases, but not all", .{});
+                try b.expect(t);
+                for (select.arms, 0..) |arm, i| {
+                    if (arm.case >= t.cases.len) return b.err("case ordinal {d} is out of range", .{arm.case});
+                    if (i > 0 and arm.case <= select.arms[i - 1].case) return b.err("SELECT lists cases in order", .{});
+                    try b.flowWith(arm.target, t.cases[arm.case].fields);
+                }
+                try b.flow(select.other);
             },
             .case => {
                 const t = try b.ty(ins.a);
@@ -962,6 +1001,13 @@ const Body = struct {
                 if (ins.b >= t.cases.len) return b.err("case ordinal {d} is out of range", .{ins.b});
                 try b.popArgs(t.cases[ins.b].fields);
                 try b.push(t);
+            },
+            .is => {
+                const t = try b.ty(ins.a);
+                if (!t.isSum()) return b.err("{s} is not a sum type", .{t.written()});
+                if (ins.b >= t.cases.len) return b.err("case ordinal {d} is out of range", .{ins.b});
+                try b.expect(t);
+                try b.push(&T.bool_t);
             },
             .@"switch" => {
                 const t = try b.ty(ins.a);
@@ -1094,13 +1140,17 @@ pub fn inRange(ranges: []const module.Range, pc: u32) bool {
 }
 /// The handler for a trap at `pc`, if a cleanup range covers it.
 pub fn handlerAt(cleanups: []const module.Cleanup, pc: u32) ?u32 {
+    return cleanups[cleanupAt(cleanups, pc) orelse return null].handler;
+}
+/// Which cleanup range covers `pc`.
+pub fn cleanupAt(cleanups: []const module.Cleanup, pc: u32) ?usize {
     var lo: usize = 0;
     var hi = cleanups.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         if (cleanups[mid].range.end <= pc) lo = mid + 1 else hi = mid;
     }
-    return if (lo < cleanups.len and cleanups[lo].range.start <= pc) cleanups[lo].handler else null;
+    return if (lo < cleanups.len and cleanups[lo].range.start <= pc) lo else null;
 }
 
 fn verifyBody(p: *const Program, shared: *Shared, f: *Function) Invalid!void {
@@ -1146,6 +1196,17 @@ fn verifyBody(p: *const Program, shared: *Shared, f: *Function) Invalid!void {
         calls.push(.{ .func = ins.a, .s = @intCast(s.?.s.len() - callee.scalar_params), .r = @intCast(s.?.r.len() - callee.ref_params) });
     };
     f.calls = calls.toOwned();
+    const depths = util.alloc(Function.Depth, f.code.len);
+    for (b.states, depths) |s, *d| d.* = .{ .s = @intCast(s.?.s.len()), .r = @intCast(s.?.r.len()) };
+    f.depths = depths;
+    const preds = util.alloc(u8, f.code.len);
+    @memset(preds, 0);
+    preds[0] = 1;
+    for (b.succ) |list| for (list.slice()) |t| {
+        preds[t] = @min(2, preds[t] + 1);
+    };
+    for (f.cleanups) |c| preds[c.handler] = 2;
+    f.preds = preds;
     try liveness(f, b.succ, &shared.budget);
 }
 

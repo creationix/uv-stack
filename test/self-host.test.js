@@ -11,6 +11,7 @@ import { show } from '../src/types.js';
 import { CATALOG } from '../src/std.js';
 import { compile, decodeModule, encodeModule } from '../src/index.js';
 import { build, tempFile, vmSync } from './helpers.js';
+import { matches } from './matches.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const SELF = path.join(root, 'compiler/uvstack.uvs');
@@ -87,10 +88,13 @@ function treeLines(decls) {
       case 'block': return node(pos, e.discard ? 'block discard' : 'block', e.items.map(expr));
       case 'let': return node(pos, `let ${e.mut ? 'mut ' : ''}${e.binding}`, type(e.type), expr(e.value));
       case 'assign': return node(pos, `assign ${e.name}`, expr(e.value));
+      case 'index': return node(pos, 'index', expr(e.obj), expr(e.at));
+      case 'put': if (e.target.k === 'member') return node(pos, `replace ${e.target.name}`, expr(e.target.obj), expr(e.value));
+        return node(pos, 'put', expr(e.target.obj), expr(e.target.at), expr(e.value));
       case 'defer': case 'spawn': return node(pos, e.k, expr(e.call));
       case 'if': return node(pos, 'if', expr(e.cond), expr(e.then), expr(e.otherwise));
       case 'loop': return node(pos, 'loop', expr(e.body));
-      case 'for': return node(pos, `for ${e.name}`, expr(e.iter), expr(e.body));
+      case 'for': return node(pos, `for ${e.name}`, expr(e.iter), expr(e.by), expr(e.body));
       case 'match': return node(pos, 'match', expr(e.subject), e.arms.map((a) => node(a.pos, 'arm', pattern(a.pattern), expr(a.body))));
       case 'wait': return node(pos, 'wait', e.arms.map((a) => node(a.pos, `arm ${a.source}.${a.kind}${a.binding ? `(${a.binding})` : ''}`, expr(a.body))));
       case 'return': return node(pos, 'return', expr(e.value));
@@ -102,6 +106,7 @@ function treeLines(decls) {
     const head = `${d.k === 'routine' ? (d.task ? 'task' : 'fn') : d.k} ${d.name}${d.wire ? ' wire' : ''}`;
     if (d.k === 'enum') show(0, d.pos, head, d.variants.map((v) => node(v.pos, `case ${v.name}${v.tag === null ? '' : ` = ${v.tag}`}`, v.fields.map(type))));
     else if (d.k === 'record') show(0, d.pos, head, d.fields.map(field));
+    else if (d.k === 'object') show(0, d.pos, head, d.fields.map((f) => node(f.pos, `${f.mut ? 'mut ' : ''}field ${f.name}`, type(f.type))));
     else if (d.k === 'newtype') show(0, d.pos, `${head} where ${d.pred}`, type(d.base));
     else show(0, d.pos, head, d.params.map(field), type(d.ret), expr(d.body));
   }
@@ -132,6 +137,7 @@ function typeLines(decls) {
 function tableLines(c) {
   const line = (d) => {
     const head = `${d.key} ${!!d.flags}`;
+    if (d.tag === 0x1d) return ['object', d.key, ...d.fields.map((f) => `${f.mut ? 'mut ' : ''}${f.name}:${f.type}`)].join(' ');
     if (d.fields) return `record ${[head, ...d.fields.map((f) => `${f.name}:${f.type}`)].join(' ')}`;
     if (d.cases) return `enum ${[head, ...d.cases.map((v) => `${v.name}=${v.wireTag}(${v.fields})`)].join(' ')}`;
     if (d.args) return `${d.tag} ${d.args}`;
@@ -147,7 +153,7 @@ function codeLines(decls) {
   const functions = [...c.routines.values()].map((r) => new FnGen(c, r).lower());
   for (const ty of c.userTypes.values()) c.b.tid(ty);
   const operand = (v) => (v instanceof Uint8Array ? `"${Buffer.from(v).toString('base64')}"` : typeof v === 'string' ? JSON.stringify(v) : `${v}`);
-  const text = ([op, ...rest]) => [op, ...(op === 'WAIT_EVENT' ? rest[0].map(([slot, kind, to]) => `${slot}.${kind}:${to}`) : rest.map(operand))].join(' ');
+  const text = ([op, ...rest]) => [op, ...(op === 'WAIT_EVENT' ? rest[0].map(([slot, kind, to]) => `${slot}.${kind}:${to}`) : op === 'SELECT' ? [rest[0], rest[1], ...rest[2].map((arm) => arm.join(':'))] : rest.map(operand))].join(' ');
   const out = functions.flatMap((f) => [
     `function ${f.name} ${f.mode} ${f.params} ${f.result} ${f.types}`,
     ...f.cleanups.map((range) => ` cleanup ${range.join(' ')}`), ...f.masked.map((range) => ` masked ${range.join(' ')}`),
@@ -220,7 +226,9 @@ test('both parsers read the odd corners alike', () => {
   const declarations = [
     '', ';\n;', 'enum A {}', 'enum A { ; B ; C(Int) = 1\n\nD(Int, (A, B)) = 0x1f\n}\n', '@wire\nenum A { B = 1 }', 'record R {}',
     'record R { a: Int; b: List<Map<Int,\n ()>,>\n c: () }', '@wire newtype N(String) where ok', 'fn f() -> Unit {}; task g(a: Int, b: B,) -> (A, B) { a }',
+    'object O { mut a: Int; b: O\n mut c: Int }', 'object O {}',
     // errors
+    'object', 'object O { mut }', 'object O { mut mut a: Int }', 'object O { let a: Int }', 'record R { a: Int; mut b: Int }', '@wire object O { a: Int }',
     'x', '5', '"s"', 'b"s"', '@', '@x enum A {}', '@wire fn f() -> Unit {}', 'enum {}', 'enum A', 'enum A { 1 }', 'enum A { B = x }', 'enum A { B C }',
     'enum A { B(Int }', 'record R { a }', 'record R { a: 1 }', 'record R { a: (Int) }', 'record R { a: Int, b: Int }', 'newtype N(String)',
     'newtype N String where a', 'newtype N(String) where 1', 'fn', 'fn f', 'fn f()', 'fn f() -> {}', 'fn f(a) -> A {}', 'fn f(a: A b: B) -> A {}',
@@ -230,6 +238,7 @@ test('both parsers read the odd corners alike', () => {
     '1 + 2 * 3 - 4 % 5 / 6', 'a || b && c == d < e + f', '!a.b(-c)?.d', '- - 1', '!-x()', 'a +\n\nb', 'a\n+ b', '(1, 2)', '((1))', '()', '[]', '[1,\n2,\n]',
     'f(a = 1, b, c = d == e,)', 'f(\n)', 'process.spawn("x").if', 'Map<Int, String>.new()', 'A < B', 'A < B > (c)', 'A<B>(c)', 'A<B, C', 'A<1>.x', 'a<B>.c', 'A<B>', 'f(A<B>)', 'A<B> + c', 'A<B>\n.c()',
     '"a\\(b)c\\("d\\(e)")"', '"\\(a b)"', '"\\()"', '"\\(1 +)"', 'b"x"', '0x10', 'true; false', 'a;', 'a;;', 'a\n;\n', '{ a; }', '{}',
+    'a.b = c', 'a.b.c = d.e = f', 'a().b = c', 'a[1].b = c', 'a.b[1] = c', '(a.b) = c', 'a.b() = c', 'a?.b =\nc', 'a.b = ', 'f(a.b = c)', 'match a { x => a.b = c }',
     'let a = 1', 'let mut a: Int = 1', 'let (a, b) = c', 'let (a, b): (A, B) = c', 'a = b', 'a = b = c', 'a == b', 'defer a.close()', 'spawn f(1)?',
     'if a { b }', 'if a { b } else { c }', 'if a { b }\n\nelse if c { d }\nelse { e }', 'if a { b }\n\nc', 'loop { break; continue }', 'for x in xs { x }',
     'return', 'return 1', 'return; 1', 'f(return, [return])', '{ return }', '(return)', 'match a { }', 'match a { A => 1; B.C(x, _,) =>\n 2\n _ => 3 }',
@@ -268,6 +277,12 @@ test('both compilers resolve and refuse the same declarations', () => {
     main + 'record R { a: Int; a: Int }', main + 'record R { a: B }\nrecord B { c: C; d: D }\nenum C { X }\nrecord D { c: C }', main + 'enum E {}', main + 'enum E { a }', main + 'enum E { A; A }', main + 'enum E { A = 1 }',
     main + 'enum E { A(Nope) = 1 }', main + 'enum E { A(Nope); B; B }', main + 'enum E { A((Int, Bytes), List<E>); B }',
     main + 'record A { b: Option<B> }\nrecord B { a: List<A>; c: C }\nenum C { X(Map<Int, B>); Y(D) }\nrecord D { a: Int }\nfn f(x: List<C>, y: D) -> Option<A> { None }', main + pairs,
+    // objects
+    main + 'object O { mut a: Int; b: String }\nfn f(o: O) -> Option<O> { None }', main + 'object O { a: Int; mut a: Int }', main + 'object O { a: Nope }',
+    main + 'object O { mut next: Option<O>; all: List<O> }\nfn f(o: O) -> Unit {}', main + 'object O { mut next: O }', main + 'object O { r: R }\nrecord R { o: O }',
+    main + 'object O { mut r: Option<R> }\nrecord R { o: O }\nfn f(r: R) -> Unit {}', main + 'object O {}\nfn f(a: Set<O>) -> Unit {}', main + 'object O { mut o: Option<O> }\nfn f(a: Map<O, Int>) -> Unit {}',
+    main + 'object O {}\nfn f(a: Set<(Int, Option<O>)>) -> Unit {}', main + 'object O {}\n@wire record W { o: O }', main + 'object O {}\nfn f(a: Source<O>) -> Unit {}',
+    main + 'newtype N(String) where f\nobject O {}\nfn f(s: String) -> Bool { g(None) }\nfn g(o: Option<O>) -> Bool { true }', main + 'object List {}', main + 'object O {}\nrecord O {}',
     // wire
     main + '@wire enum E { A }', main + '@wire enum E { A = 1; B }', main + '@wire enum E { A = 1; B = 0x1 }', main + '@wire enum E { A = 4294967295; B = 0xffff_fffe }', main + '@wire enum E { A = 4294967296 }',
     main + '@wire enum E { A = 9223372036854775808 }', main + '@wire enum E { A = 0x7fffffffffffffff }', main + '@wire enum E { A = 0x8000000000000000 }', main + '@wire enum E { A = 0x1_0000_0000_0000_0000 }', main + '@wire enum E { A = 007; B = 7 }',
@@ -291,6 +306,8 @@ test('both compilers generate and refuse the same code', () => {
   const decls = `
 record P { x: Int; y: String }
 record Empty {}
+object Ob { mut n: Int; name: String; mut s: String; mut next: Option<Ob>; mut e: E2; mut p: Shade; mut w: Map<Int, Int> }
+enum Shade { Lit; Dark }
 @wire record W { a: Int }
 @wire enum M { A = 1; B(Int, String) = 2 }
 enum E { A; B(Int); C(E2, Bool, Byte) }
@@ -348,6 +365,13 @@ task main() -> Unit {}
       '[]', '[1, "s"]', '[1, 2]', '[None, Some(1)]', '[Some(1), None]', 'xs.append(1)', 'xs.append("s")', 'xs.len()', 'xs.len(1)', 'xs.get(1)', 'xs.nope()', 'xs.slice(0)', 'xs.slice(0, 1)', 'xs.slice(0, 1, 2)', 'b.bytes()', 'b.len()', 'a.to_string()', 'a.low_byte()', 'b.bytes().find(b"a")', 'b.bytes().find(b"a", 1)', 'b.bytes().find("a", 1)', 'b.bytes().find(b"a", 1, 2)', 'e.x()', 'o.x()', 'P(x = 1, y = "").x()',
       'N.from("s")', 'N.from()', 'N.from(1)', 'N.from("s", "t")', 'E.from("s")', 'W.decode(b"")', 'W.decode("s")', 'M.decode_json(b"")', 'E.decode(b"")', 'List<W>.decode(b"")', 'W(a = 1).encode()', 'W(a = 1).encode(1)', 'W(a = 1).encode_json()', 'P(x = 1, y = "").encode()', '[M.A].encode()', 'e.encode()', '(1, "s").encode()', 'a.encode_json()', 'Map<Int, Int>.new().encode()'].map((e) => fn(`let v = ${e}`)),
     fn('let mut m = Map<Int, (Int, String)>.new(); m.set(1, (2, "s")); let v = m.get(1); m.remove(1); let k = m.keys(); for x in m.values() { let (c, d) = x }'), fn('let m = Map<Int, Byte>.new(); m.set(1, 2); m.set("s", 2)'), fn('let v: Map<Int, Int> = Map<Int, String>.new()'), fn('match N.from("s") { Some(n) => print(n.base()); None => {} }'), fn('match N.from("s") { Some(n) => { let v = n == n; n.base(1) }; None => {} }'),
+    // arrays and indexing
+    ...['Array<Int>.new()', 'Array<Int>.new(1)', 'Array.new()', 'Array<Int, Int>.new()', 'Array.from_list([1, 2])', 'Array.from_list([])', 'Array.from_list()', 'Array.from_list(1)', 'Array.from_list([1], 2)', 'Array<Byte>.from_list([1])', 'Array<Int>.from_list(["s"])', 'Array.nope()', 'Array<Array<E>>.new()', 'xs[0]', 'xs[a]', 'xs["s"]', 'xs[0][0]', 'b[0]', 'b.bytes()[0]', 'a[0]', 'o[0]', 'Map<Int, Int>.new()[0]', '(1, 2)[0]', '[[1], [2]][0][0]', 'xs[\n0\n]', 'xs[]', 'xs[0', 'xs[0, 1]', 'xs[0] + 1', '-xs[0]', '!xs[0]', 'xs[0].to_string()', '["a"][0].bytes()[0]', 'xs[return]', '[None, Some(1)][1]', '[unit(1)][0]', 'xs[0] == 1', 'Array<Int>.new() == Array<Int>.new()'].map((e) => fn(`let v = ${e}`)),
+    fn('let v: Array<Int> = Array.from_list([])'), fn('let v: Array<Byte> = Array.from_list([1, 2])'), fn('let v: Array<Int> = Array.from_list(["s"])'), fn('let v: Array<Byte> = Array<Byte>.new(); v.push(1); v[0] = 2; v[0] = "s"'),
+    ...['v.push(1)', 'v.push("s")', 'v.push()', 'let x = v.pop()', 'let x = v.pop(1)', 'let x = v.get(0)', 'let x = v.len()', 'let x = v.to_list()', 'let x = v.nope()', 'v[0] = 1', 'v[0] = "s"', 'v["s"] = 1', 'v[a] = a', 'v[0] = 1; v[1] = 2; quiet()', 'v = v', 'v[0][0] = 1', 'xs[0] = 1', 'b[0] = 1', 'a[0] = 1', 'v[0] == 1', 'let x = v[0] = 1', 'v[0] = return', 'v[return] = 1', 'v[0]', 'v\n[0]', 'let x = xs\n[0]', 'f() = 1', 'v.len() = 1', 'defer v.push(1)', 'defer v.len()', 'defer Array.from_list([1])', 'defer v[0]',
+      'for x in v { a + x }', 'for x in v by -1 { unit(x) }', 'for x in v by 2 { v.push(x) }', 'for x in v by 0 {}', 'for x in v { for y in v { if x == y { break } } }', 'for x in Array.from_list(["s"]) { print(x) }', 'let x = v[0]; let y = v[x]', 'match v[0] { 1 => {}; _ => {} }', 'let s = Set<Array<Int>>.new()', 'let s = Map<Int, Array<Int>>.new(); s.set(1, v)', 'let x = v.encode()', 'let w = Array<Option<Int>>.new(); w.push(None); w[0] = Some(1); w[0] = None'].map((e) => fn(`let v = Array<Int>.new(); ${e}`)),
+    task('let v = Array<Timer>.new(); v.push(timer.start(0, 1)); let t = v[0]; wait { t.Tick => {} }; v[0].close()'), task('let v = Array<Int>.new(); v[work(1)] = work(2); let x = v[work(3)] + work(4)'), task('let v = Array<Int>.new(); let r = io.stdin().read(); v[0] = wait { r.Data(b) => b.len(); r.Eof => 0; r.Error(_) => 1 }'),
+    decls + 'record R { kids: Array<R> }\nfn f(r: R) -> Int { r.kids[0].kids.len() }', decls + '@wire record R { kids: Array<Int> }', decls + 'record Array { a: Int }', decls + 'fn ok3(s: String) -> Bool { s.bytes()[0] == 65 }\nnewtype N3(String) where ok3', decls + 'fn ok3(s: String) -> Bool { Array.from_list([1]).len() == 1 }\nnewtype N3(String) where ok3', decls + 'fn f(a: Array<Int>, b: (Array<String>, Int)) -> Array<Array<Byte>> { f(a, b) }',
     fn('let v = args().get(0) == Some("s")'), fn('let v: List<Option<Int>> = [None, Some(1)]'), fn('let v: Option<List<Int>> = Some([])'), fn('let v = xs.get(0) == None'),
     // tasks, spills, waits and handles
     task('let v = 1 + work(2)'), task('let v = (a, "s", )'), task('let v = [a, 2, work(work(3)), 4]'), task('let v = ("s", (work(1), quiet()))'), task('quiet(); quiet()'), task('let t = spawn work(1); wait { t.Done(v) => v; t.Error(err) => { log(err); 0 } };'), task('let t = spawn quiet(); t.cancel(); t.cancel(1)'), task('let t = spawn quiet(); t.cancel(); t.nope()'), task('spawn stop()'), task('spawn unit(1)'), task('spawn nope()'), task('spawn 1'), task('spawn (work)(1)'), task('spawn work()'), task('spawn work("s")'),
@@ -375,9 +399,32 @@ task main() -> Unit {}
     task('let r = stream.read(return)'), task('let r = stream.read(None)'), task('let r = stream.read(1)'), task('let r = stream.read(io.stdin()); r.dispose()'), task('handle.close(io.stdin())'), task('let v = (xs.append(1), [None].append(Some(1)))'),
     // one operation at different types
     fn('let m = Map<Int, Int>.new(); let n = Map<Int, String>.new(); let v = [m.get(1) == None, n.get(1) == None]; let w: Map<Int, Int> = Map<Int, Int>.new()'),
+    // counting
+    task('for i in 3 { unit(i) }; for i in xs.len() { for _ in i { if i == 2 { continue }; break } }'), task('for x in true {}'), task('for x in s {}'), task('for x in -1 { x = 2 }'), task('let v = for x in 2 {}'),
+    task('for i in 9 by 2 { unit(i) }; for i in 9 by -1 { for x in xs by -2 { if x == i { continue }; break } }; for x in xs by 0x3 {}; let by = 4; for by in by by 1 { unit(by) }'),
+    ...['0', '-0', '9223372036854775807', '9223372036854775808', '-9223372036854775808', '-9223372036854775809', '-0x8000000000000001', 'a', '-', 'true', '1 + 1', '(2)'].map((by) => task(`for x in 3 by ${by} {}`)),
+    task('for x in s by 0 {}'), task('for x in xs 2 {}'),
     // what a predicate may do
-    ...['true', 'ok(s)', 'main()', 'print(s); true', 'loop {}', '1 / 2 == 3', '1 % 2 == 3', '1 + 2 == 3', 'let t = timer.start(0, 1); true', 'N.from(s) == None', 'W.decode(s.bytes()) == W.decode(b"")', 's.encode() == b""', 'defer print(s); true', 'let m = Map<Int, Int>.new(); true', 'for b in s.bytes().to_list() { if !b.is_ascii_alnum() { return false } }; true', 'match s { "a" => true; "b" => false; _ => s == "c" }', '[1, 2] == [3]', 'args() == []', 'stop()', 'exit(1)', 'log(1); true',
+    ...['true', 'ok(s)', 'main()', 'print(s); true', 'loop {}', '1 / 2 == 3', '1 % 2 == 3', '1 + 2 == 3', 'let t = timer.start(0, 1); true', 'N.from(s) == None', 'W.decode(s.bytes()) == W.decode(b"")', 's.encode() == b""', 'defer print(s); true', 'let m = Map<Int, Int>.new(); true', 'for b in s.bytes().to_list() { if !b.is_ascii_alnum() { return false } }; true', 'for i in 3 {}; true', 'for i in 3 by -1 {}; true', 'for b in s.bytes().to_list() by -1 { if !b.is_ascii_alnum() { return false } }; true', 'match s { "a" => true; "b" => false; _ => s == "c" }', '[1, 2] == [3]', 'args() == []', 'stop()', 'exit(1)', 'log(1); true',
       'match s.bytes().get(0) { Some(65) => true; Some(_) => false; None => true }', '"\\(1)\\(true)" == s', '[Map<Int, Int>.new()] == []', 'let xs: List<Map<Int, Int>> = []; xs == xs', 'spawn quiet(); true', 'wait { s.x => true }', 'xs', 'return "s"'].map(pure),
+    // enums with no fields, cases compared by name, and what a match looks at without making it
+    ...['E2.X == e', 'e == E2.X', 'e != X', 'k == K.On', 'On == k', 'k == k', 'e == e', 'E.A == E.B(1)', 'o == None', 'None == o', 'o != Some(1)', 'k == E.A', 'o == K.On', 'e == Nope', '[k] == [K.On]', 'k == On && e == X', 'if k == On { true } else { e != E2.X }', 'k < k', '() == ()']
+      .map((what) => `${decls}enum K { On; Off }\nfn f(k: K, e: E2, o: Option<Int>) -> Bool { ${what} }`),
+    ...['match k { On => 1; Off => 2 }', 'match k { Off => 1; _ => 2 }', 'match (k, o) { (On, Some(n)) => n; (_, None) => 1; (Off, _) => 2 }', 'match (k, o) { p => 1 }', 'match (k, o) { (On, _) => 1; p => 2 }', 'match (k, return 1) { (On, _) => 1; _ => 2 }',
+      'match o { Some(0) => 0; None => 5; Some(1) => 1; Some(n) => n }', 'match o { Some(n) => { let mut n2 = n; n2 = 3; n2 }; none => match none { Some(_) => 1; _ => 2 } }', 'let mut m = o; match m { None => 1; other => { m = None; match other { Some(n) => n; None => 0 } } }',
+      'match e { Y(1, 2) => 1; Y(a, 2) => a; X => 3; Y(_, b) => b }', 'match e { Y(1, _) => 1; Y(_, 2) => 2; _ => 3 }', 'match (e, (k, o)) { (X, (On, Some(3))) => 1; (Y(a, _), (_, Some(b))) => a + b; (_, (Off, _)) => 3; _ => 4 }', 'match (1, 2) { (1, _) => 1; (_, 2) => 2; (a, b) => a - b }', 'match (k, 1) { (On, 1) => 1 }', 'match k { On => 1; On => 2; Off => 3 }']
+      .map((what) => `${decls}enum K { On; Off }\nfn f(k: K, e: E2, o: Option<Int>) -> Int { ${what} }`),
+    task('let t = timer.start(0, 1); match t { x => x.close() }'), task('let t = timer.start(0, 1); match t { x => {} }; t.close()'), task('let t = timer.start(0, 1); match t { _ => {} }'),
+    // objects
+    ...['q.n = 1', 'q.n = q.n + 1; q.n = q.n - 1', 'q.n = "s"', 'q.n = None', 'q.name = "s"', 'q.nope = 1', 'q.nope', 'q.s = "\\(q.name)\\(q.n)"', 'q.next = Some(q)', 'q.next = None', 'q.next = q', 'q.e = X', 'q.e = Y(1, 2)', 'q.e = Nope', 'q.p = Lit; if q.p == Dark { q.p = Shade.Dark }',
+      'q.w.set(1, 2); q.w = Map<Int, Int>.new()', 'p.x = 1', '(p.x, 1).x = 1', 'nope.x = 1', 'P.x = 1', 'q = q', 'q.n = return', 'q.n = stop()', 'stop().n = 1', 'let v = { q.n = 1 }', 'let v = { q.n = 1; q.n }', '{ q.n = 1 }; ()',
+      'match q.next { Some(r) => { r.n = 1; q.next = r.next; r.next = None }; None => {} }', 'match q { r => { r.n = 1 } }', 'match q.p { Lit => 1; Dark => 2 };', 'let v = q == q; let w = q != q; let x = q.next == Some(q); let y = [q] == [q]', 'let v = q < q', 'let r = q; r.n = 2',
+      'for i in 3 { q.n = q.n + i }', 'loop { if q.n > 3 { break }; q.n = q.n + 1 }', 'if q.n = 1 {}', 'unit(q.n = 1)', 'q.w.set(q.n, { q.n = 2; q.n })', 'q.n()', 'Ob()', 'Ob(n = 1)', 'Ob(1, 2, 3, 4, 5, 6, 7)', 'q.next?', 'let v = Set<Ob>.new()', 'let v = Array<Ob>.new(); v.push(q); v[0].n = v[0].n + 1',
+      'let r = Ob(n = 1, name = "a", s = "b", next = None, e = X, p = Lit, w = Map<Int, Int>.new()); r.next = Some(r)', 'let r = Ob(n = 1, name = "a", s = "b", next = None, e = X, p = 5, w = Map<Int, Int>.new())', 'let r = Ob(n = 1, s = "a", name = "b", next = None, e = X, p = Lit, w = Map<Int, Int>.new())',
+    ].map((what) => fn(what, '(a: Int, q: Ob, p: P) -> Unit')),
+    task('let q: Option<Ob> = None; match q { Some(r) => { r.n = work(r.n); r.s = "\\(work(1))" }; None => {} }'), task('defer Ob(n = 1)'), task('let q: Option<Ob> = None; match q { Some(r) => { defer r.w.set(1, r.n); r.n = 2; quiet() }; None => {} }'),
+    `${decls}object H { mut t: Timer }\ntask f(h: H) -> Unit { h.t = timer.start(0, 1); let t = h.t; wait { t.Tick => {} }; h.t.close() }`, `${decls}object H { t: Timer }\ntask f() -> Unit { let t = timer.start(0, 1); let h = H(t = t) }`,
+    ...['let o = Ob0(n = 1); true', 'Ob0(n = 1).n == 1', 'Ob0(n = 1) == Ob0(n = 1)', 'Ob0(n = 1).n = 2; true', 'Ob0(m = 1).n == 1'].map((what) => pure(what).replace('record Empty {}', 'record Empty {}\nobject Ob0 { mut n: Int }')),
     // declared types that a body is first to use
     `${decls}record A1 { b: Option<A2> }\nrecord A2 { a: List<A1> }\nfn f() -> Unit { let v = [A2(a = [])]; let w = (A1(b = None), v) }`, `${decls}enum Q { A }\nfn f() -> Unit { let v = A }`,
   ];
@@ -385,6 +432,14 @@ task main() -> Unit {}
     const message = source.slice(source.startsWith(decls) ? decls.length : 0);
     sameCode(source, message);
     if (typeof orError(() => compile(source)) !== 'string') sameModule(source, message); // else it is the error just compared
+  }
+});
+
+test('both compilers make the same of random matches', () => {
+  const seed = +(process.env.UVSTACK_TEST_SEED || 1);
+  for (let i = 0; i < 4; i++) {
+    const { source } = matches(seed * 100 + i, 40);
+    sameModule(source, `seed ${seed}, program ${i}`);
   }
 });
 

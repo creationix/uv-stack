@@ -101,6 +101,7 @@ fn requestOn(h: *Handle, kinds: usize) *Source {
 fn readsOf(h: *Handle) *Source {
     const src = h.rt.newSource(3, false);
     src.owner = &h.src.obj;
+    h.rt.heap.shade(&h.src.obj, &src.obj);
     return src;
 }
 /// Publish a request's outcome and drop the in-flight references.
@@ -128,10 +129,10 @@ fn fromSockaddr(rt: *Runtime, sa: *const SockAddr) Value {
     const heap = &rt.heap;
     if (sa.any.sa_family == uv.AF_INET6) {
         const addr: *const [16]u8 = @ptrCast(&sa.in6.sin6_addr);
-        return heap.array(&.{ heap.variant(1, &.{}, 0), heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in6.sin6_port) }, .{ .int = sa.in6.sin6_scope_id } }, 0b0011);
+        return heap.array(&.{ .{ .int = 1 }, heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in6.sin6_port) }, .{ .int = sa.in6.sin6_scope_id } }, 0b0010);
     }
     const addr: *const [4]u8 = @ptrCast(&sa.in.sin_addr);
-    return heap.array(&.{ heap.variant(0, &.{}, 0), heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in.sin_port) }, .{ .int = 0 } }, 0b0011);
+    return heap.array(&.{ .{ .int = 0 }, heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in.sin_port) }, .{ .int = 0 } }, 0b0010);
 }
 
 /// Validate an Endpoint record and convert it for libuv.
@@ -142,7 +143,7 @@ fn toSockaddr(rt: *Runtime, ep: Value, out: *SockAddr) Trap!void {
     const scope = f[3].int;
     var text: [64]u8 = undefined;
     out.* = std.mem.zeroes(SockAddr);
-    if (f[0].variant().tag == 0) {
+    if (f[0].int == 0) {
         if (addr.len != 4 or scope != 0) return invalid(rt, "malformed IPv4 endpoint", .{});
         const s = std.fmt.bufPrint(text[0..63], "{d}.{d}.{d}.{d}", .{ addr[0], addr[1], addr[2], addr[3] }) catch unreachable;
         text[s.len] = 0;
@@ -264,7 +265,7 @@ pub const Handle = struct {
     pub fn close(h: *Handle) void {
         if (h.closed) return;
         h.closed = true;
-        h.rt.heap.shade(&h.src.obj); // a closed handle is a root until released
+        h.rt.heap.root(&h.src.obj); // a closed handle is a root until released
         h.rt.dispose(&h.src);
         if (!h.released) {
             h.close_held = true; // keep the run alive until native release
@@ -349,7 +350,10 @@ pub const Handle = struct {
     }
     fn releasedSource(h: *Handle) Value {
         const src = h.rt.newSource(2, true);
-        if (h.released) h.notify(src) else h.observers.push(src);
+        if (h.released) h.notify(src) else {
+            h.observers.push(src);
+            h.rt.heap.shade(&h.src.obj, &src.obj);
+        }
         return src.val();
     }
 
@@ -452,7 +456,7 @@ pub const Handle = struct {
         if (s.terminal != null) return;
         s.terminal = kind;
         s.terminal_val = payload;
-        if (payload) |v| h.rt.heap.shade(v.obj);
+        if (payload) |v| h.rt.heap.shade(&h.src.obj, v.obj);
         if (s.credit) {
             s.credit = false;
             h.rt.publish(reads, kind, payload);
@@ -574,7 +578,7 @@ pub const Handle = struct {
         u.queued += n;
         const data: [*]const u8 = @ptrCast(buf.*.base);
         const from = fromSockaddr(rt, @ptrCast(@alignCast(addr)));
-        const datagram = rt.heap.array(&.{ from, rt.heap.bytes(data[0..n]), .{ .boolean = flags & uv.UV_UDP_PARTIAL != 0 } }, 0b011);
+        const datagram = rt.heap.array(&.{ from, rt.heap.bytes(data[0..n]), Value.of(flags & uv.UV_UDP_PARTIAL != 0) }, 0b011);
         rt.publishHook(&h.src, K.udp_datagram, datagram, .udp_bytes, h, n);
     }
 
@@ -725,7 +729,7 @@ pub const Handle = struct {
         if (kind != K.stream_data) {
             f.terminal = kind;
             f.terminal_val = payload;
-            if (payload) |v| rt.heap.shade(v.obj);
+            if (payload) |v| rt.heap.shade(&h.src.obj, v.obj);
             rt.spend(reads, &.{ K.stream_data, if (kind == K.stream_eof) K.stream_error else K.stream_eof });
         }
         rt.release();
@@ -919,7 +923,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             try parseAddress(rt, a[0].blob(), a[1].int, &addr);
             return fromSockaddr(rt, &addr);
         },
-        .endpoint_equal => return .{ .boolean = value.equal(rt.prog.catalog.endpoint_t, a[0], a[1]) },
+        .endpoint_equal => return Value.of(value.equal(rt.prog.catalog.endpoint_t, a[0], a[1])),
 
         .tcp_listen => {
             var addr: SockAddr = undefined;
@@ -992,7 +996,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
         .udp_send => return Handle.of(a[0]).udpSend(a[1], a[2]),
 
         .fs_open => {
-            const flags: c_int = switch (a[1].variant().tag) {
+            const flags: c_int = switch (a[1].int) {
                 0 => uv.UV_FS_O_RDONLY,
                 1 => uv.UV_FS_O_WRONLY | uv.UV_FS_O_CREAT | uv.UV_FS_O_TRUNC,
                 else => uv.UV_FS_O_WRONLY | uv.UV_FS_O_CREAT | uv.UV_FS_O_APPEND,
@@ -1031,7 +1035,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             const h = Handle.of(a[0]);
             try h.use();
             h.closed = true; // consume access; the close is observed on its own request
-            rt.heap.shade(&h.src.obj);
+            rt.heap.root(&h.src.obj);
             h.close_held = true;
             rt.hold();
             const src = requestOn(h, 2);

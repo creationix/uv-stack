@@ -1,4 +1,4 @@
-// UVSB 0.3 binary module format: in-memory model, reader and writer.
+// UVSB 0.5 binary module format: in-memory model, reader and writer.
 //
 // Module model:
 //   types:     raw type_defs; entry n has ID 6+n
@@ -6,7 +6,8 @@
 //              { tag: 0x11, key, flags, cases: [{ name, wireTag, fields: [typeId] }] }
 //              { tag: 0x12, key, flags, base, validator }
 //              { tag: 0x13, key }
-//              { tag: 0x14..0x1B, args: [typeId] }
+//              { tag: 0x14..0x1C, args: [typeId] }
+//              { tag: 0x1D, key, fields: [{ name, type, mut }] }
 //   imports:   [{ kind, key, params: [typeId], result, pure }]
 //   functions: [{ name, mode, params: [typeId], result, locals: [typeId], code: [instr] }]
 //   entry:     function index
@@ -16,16 +17,16 @@
 
 export class FormatError extends Error {}
 
-export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x04];
+export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x05];
 export const MODES = ['fn', 'task', 'pure'];
 export const TAG = {
   RECORD: 0x10, ENUM: 0x11, NEWTYPE: 0x12, OPAQUE: 0x13, OPTION: 0x14, RESULT: 0x15,
-  LIST: 0x16, MAP: 0x17, SET: 0x18, TASK: 0x19, SOURCE: 0x1a, TUPLE: 0x1b,
+  LIST: 0x16, MAP: 0x17, SET: 0x18, TASK: 0x19, SOURCE: 0x1a, TUPLE: 0x1b, ARRAY: 0x1c, OBJECT: 0x1d,
 };
-const TAG_ARITY = { 0x14: 1, 0x15: 2, 0x16: 1, 0x17: 2, 0x18: 1, 0x19: 1, 0x1a: 1 };
+const TAG_ARITY = { 0x14: 1, 0x15: 2, 0x16: 1, 0x17: 2, 0x18: 1, 0x19: 1, 0x1a: 1, 0x1c: 1 };
 
 // Operand kinds: b byte, bool, i signed LEB, s string-pool ref, blob, u unsigned LEB,
-// vu vector of u, arms vector of (slot, event, target).
+// vu vector of u, arms vector of (slot, event, target), cases vector of (case, target).
 export const OPS = {
   // constants and the operand stack
   UNIT: [0x00], BOOL: [0x01, 'bool'], BYTE: [0x02, 'b'], INT: [0x03, 'i'], STRING: [0x04, 's'], BYTES: [0x05, 'blob'],
@@ -36,22 +37,24 @@ export const OPS = {
   IADD: [0x10], ISUB: [0x11], IMUL: [0x12], IDIV: [0x13], IREM: [0x14], NOT: [0x15],
   // ordered comparison of Int and of Byte
   ILT: [0x18], IGT: [0x19], ILE: [0x1a], IGE: [0x1b], BLT: [0x1c], BGT: [0x1d], BLE: [0x1e], BGE: [0x1f],
-  // equality; EQ_BYTES also compares String and refinement values
-  EQ_INT: [0x20], EQ_BOOL: [0x21], EQ_BYTE: [0x22], EQ_BYTES: [0x23],
+  // equality of scalars, and of String, Bytes and refinement values
+  EQ: [0x20], EQ_BYTES: [0x23],
   // control
-  JMP: [0x28, 'u'], JTRUE: [0x29, 'u'], JFALSE: [0x2a, 'u'], SWITCH: [0x2b, 'u', 'vu'],
+  JMP: [0x28, 'u'], JTRUE: [0x29, 'u'], JFALSE: [0x2a, 'u'], SWITCH: [0x2b, 'u', 'vu'], SELECT: [0x2c, 'u', 'u', 'cases'],
   // aggregates
   RECORD: [0x30, 'u'], FIELD: [0x31, 'u', 'u'], CASE: [0x32, 'u', 'u'], LIST_LEN: [0x33], LIST_AT: [0x34],
-  FIELDR: [0x35, 'u', 'u'], LIST_ATR: [0x36],
+  FIELDR: [0x35, 'u', 'u'], LIST_ATR: [0x36], IS: [0x37, 'u', 'u'],
   // refinements and codecs
   REFINE: [0x38, 'u'], BASE: [0x39, 'u'], ENCODE: [0x3a, 'u'], DECODE: [0x3b, 'u'],
   ENCODE_JSON: [0x3c, 'u'], DECODE_JSON: [0x3d, 'u'],
+  // replacing a field of an object
+  PUT: [0x3e, 'u', 'u'], PUTR: [0x3f, 'u', 'u'],
   // calls, tasks and waits
   CALL: [0x40, 'u'], SPAWN: [0x41, 'u'], RET: [0x42], FAIL: [0x43], RESUME: [0x44],
   CANCEL: [0x46], UV: [0x47, 'u'], NATIVE: [0x48, 'u'], WAIT_EVENT: [0x49, 'arms'], RETR: [0x4a], AWAIT: [0x4b, 'u', 'vu'],
   // fused forms of common sequences
   TEE: [0x50, 'u'], TEER: [0x51, 'u'], IADDI: [0x52, 'i'], INC: [0x53, 'u', 'i'], RET_UNIT: [0x54],
-  JILT: [0x58, 'u'], JIGT: [0x59, 'u'], JILE: [0x5a, 'u'], JIGE: [0x5b, 'u'], JIEQ: [0x5c, 'u'], JINE: [0x5d, 'u'],
+  JILT: [0x58, 'u'], JIGT: [0x59, 'u'], JILE: [0x5a, 'u'], JIGE: [0x5b, 'u'], JEQ: [0x5c, 'u'], JNE: [0x5d, 'u'],
 };
 const BY_CODE = new Map(Object.entries(OPS).map(([name, [code, ...kinds]]) => [code, { name, kinds }]));
 
@@ -96,6 +99,10 @@ export function encodeModule(mod) {
   const types = section((w) => w.vec(mod.types, (t) => {
     w.byte(t.tag);
     switch (t.tag) {
+      case TAG.OBJECT:
+        w.u(str(t.key));
+        w.vec(t.fields, (f) => { w.u(str(f.name)); w.u(f.type); w.byte(+f.mut); });
+        break;
       case TAG.RECORD:
         w.u(str(t.key)); w.byte(t.flags);
         w.vec(t.fields, (f) => { w.u(str(f.name)); w.u(f.type); });
@@ -130,6 +137,7 @@ export function encodeModule(mod) {
         case 'blob': w.blob(v); break;
         case 'u': w.u(v); break;
         case 'vu': w.vec(v, (x) => w.u(x)); break;
+        case 'cases': w.vec(v, (arm) => { w.u(arm[0]); w.u(arm[1]); }); break;
         case 'arms': w.vec(v, (arm) => { w.u(arm[0]); w.u(arm[1]); w.u(arm[2]); }); break;
       }
     });
@@ -200,7 +208,7 @@ class Reader {
 }
 
 export function decodeModule(bytes) {
-  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.4 module');
+  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.5 module');
   const top = new Reader(bytes, 6, bytes.length);
   const sections = [];
   for (let id = 1; id <= 6; id++) {
@@ -224,11 +232,13 @@ export function decodeModule(bytes) {
     if (!allowEmpty && pool[i] === '') throw new FormatError('names and keys must be nonempty');
     return pool[i];
   };
-  const flags = (r) => { const f = r.byte(); if (f > 1) throw new FormatError('invalid type flags'); return f; };
+  const bit = (r, what) => { const b = r.byte(); if (b > 1) throw new FormatError(`invalid ${what}`); return b; };
+  const flags = (r) => bit(r, 'type flags');
 
   const types = rt.vec(() => {
     const tag = rt.byte();
     switch (tag) {
+      case TAG.OBJECT: return { tag, key: str(rt), fields: rt.vec(() => ({ name: str(rt), type: rt.u(), mut: !!bit(rt, 'field mutability') })) };
       case TAG.RECORD: return { tag, key: str(rt), flags: flags(rt), fields: rt.vec(() => ({ name: str(rt), type: rt.u() })) };
       case TAG.ENUM: return {
         tag, key: str(rt), flags: flags(rt),
@@ -246,7 +256,6 @@ export function decodeModule(bytes) {
   });
   done(rt, 2);
 
-  const bit = (r, what) => { const b = r.byte(); if (b > 1) throw new FormatError(`invalid ${what}`); return b; };
   const imports = ri.vec(() => ({
     kind: bit(ri, 'import kind'), key: str(ri), params: ri.vec(() => ri.u()), result: ri.u(), pure: bit(ri, 'purity flag'),
   }));
@@ -272,6 +281,7 @@ export function decodeModule(bytes) {
           case 'blob': ins.push(rb.blob().slice()); break;
           case 'u': ins.push(rb.u()); break;
           case 'vu': ins.push(rb.vec(() => rb.u())); break;
+          case 'cases': ins.push(rb.vec(() => [rb.u(), rb.u()])); break;
           case 'arms': ins.push(rb.vec(() => [rb.u(), rb.u(), rb.u()])); break;
         }
       }
