@@ -40,6 +40,8 @@ const gc_guess = 64;
 /// How much faster to mark than would finish just as the next collection is due. What is made while
 /// one marks survives it, and has to be marked too, so there is less to do for one that is soon over.
 const gc_pace = 4;
+/// But never more than this many objects in a turn, which takes a few milliseconds.
+const gc_most = 48 << 10;
 /// A major one is due once minor ones have found twice as much in use as the
 /// last major one did: at least `old_step` more, and at most `gc_extra`, so
 /// that a large heap does not fill with old garbage.
@@ -1563,7 +1565,7 @@ pub const Runtime = struct {
         g.handles_seen = rt.handles_new;
         const last = rt.gc_work[@intFromBool(g.major)];
         const work = if (last == 0) rt.gc_threshold / gc_guess else last;
-        return gc_pace * work * bytes / rt.gc_threshold + gc_pace * work * handles / @max(1, rt.handle_threshold / 2);
+        return @min(gc_most, gc_pace * work * bytes / rt.gc_threshold + gc_pace * work * handles / @max(1, rt.handle_threshold / 2));
     }
 
     /// Run a whole collection now, finishing the one under way if any.
