@@ -32,6 +32,14 @@ const call_depth = 10_000;
 /// A minor collection is due after this many bytes, or a quarter of what is in
 /// use if that is more.
 const gc_step = 4 << 20;
+/// The first collection, with nothing to go by, is due after this many.
+const gc_first = 16 << 20;
+/// Until there has been a collection of its kind, one is taken to mark an object for each of this
+/// many bytes that make it due.
+const gc_guess = 64;
+/// How much faster to mark than would finish just as the next collection is due. What is made while
+/// one marks survives it, and has to be marked too, so there is less to do for one that is soon over.
+const gc_pace = 4;
 /// A major one is due once minor ones have found twice as much in use as the
 /// last major one did: at least `old_step` more, and at most `gc_extra`, so
 /// that a large heap does not fill with old garbage.
@@ -319,7 +327,7 @@ pub const Runtime = struct {
     /// The trap being propagated while `error.Trap` unwinds.
     cur: TrapInfo = .{ .code = "", .message = "" },
     /// Bytes allocated that make a collection due.
-    gc_threshold: usize = gc_step,
+    gc_threshold: usize = gc_first,
     /// How much the last collection left in use, and how much makes a major one due.
     in_use: usize = 0,
     major_at: usize = old_step,
@@ -496,8 +504,9 @@ pub const Runtime = struct {
             const due = rt.heap.recent > rt.gc_threshold or rt.handles_new > rt.handle_threshold;
             // A dropped handle may be old, so handles call for a major one, and
             // minor ones leave the count alone.
+            // The first finds nothing marked, which is what makes one major.
             // Under stress, one in four is.
-            const major = rt.in_use > rt.major_at or rt.handles_new > rt.handle_threshold or (rt.gc_stress and rt.cycles % 4 == 0);
+            const major = rt.cycles == 0 or rt.in_use > rt.major_at or rt.handles_new > rt.handle_threshold or (rt.gc_stress and rt.cycles % 4 == 0);
             if (due or (rt.gc_stress and rt.ready.count() > 0)) rt.startCycle(major);
         } else if (rt.heap.recent - g.recent0 > rt.gc_threshold or rt.handles_new - g.handles0 > rt.handle_threshold / 2 or
             (!g.major and rt.handles_new > rt.handle_threshold))
@@ -517,7 +526,8 @@ pub const Runtime = struct {
         // The turn ends early once it has allocated a quarter of what makes
         // a collection due, however few instructions that took: a loop that
         // copies a long list allocates the list's size on every pass.
-        rt.heap.pause_at = rt.heap.recent + rt.gc_threshold / 4;
+        // While a collection marks, turns are shorter, and so are its slices.
+        rt.heap.pause_at = rt.heap.recent + (if (g.phase == .marking) gc_step else rt.gc_threshold) / 4;
         var budget: usize = turn_dispatches;
         while (budget > 0) : (budget -= 1) {
             const task = rt.ready.shift() orelse break;
@@ -1541,8 +1551,8 @@ pub const Runtime = struct {
     }
 
     /// Extra marking for a turn, in proportion to what the program has
-    /// allocated since the last: enough, at twice the pace the last
-    /// collection's work needs, to finish before it has allocated another
+    /// allocated since the last: enough, at `gc_pace` times the pace the
+    /// last collection's work needs, to finish before it has allocated another
     /// threshold of bytes or half a threshold of handles.
     fn assist(rt: *Runtime) usize {
         const g = &rt.gc;
@@ -1551,8 +1561,9 @@ pub const Runtime = struct {
         const handles = rt.handles_new - g.handles_seen;
         g.recent_seen = rt.heap.recent;
         g.handles_seen = rt.handles_new;
-        const work = rt.gc_work[@intFromBool(g.major)];
-        return 2 * work * bytes / rt.gc_threshold + 2 * work * handles / @max(1, rt.handle_threshold / 2);
+        const last = rt.gc_work[@intFromBool(g.major)];
+        const work = if (last == 0) rt.gc_threshold / gc_guess else last;
+        return gc_pace * work * bytes / rt.gc_threshold + gc_pace * work * handles / @max(1, rt.handle_threshold / 2);
     }
 
     /// Run a whole collection now, finishing the one under way if any.
