@@ -479,23 +479,21 @@ enum Test {
 
 // ---- parser
 
-/// The tokens and the index of the next one, in an array so that it can change.
-record Parser { toks: List<Token>; next: Array<Int> }
+/// The tokens, and the index of the next one.
+object Parser { toks: List<Token>; mut next: Int }
 
 fn parser(toks: List<Token>) -> Parser {
-  Parser(toks = toks, next = Array.from_list([0]))
+  Parser(toks = toks, next = 0)
 }
-
-fn index(p: Parser) -> Int { p.next[0] }
 
 /// The token `ahead` of the next one. The last is always Eof, which nothing
 /// skips.
 fn peek(p: Parser, ahead: Int) -> Token {
-  let at = index(p) + ahead
+  let at = p.next + ahead
   if at < p.toks.len() { p.toks[at] } else { Token(tok = Tok.Eof, pos = Pos(line = 0, col = 0)) }
 }
 
-fn skip(p: Parser) -> Unit { p.next[0] = index(p) + 1 }
+fn skip(p: Parser) -> Unit { p.next = p.next + 1 }
 
 fn is_op(p: Parser, op: String) -> Bool { peek(p, 0).tok == Tok.Op(op) }
 
@@ -895,14 +893,14 @@ fn arguments(p: Parser) -> Result<List<Arg>, CompileError> {
 /// `<types>` after an uppercase name counts as type arguments only when `.`
 /// or `(` follows. Otherwise the `<` is a comparison.
 fn type_arguments(p: Parser) -> Option<List<TypeExpr>> {
-  let start = index(p)
+  let start = p.next
   if eat_op(p, "<") {
     match type_list(p, ">") {
       Ok(types) => { if is_op(p, ".") || is_op(p, "(") { return Some(types) } }
       Err(_) => {}
     }
   }
-  p.next[0] = start
+  p.next = start
   None
 }
 
@@ -989,7 +987,7 @@ fn step(p: Parser) -> Result<Option<Step>, CompileError> {
 
 /// The expression `word` begins, or None, skipping nothing, if it begins none.
 fn keyword(p: Parser, word: String, pos: Pos) -> Result<Option<Node>, CompileError> {
-  let start = index(p)
+  let start = p.next
   skip(p)
   let node = match word {
     "true" => Node.Literal(Lit.Truth(true))
@@ -1017,7 +1015,7 @@ fn keyword(p: Parser, word: String, pos: Pos) -> Result<Option<Node>, CompileErr
     "break" => Node.Break
     "continue" => Node.Continue
     _ => {
-      p.next[0] = start
+      p.next = start
       return Ok(None)
     }
   }
@@ -1036,10 +1034,10 @@ fn ends_return(tok: Tok) -> Bool {
 fn conditional(p: Parser) -> Result<Node, CompileError> {
   let test = expr(p)?
   let then = block(p)?
-  let start = index(p)
+  let start = p.next
   newlines(p) // `else` may follow the closing brace across a newline
   if !eat_word(p, "else") {
-    p.next[0] = start
+    p.next = start
     return Ok(Node.If(test, then, None))
   }
   let pos = peek(p, 0).pos
@@ -1705,7 +1703,7 @@ fn cut(bytes: Bytes, at: Byte) -> (Bytes, Bytes) {
 
 // ---- declarations, resolved
 
-record Compiler {
+object Compiler {
   types: Types
   standard: Map<String, Int> // the catalog's types, by the names source code calls them
   type_decls: Map<String, Decl>
@@ -1714,7 +1712,7 @@ record Compiler {
   signatures: Map<String, Signature>
   pure: Set<String> // the routines a newtype's predicate can reach
   waiting: Array<Check>
-  settled: Set<Unit> // holds () once every declaration is resolved
+  mut settled: Bool // once every declaration is resolved
   operations: Map<String, List<Operation>>
   events: Map<Int, Int>
   module: Module
@@ -1742,7 +1740,7 @@ fn declare(decls: List<Decl>) -> Result<Compiler, CompileError> {
     types = types, standard = standard_types(types), type_decls = Map<String, Decl>.new(),
     user_types = Map<String, Int>.new(), routines = Map<String, Routine>.new(),
     signatures = Map<String, Signature>.new(), pure = Set<String>.new(), waiting = Array<Check>.new(),
-    settled = Set<Unit>.new(), operations = standard_operations(types), events = handle_events(types),
+    settled = false, operations = standard_operations(types), events = handle_events(types),
     module = Module(
       types = Array<TypeDef>.new(), ids = Map<Int, Int>.new(),
       imports = Array<Import>.new(), import_ids = Map<String, Int>.new()
@@ -1968,14 +1966,14 @@ fn settle(c: Compiler) -> Result<Unit, CompileError> {
     let recursive = reaches(c.types, ty, ty, Set<Int>.new())
     declare_type(c.types, Declared(key = declared.key, wire = declared.wire, shape = declared.shape, recursive = recursive))
   }
-  c.settled.insert(())
+  c.settled = true
   for check in c.waiting { run_check(c, check)? }
   check_buildable(c)
 }
 
 /// Make a check now, or once it is known which types contain themselves.
 fn when_settled(c: Compiler, check: Check) -> Result<Unit, CompileError> {
-  if c.settled.contains(()) { return run_check(c, check) }
+  if c.settled { return run_check(c, check) }
   c.waiting.push(check)
   Ok(())
 }
@@ -2519,7 +2517,7 @@ record Event { slot: Int; kind: Int; to: Int }
 
 /// A place in the code. `stack` is what is on the stacks there, once that is
 /// known. `back` marks the head of a loop, which is jumped to from below.
-record Label { refs: Int; at: Int; stack: Option<List<Int>>; back: Bool }
+object Label { mut refs: Int; mut at: Int; mut stack: Option<List<Int>>; back: Bool }
 
 record Function {
   name: String
@@ -2540,7 +2538,7 @@ record Range { start: Int; end: Int; handler: Int }
 /// What is known while the code of one function is made. The compiler works
 /// with one logical stack of types, though each value physically lives on the
 /// scalar stack or the reference stack.
-record Gen {
+object Gen {
   c: Compiler
   name: String
   result: Int
@@ -2554,18 +2552,13 @@ record Gen {
   scopes: Array<Scope>
   loops: Array<Loop>
   owned: Map<Int, Owned> // by slot
-  cells: Array<Int> // by the number of a `Cell`
-}
-
-/// The single values among them. Those not set are -1.
-enum Cell {
-  Dead // 1 after an unconditional transfer, until a label that is jumped to
-  Marked // the index of the last jump target placed
-  Override // the handler for what is emitted now, or -2 when it is that of the scopes
-  Masking // 1 while deferred calls are made inline
-  Imported // the index after the last call of an operation
-  Borrowed // 1 if that operation gave a view of a handle that has an owner
-  Awaited // the type of the source that the next wait takes over
+  mut dead: Bool // after an unconditional transfer, until a label that is jumped to
+  mut marked: Int // the index of the last jump target placed
+  mut override: Int // the handler for what is emitted now, or -2 when it is that of the scopes
+  mut masking: Bool // while deferred calls are made inline
+  mut imported: Int // the index after the last call of an operation
+  mut borrowed: Bool // whether that operation gave a view of a handle that has an owner
+  mut awaited: Int // the type of the source that the next wait takes over, or -1
 }
 
 record Scope { names: Map<String, Local>; defers: Array<Deferred> }
@@ -2574,7 +2567,7 @@ record Local { slot: Int; ty: Int; mutable: Bool }
 
 /// A handle that a `let` opened, and how often it was used, and used as the
 /// receiver of a method or the source of a wait.
-record Owned { name: String; pos: Pos; uses: Int; receiver: Int; closed: Bool }
+object Owned { name: String; pos: Pos; mut uses: Int; mut receiver: Int; mut closed: Bool }
 
 /// Where `break` and `continue` go, with the heights to return to.
 record Loop { done: Int; next: Int; depth: Int; scopes: Int }
@@ -2623,7 +2616,8 @@ fn generate(c: Compiler, name: String, routine: Routine, signature: Signature) -
     c = c, name = name, result = signature.result, never = signature.never, is_task = routine.is_task,
     is_pure = c.pure.contains(name), code = Array<Emitted>.new(), stack = Array<Int>.new(),
     labels = Array<Label>.new(), slots = Array<Int>.new(), scopes = Array<Scope>.new(),
-    loops = Array<Loop>.new(), owned = Map<Int, Owned>.new(), cells = Array.from_list([-1, -1, -2, -1, -1, -1, -1])
+    loops = Array<Loop>.new(), owned = Map<Int, Owned>.new(), dead = false,
+    marked = -1, override = -2, masking = false, imported = -1, borrowed = false, awaited = -1
   )
   open_scope(g)
   for param in routine.params { bind(g, param.name, part_at(signature.params, g.slots.len()), false, param.pos)? }
@@ -2698,26 +2692,6 @@ fn extend(ranges: Array<Range>, at: Int, handler: Int) -> Unit {
 
 // ---- emitting
 
-fn cell(g: Gen, of: Cell) -> Int { g.cells[cell_number(of)] }
-
-fn set_cell(g: Gen, of: Cell, value: Int) -> Unit { g.cells[cell_number(of)] = value }
-
-fn cell_number(of: Cell) -> Int {
-  match of {
-    Dead => 0
-    Marked => 1
-    Override => 2
-    Masking => 3
-    Imported => 4
-    Borrowed => 5
-    Awaited => 6
-  }
-}
-
-fn is_dead(g: Gen) -> Bool { cell(g, Cell.Dead) == 1 }
-
-fn set_dead(g: Gen, dead: Bool) -> Unit { set_cell(g, Cell.Dead, if dead { 1 } else { 0 }) }
-
 fn stack(g: Gen) -> List<Int> { g.stack.to_list() }
 
 fn set_stack(g: Gen, types: List<Int>) -> Unit {
@@ -2747,27 +2721,27 @@ fn top(g: Gen) -> Int {
 /// Emit an instruction that takes `pops` values off the stack, and then pushes
 /// one of type `pushed`, unless that is `none()`.
 fn op(g: Gen, ins: Ins, pops: Int, pushed: Int) -> Unit {
-  if is_dead(g) { return }
+  if g.dead { return }
   for _ in pops { g.stack.pop(); }
   if pushed != none() { g.stack.push(pushed) }
   emit(g, ins, false)
 }
 
 fn emit(g: Gen, ins: Ins, unit: Bool) -> Unit {
-  g.code.push(Emitted(ins = ins, handler = handler(g), masked = is_masking(g), unit = unit))
+  g.code.push(Emitted(ins = ins, handler = handler(g), masked = g.masking, unit = unit))
 }
 
 /// The last instruction, if the next can be joined with it: with no label in
 /// between, and where the two unwind alike.
 fn joined(g: Gen) -> Option<Emitted> {
   let last = g.code.len() - 1
-  if last < 0 || cell(g, Cell.Marked) == last + 1 { return None }
+  if last < 0 || g.marked == last + 1 { return None }
   let before = g.code[last]
-  if before.handler == handler(g) && before.masked == is_masking(g) { Some(before) } else { None }
+  if before.handler == handler(g) && before.masked == g.masking { Some(before) } else { None }
 }
 
 fn drop(g: Gen) -> Unit {
-  if is_dead(g) { return }
+  if g.dead { return }
   let ty = top(g)
   g.stack.pop()
   // A value pushed without side effects and dropped at once is no code at all.
@@ -2786,7 +2760,7 @@ fn only_pushes(ins: Ins) -> Bool {
 }
 
 fn push_unit(g: Gen) -> Unit {
-  if is_dead(g) { return }
+  if g.dead { return }
   g.stack.push(unit_type())
   // Neither is dropping a Unit and pushing another.
   match joined(g) {
@@ -2824,57 +2798,54 @@ fn new_label(g: Gen, back: Bool) -> Int {
 
 /// Count a jump from here to a label.
 fn refer_here(g: Gen, label: Int) -> Unit {
-  refer(g, label, match g.labels[label].stack {
-    Some(types) => types
-    None => stack(g)
-  })
+  let at = g.labels[label]
+  if at.stack == None { at.stack = Some(stack(g)) }
+  at.refs = at.refs + 1
 }
 
 /// Count a jump to a label, which is entered with this stack.
 fn refer(g: Gen, label: Int, types: List<Int>) -> Unit {
-  let was = g.labels[label]
-  let entered = if was.stack == None { Some(types) } else { was.stack }
-  g.labels[label] = Label(refs = was.refs + 1, at = was.at, stack = entered, back = was.back)
+  let at = g.labels[label]
+  if at.stack == None { at.stack = Some(types) }
+  at.refs = at.refs + 1
 }
 
 fn jump(g: Gen, label: Int) -> Unit {
-  if is_dead(g) { return }
+  if g.dead { return }
   refer_here(g, label)
   emit(g, Ins.Jump(label), false)
-  set_dead(g, true)
+  g.dead = true
 }
 
 /// Jump if the Bool on top of the stack is `when`.
 fn branch(g: Gen, when: Bool, label: Int) -> Unit {
-  if is_dead(g) { return }
+  if g.dead { return }
   g.stack.pop()
   refer_here(g, label)
   emit(g, Ins.JumpIf(when, label), false)
 }
 
-fn place(g: Gen, label: Int) -> Unit {
+fn place(g: Gen, number: Int) -> Unit {
+  let label = g.labels[number]
   // A jump to the very next instruction is no code at all. It stays where another
   // label is placed right after it, which would then be one instruction off.
   let last = g.code.len() - 1
   match g.code.get(last) {
-    Some(before) => if jump_target(before.ins) == label && cell(g, Cell.Marked) != last + 1 {
+    Some(before) => if jump_target(before.ins) == number && g.marked != last + 1 {
       g.code.pop()
-      let was = g.labels[label]
-      g.labels[label] = Label(refs = was.refs - 1, at = was.at, stack = was.stack, back = was.back)
-      set_dead(g, false)
-      enter(g, was.stack)
+      label.refs = label.refs - 1
+      g.dead = false
+      enter(g, label.stack)
     }
     None => {}
   }
-  let was = g.labels[label]
-  if was.refs > 0 {
-    set_dead(g, false)
-    enter(g, was.stack)
-  }
-  let types = if was.refs == 0 && !is_dead(g) { Some(stack(g)) } else { was.stack }
-  g.labels[label] = Label(refs = was.refs, at = g.code.len(), stack = types, back = was.back)
+  if label.refs > 0 {
+    g.dead = false
+    enter(g, label.stack)
+  } else if !g.dead { label.stack = Some(stack(g)) }
+  label.at = g.code.len()
   // A label that nothing jumps to yet is a jump target only if it is the head of a loop.
-  if was.refs > 0 || was.back { mark(g) }
+  if label.refs > 0 || label.back { mark(g) }
 }
 
 fn enter(g: Gen, types: Option<List<Int>>) -> Unit {
@@ -2884,13 +2855,13 @@ fn enter(g: Gen, types: Option<List<Int>>) -> Unit {
   }
 }
 
-fn mark(g: Gen) -> Unit { set_cell(g, Cell.Marked, g.code.len()) }
+fn mark(g: Gen) -> Unit { g.marked = g.code.len() }
 
 /// A task may suspend only with nothing on the stacks. Move what is below the
 /// top `keep` into slots, and return those with their types, for `unspill`.
 fn spill(g: Gen, keep: Int) -> List<(Int, Int)> {
   let types = stack(g)
-  if is_dead(g) || types.len() == keep { return [] }
+  if g.dead || types.len() == keep { return [] }
   let all = Array<(Int, Int)>.new()
   for ty in types { all.push((new_slot(g, ty), ty)) }
   let saved = all.to_list()
@@ -2911,7 +2882,7 @@ fn load_all(g: Gen, saved: List<(Int, Int)>) -> Unit {
 
 /// Push what was spilled again, under a result of type `result` if there is one.
 fn unspill(g: Gen, saved: List<(Int, Int)>, result: Int) -> Unit {
-  if is_dead(g) || saved.len() == 0 { return }
+  if g.dead || saved.len() == 0 { return }
   let slot = if result == none() { -1 } else { new_slot(g, result) }
   if slot >= 0 { store(g, slot) }
   load_all(g, saved)
@@ -2920,7 +2891,7 @@ fn unspill(g: Gen, saved: List<(Int, Int)>, result: Int) -> Unit {
 
 /// Return the value on top of the stack, without what is beneath it.
 fn gen_return(g: Gen) -> Unit {
-  if is_dead(g) { return }
+  if g.dead { return }
   if g.stack.len() > 1 {
     let slot = new_slot(g, g.result)
     store(g, slot)
@@ -2931,12 +2902,12 @@ fn gen_return(g: Gen) -> Unit {
   let was = under(g, handler_below(g, 0), false)
   op(g, Ins.Return(half(g, top(g))), 1, none())
   restore(g, was)
-  set_dead(g, true)
+  g.dead = true
 }
 
 /// End code that is never reached.
 fn trap(g: Gen, message: String) -> Unit {
-  if is_dead(g) { return }
+  if g.dead { return }
   if g.is_pure { // where FAIL is not allowed
     let label = new_label(g, false)
     place(g, label)
@@ -2945,7 +2916,7 @@ fn trap(g: Gen, message: String) -> Unit {
   }
   push_text(g, message)
   op(g, Ins.Fail, 1, none())
-  set_dead(g, true)
+  g.dead = true
 }
 
 // ---- scopes and locals
@@ -3010,9 +2981,7 @@ fn lookup(g: Gen, name: String) -> Option<Local> {
 
 /// The landing pad for a trap here, or -1.
 fn handler(g: Gen) -> Int {
-  let pad = cell(g, Cell.Override)
-  if pad > -2 { return pad }
-  handler_below(g, g.scopes.len())
+  if g.override > -2 { g.override } else { handler_below(g, g.scopes.len()) }
 }
 
 /// The landing pad for a trap outside the scopes from `depth` up.
@@ -3024,20 +2993,18 @@ fn handler_below(g: Gen, depth: Int) -> Int {
   -1
 }
 
-fn is_masking(g: Gen) -> Bool { cell(g, Cell.Masking) == 1 }
-
 /// Emit under this handler from here on. Returns what to `restore`.
-fn under(g: Gen, handler: Int, masking: Bool) -> (Int, Int) {
-  let was = (cell(g, Cell.Override), cell(g, Cell.Masking))
-  set_cell(g, Cell.Override, handler)
-  set_cell(g, Cell.Masking, if masking { 1 } else { 0 })
+fn under(g: Gen, handler: Int, masking: Bool) -> (Int, Bool) {
+  let was = (g.override, g.masking)
+  g.override = handler
+  g.masking = masking
   was
 }
 
-fn restore(g: Gen, was: (Int, Int)) -> Unit {
+fn restore(g: Gen, was: (Int, Bool)) -> Unit {
   let (pad, masking) = was
-  set_cell(g, Cell.Override, pad)
-  set_cell(g, Cell.Masking, masking)
+  g.override = pad
+  g.masking = masking
 }
 
 fn load_arguments(g: Gen, deferred: Deferred) -> Unit {
@@ -3056,7 +3023,7 @@ fn pad_before(g: Gen, depth: Int, k: Int) -> Int {
 /// Make the pending calls of every scope from `depth` up, innermost first. What
 /// leaves those scopes comes after, under `handler_below(g, depth)`.
 fn run_defers(g: Gen, depth: Int) -> Unit {
-  if is_dead(g) { return }
+  if g.dead { return }
   for i in g.scopes.len() by -1 {
     if i < depth { return }
     let defers = g.scopes[i].defers
@@ -3083,11 +3050,11 @@ fn end_defers(g: Gen) -> Unit {
   run_defers(g, depth)
   let was = under(g, outside, false)
   jump(g, after)
-  set_dead(g, false)
+  g.dead = false
   set_stack(g, [])
   for k in defers.len() by -1 {
     let deferred = defers[k]
-    g.labels[deferred.pad] = Label(refs = 0, at = g.code.len(), stack = None, back = false)
+    g.labels[deferred.pad].at = g.code.len()
     mark(g)
     under(g, pad_before(g, depth, k), false)
     load_arguments(g, deferred)
@@ -3096,7 +3063,7 @@ fn end_defers(g: Gen) -> Unit {
   }
   under(g, outside, false)
   op(g, Ins.Resume, 0, none())
-  set_dead(g, true)
+  g.dead = true
   place(g, after)
   restore(g, was)
 }
@@ -3147,7 +3114,7 @@ fn gen_block(g: Gen, items: List<Expr>, discard: Bool, exp: Int) -> Result<Int, 
   }
   end_defers(g)
   end_scope(g)?
-  Ok(if is_dead(g) { never() } else { result })
+  Ok(if g.dead { never() } else { result })
 }
 
 /// Generate an item of a block. Returns the type of its value, if it is the
@@ -3179,7 +3146,7 @@ fn gen_item(g: Gen, e: Expr, last: Bool, exp: Int, rest: List<Expr>) -> Result<I
     Defer(call) => {
       not_in_predicates(g, e.pos, "defer")?
       let target = deferred_target(g, call, e.pos)?
-      if is_dead(g) { return Ok(none()) }
+      if g.dead { return Ok(none()) }
       let slots = Array<Int>.new()
       for param in target.params { slots.push(new_slot(g, param)) }
       for slot in slots by -1 { store(g, slot) }
@@ -3212,7 +3179,7 @@ fn gen_let(g: Gen, e: Expr, rest: List<Expr>) -> Result<Unit, CompileError> {
   if want != none() { must(g, made, want, value.pos, "expression")? }
   let mut ty = if want == none() { made } else { want }
   if ty == never() {
-    if !is_dead(g) { return Err(problem(e.pos, "this binding can never receive a value")) }
+    if !g.dead { return Err(problem(e.pos, "this binding can never receive a value")) }
     ty = unit_type()
   }
   let is_call = match value.node {
@@ -3233,10 +3200,10 @@ fn gen_let(g: Gen, e: Expr, rest: List<Expr>) -> Result<Unit, CompileError> {
     }
     (Some(name), None) => {
       if is_call && !mutable && awaits(g, name, ty, rest) {
-        set_cell(g, Cell.Awaited, ty) // the wait that follows takes over the UV instruction just emitted
+        g.awaited = ty // the wait that follows takes over the UV instruction just emitted
         return Ok(())
       }
-      let view = is_call && cell(g, Cell.Imported) == g.code.len() && cell(g, Cell.Borrowed) == 1
+      let view = is_call && g.imported == g.code.len() && g.borrowed
       let is_name = match value.node {
         Name(_, _) => true
         Index(_, _) => true
@@ -3265,13 +3232,13 @@ fn submitted(ins: Ins) -> Int {
 /// event of `name`, with nothing else that mentions `name`? Then the two are one
 /// AWAIT instruction, and the request never becomes a value.
 fn awaits(g: Gen, name: String, ty: Int, rest: List<Expr>) -> Bool {
-  if is_dead(g) || !g.is_task || !is_source(g, ty) { return false }
+  if g.dead || !g.is_task || !is_source(g, ty) { return false }
   let last = g.code.len() - 1
   let submits = match g.code.get(last) {
     Some(before) => submitted(before.ins) >= 0
     None => false
   }
-  if !submits || cell(g, Cell.Marked) == last + 1 || g.stack.len() != 1 { return false }
+  if !submits || g.marked == last + 1 || g.stack.len() != 1 { return false }
   if top_scope(g).names.get(name) != None { return false }
   let next = match rest.get(0) {
     Some(next) => match next.node {
@@ -3323,14 +3290,14 @@ fn mentions(e: Expr, name: String) -> Bool {
 /// `never()`. `exp` is the type that is expected, or `none()`.
 fn gen_expr(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
   let ty = gen(g, e, exp)?
-  Ok(if is_dead(g) { never() } else { ty })
+  Ok(if g.dead { never() } else { ty })
 }
 
 /// Generate an expression that must have a value.
 fn gen_value(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
   let ty = gen(g, e, exp)?
   if ty != never() { return Ok(ty) }
-  if !is_dead(g) { return Err(problem(e.pos, "expression never produces a value")) }
+  if !g.dead { return Err(problem(e.pos, "expression never produces a value")) }
   Ok(if exp == none() { unit_type() } else { exp })
 }
 
@@ -3434,7 +3401,7 @@ fn gen(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
 fn gen_leave(g: Gen, breaks: Bool, pos: Pos) -> Result<Int, CompileError> {
   match g.loops.get(g.loops.len() - 1) {
     Some(inner) => {
-      if is_dead(g) { return Ok(never()) }
+      if g.dead { return Ok(never()) }
       for _ in g.stack.len() - inner.depth { drop(g) }
       run_defers(g, inner.scopes)
       let was = under(g, handler_below(g, inner.scopes), false)
@@ -3565,10 +3532,11 @@ fn gen_name(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
 /// Count uses of a slot, if it holds a handle that a `let` owns.
 fn count_use(g: Gen, slot: Int, uses: Int, receiver: Int, closes: Bool) -> Unit {
   match g.owned.get(slot) {
-    Some(owned) => g.owned.set(slot, Owned(
-      name = owned.name, pos = owned.pos, uses = owned.uses + uses, receiver = owned.receiver + receiver,
-      closed = owned.closed || closes
-    ))
+    Some(owned) => {
+      owned.uses = owned.uses + uses
+      owned.receiver = owned.receiver + receiver
+      owned.closed = owned.closed || closes
+    }
     None => {}
   }
 }
@@ -3686,7 +3654,7 @@ fn gen_loop(g: Gen, body: Expr, pos: Pos) -> Result<Int, CompileError> {
   gen_body(g, body, done, head)?
   jump(g, head)
   place(g, done)
-  if is_dead(g) { return Ok(never()) } // no break leaves the loop
+  if g.dead { return Ok(never()) } // no break leaves the loop
   push_unit(g)
   Ok(unit_type())
 }
@@ -3831,12 +3799,12 @@ fn gen_try(g: Gen, value: Expr, pos: Pos) -> Result<Int, CompileError> {
     return Err(problem(pos, "? on \(shown(g, ty)) cannot return early from a function returning \(shown(g, g.result))"))
   }
   let (good, bad) = (new_label(g, false), new_label(g, false))
-  if !is_dead(g) {
+  if !g.dead {
     // None arrives with nothing on the stack, and the others with the value they hold.
     refer(g, good, below(g, 1).append(held))
     refer(g, bad, if is_option { below(g, 1) } else { below(g, 1).append(failure) })
     emit(g, Ins.Switch(type_id(g.c, ty), if is_option { [bad, good] } else { [good, bad] }), false)
-    set_dead(g, true)
+    g.dead = true
   }
   place(g, bad)
   let result = type_id(g.c, g.result)
@@ -4255,7 +4223,7 @@ fn decide_case(g: Gen, m: Match, rows: List<Row>, spot: Int, name: String, miss:
       arrows.push(Arrow(case = i, to = leave_case(g, m, by_case[i].to_list(), spot, cases[i].fields, miss)))
     }
   }
-  if !is_dead(g) {
+  if !g.dead {
     let rest = below(g, 1)
     let labels = Array<Int>.new()
     for arrow in arrows {
@@ -4269,7 +4237,7 @@ fn decide_case(g: Gen, m: Match, rows: List<Row>, spot: Int, name: String, miss:
       refer(g, miss, rest)
       emit(g, Ins.Select(type_id(g.c, ty), miss, arrows.to_list()), false)
     }
-    set_dead(g, true)
+    g.dead = true
   }
   arrive(g, m, rows[0].arm)
 }
@@ -4428,8 +4396,8 @@ fn events_of(g: Gen, ty: Int) -> Option<List<Case>> {
 record Awaiting { arm: WaitArm; event: Event; fields: List<Int> }
 
 fn gen_wait(g: Gen, arms: List<WaitArm>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
-  let taken = cell(g, Cell.Awaited)
-  set_cell(g, Cell.Awaited, -1)
+  let taken = g.awaited
+  g.awaited = -1
   task_only(g, pos, "wait")?
   let seen = Set<(String, String)>.new()
   let resolved = Array<Awaiting>.new()
@@ -4458,7 +4426,7 @@ fn gen_wait(g: Gen, arms: List<WaitArm>, exp: Int, pos: Pos) -> Result<Int, Comp
   }
   if taken >= 0 { gen_await(g, resolved.to_list()) }
   let saved = spill(g, 0)
-  if !is_dead(g) {
+  if !g.dead {
     // Each target starts with exactly the fields of its kind of event on the stack.
     let events = Map<Int, Event>.new()
     for each in resolved {
@@ -4466,7 +4434,7 @@ fn gen_wait(g: Gen, arms: List<WaitArm>, exp: Int, pos: Pos) -> Result<Int, Comp
       events.set(events.len(), each.event)
     }
     emit(g, Ins.Wait(events.values()), false)
-    set_dead(g, true)
+    g.dead = true
   }
   let end = new_label(g, false)
   let mut result = never()
@@ -4508,7 +4476,7 @@ fn gen_await(g: Gen, arms: List<Awaiting>) -> Unit {
     }
   }
   emit(g, Ins.Await(operation, targets.to_list()), false)
-  set_dead(g, true)
+  g.dead = true
 }
 
 // ---- members, constructors and calls
@@ -5024,7 +4992,7 @@ fn call_operation(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, rece
 
 fn finish_operation(g: Gen, target: Target) -> Unit {
   call_target(g, target)
-  set_cell(g, Cell.Imported, g.code.len())
+  g.imported = g.code.len()
 }
 
 /// Generate the arguments of an operation, and pick its overload by their types.
@@ -5091,7 +5059,7 @@ fn prepare(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, receiver: I
       let params = Array<Int>.new()
       for param in chosen.params { params.push(substitute(types, param, chosen.binds)) }
       let made = Import(host = operation.host, key = key, params = params.to_list(), result = result, pure = pure)
-      set_cell(g, Cell.Borrowed, if borrows(key) { 1 } else { 0 })
+      g.borrowed = borrows(key)
       Ok(Target(ins = operation_call(operation, import_id(g.c, made)), params = made.params, result = result))
     }
     _ => Err(problem(pos, "call to \(key) is ambiguous"))
