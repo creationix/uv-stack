@@ -25,7 +25,7 @@ const K = cat.K;
 pub const Trap = error{Trap};
 
 const quantum = 10_000; // fuel per dispatch: about as many guest instructions
-const call_cost = 8;
+const call_cost = jit.call_cost;
 const turn_dispatches = 256; // task dispatches per loop iteration
 const validation_fuel = 5_000_000; // fuel per refinement validation
 const call_depth = 10_000;
