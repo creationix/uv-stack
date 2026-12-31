@@ -3,6 +3,7 @@ const std = @import("std");
 const util = @import("util.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
+const map = @import("map.zig");
 const verify = @import("verify.zig");
 const vm = @import("vm.zig");
 const host = @import("host.zig");
@@ -22,65 +23,19 @@ fn isAlnum(b: u8) bool {
     return (b >= '0' and b <= '9') or (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z');
 }
 
-/// Canonical key bytes of a hashable value, in a scratch buffer that is valid until the next call.
-var key_scratch: util.Vec(u8) = .{};
-fn key(ty: *const types.Ty, v: Value) []const u8 {
-    key_scratch.clear();
-    value.writeKey(ty, v, &key_scratch);
-    return key_scratch.slice();
+fn find(m: *const map.Map, ty: *const types.Ty, k: Value) ?Value {
+    return switch (ty.kind) {
+        .int => m.find(map.Int, .{}, k),
+        .string, .bytes, .newtype => m.find(map.Bytes, .{}, k),
+        else => m.find(map.Other, .{ .ty = ty }, k),
+    };
 }
-
-/// Before inserting `k`: a small map grows to 1, 2, 4 and then 8 entries,
-/// where the hash map's own growth would make room for a dozen at once. A
-/// connection's set of one subscription is then one entry, not twelve.
-fn room(m: *value.MapObj, k: []const u8) void {
-    const n = m.entries.count();
-    if (n >= 8 or m.entries.getIndex(k) != null) return;
-    const want = std.math.ceilPowerOfTwoAssert(usize, n + 1);
-    if (m.entries.entries.capacity < want) m.entries.entries.setCapacity(util.gpa, want) catch util.oom();
-}
-
-/// A map that was a list gets a key that is not the next, or loses one that is not the last.
-fn unlist(heap: *value.Heap, m: *value.MapObj) void {
-    heap.grew(m.list.len() * value.MapObj.entry_cost);
-    m.unlist();
-}
-
-/// The value of a key, which is an Int, or `string`: a String, Bytes or a refinement.
-pub fn mapFind(m: *value.MapObj, string: bool, k: Value) ?Value {
-    if (!string and m.list.len() > 0) return if (m.listed(k.int)) |i| m.list.slice()[i] else null;
-    return (m.entries.get(key(if (string) &types.string_t else &types.int_t, k)) orelse return null).val;
-}
-pub fn mapSet(heap: *value.Heap, m: *value.MapObj, string: bool, k: Value, v: Value) void {
-    if (m.val_ref) heap.shade(v.obj);
-    if (!string and m.entries.count() == 0) {
-        if (m.listed(k.int)) |i| {
-            m.list.slice()[i] = v;
-            return;
-        }
-        if (k.int == m.list.len()) {
-            m.append(v);
-            return heap.grew(value.MapObj.listed_cost);
-        }
-        unlist(heap, m);
+fn put(heap: *value.Heap, m: *map.Map, ty: *const types.Ty, k: Value, v: Value) void {
+    switch (ty.kind) {
+        .int => m.put(heap, map.Int, .{}, k, v),
+        .string, .bytes, .newtype => m.put(heap, map.Bytes, .{}, k, v),
+        else => m.put(heap, map.Other, .{ .ty = ty }, k, v),
     }
-    put(heap, m, key(if (string) &types.string_t else &types.int_t, k), k, v);
-}
-fn put(heap: *value.Heap, m: *value.MapObj, bytes: []const u8, k: Value, v: Value) void {
-    room(m, bytes);
-    const slot = m.entries.getOrPut(util.gpa, bytes) catch util.oom();
-    if (!slot.found_existing) {
-        slot.key_ptr.* = util.dupe(u8, slot.key_ptr.*); // the map owns its keys
-        heap.grew(value.MapObj.entry_cost);
-    }
-    slot.value_ptr.* = .{ .key = k, .val = v };
-    if (m.key_ref) heap.shade(k.obj);
-}
-pub fn setAdd(heap: *value.Heap, m: *value.MapObj, string: bool, k: Value) void {
-    add(heap, m, key(if (string) &types.string_t else &types.int_t, k), k);
-}
-fn add(heap: *value.Heap, m: *value.MapObj, bytes: []const u8, k: Value) void {
-    if (m.entries.getIndex(bytes) == null) put(heap, m, bytes, k, .unit);
 }
 
 /// Call a linked import. `a` holds the arguments in declaration order and
@@ -186,73 +141,40 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .map_new => return heap.map(imp.binds.get('K').isRef(), imp.binds.get('V').isRef()),
         .set_new => return heap.map(imp.binds.get('T').isRef(), false),
         .map_get => {
-            const m = a[0].map();
-            if (m.list.len() > 0) return if (m.listed(a[1].int)) |i| heap.some(m.list.slice()[i], m.val_ref) else heap.none();
-            return if (m.entries.get(key(imp.binds.get('K'), a[1]))) |e| heap.some(e.val, imp.binds.get('V').isRef()) else heap.none();
+            const v = find(a[0].map(), imp.binds.get('K'), a[1]) orelse return heap.none();
+            return heap.some(v, imp.binds.get('V').isRef());
         },
+        .set_contains => return boolean(find(a[0].map(), imp.binds.get('T'), a[1]) != null),
         .map_set => {
-            const k = imp.binds.get('K');
-            const m = a[0].map();
-            if (k.kind == .int) mapSet(heap, m, false, a[1], a[2]) else {
-                if (m.val_ref) heap.shade(a[2].obj);
-                put(heap, m, key(k, a[1]), a[1], a[2]);
-            }
-            return .unit;
-        },
-        .map_remove, .set_remove => {
-            const m = a[0].map();
-            if (m.list.len() > 0) {
-                const i = m.listed(a[1].int) orelse return .unit;
-                if (i == m.list.len() - 1) {
-                    rt.mapRemoving(m, i);
-                    _ = m.list.pop();
-                    return .unit;
-                }
-                unlist(heap, m);
-            }
-            const k = key(if (imp.op == .map_remove) imp.binds.get('K') else imp.binds.get('T'), a[1]);
-            const entries = &m.entries;
-            if (entries.getIndex(k)) |i| {
-                rt.mapRemoving(m, i);
-                const stored = entries.keys()[i];
-                entries.orderedRemoveAt(i);
-                util.gpa.free(stored);
-            }
+            put(heap, a[0].map(), imp.binds.get('K'), a[1], a[2]);
             return .unit;
         },
         .set_insert => {
-            add(heap, a[0].map(), key(imp.binds.get('T'), a[1]), a[1]);
+            put(heap, a[0].map(), imp.binds.get('T'), a[1], .unit);
             return .unit;
         },
-        .set_contains => return boolean(a[0].map().entries.contains(key(imp.binds.get('T'), a[1]))),
-        .map_len => return .{ .int = @intCast(a[0].map().count()) },
-        .set_is_empty => return boolean(a[0].map().entries.count() == 0),
-        .set_values => {
-            const entries = a[0].map().entries.values();
-            const list = heap.newArray(entries.len, types.listMask(imp.binds.get('T')));
-            for (entries, list.items()) |e, *slot| slot.* = e.key;
-            return .{ .obj = &list.obj };
+        .map_remove, .set_remove => {
+            const ty = if (imp.op == .map_remove) imp.binds.get('K') else imp.binds.get('T');
+            const m = a[0].map();
+            switch (ty.kind) {
+                .int => m.remove(heap, map.Int, .{}, a[1]),
+                .string, .bytes, .newtype => m.remove(heap, map.Bytes, .{}, a[1]),
+                else => m.remove(heap, map.Other, .{ .ty = ty }, a[1]),
+            }
+            return .unit;
         },
-
+        .map_len => return int(a[0].map().len),
+        .set_is_empty => return boolean(a[0].map().len == 0),
         // Snapshots in the order the keys were first set; a key removed and
         // set again goes to the end.
-        .map_keys => {
+        .set_values, .map_keys, .map_values => {
             const m = a[0].map();
-            const list = heap.newArray(m.count(), types.listMask(imp.binds.get('K')));
-            if (m.list.len() > 0) {
-                for (list.items(), 0..) |*slot, i| slot.* = int(i);
-                return .{ .obj = &list.obj };
+            const list = heap.newArray(m.len, types.listMask(imp.result.a.?));
+            var it = m.iterator();
+            for (list.items()) |*slot| {
+                const e = it.next().?;
+                slot.* = if (imp.op == .map_values) e.val else e.key;
             }
-            const entries = m.entries.values();
-            for (entries, list.items()) |e, *slot| slot.* = e.key;
-            return .{ .obj = &list.obj };
-        },
-        .map_values => {
-            const m = a[0].map();
-            if (m.list.len() > 0) return heap.array(m.list.slice(), types.listMask(imp.binds.get('V')));
-            const entries = m.entries.values();
-            const list = heap.newArray(entries.len, types.listMask(imp.binds.get('V')));
-            for (entries, list.items()) |e, *slot| slot.* = e.val;
             return .{ .obj = &list.obj };
         },
 

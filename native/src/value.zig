@@ -7,16 +7,16 @@
 //!   Blob     String and Bytes
 //!   Array    records, tuples and lists
 //!   Variant  enum, Option and Result values: a case ordinal and that case's fields
-//!   MapObj   Map and Set (insertion ordered, keyed by canonical bytes, or an
-//!            array of values while a map's keys are 0, 1, 2 and so on)
+//!   Map      Map and Set, and Store their contents (see map.zig)
 //!   Source   plain sources, tasks and handles (see vm.zig)
 const std = @import("std");
 const util = @import("util.zig");
 const pages = @import("pages.zig");
 const types = @import("types.zig");
+const Map = @import("map.zig").Map;
 const Ty = types.Ty;
 
-pub const ObjKind = enum(u8) { blob, array, variant, map, source };
+pub const ObjKind = enum(u8) { blob, array, variant, map, store, source };
 
 pub const Obj = extern struct {
     kind: ObjKind align(8),
@@ -80,50 +80,6 @@ pub const Variant = extern struct {
         return first[0..v.len];
     }
 };
-pub const Entry = struct { key: Value, val: Value };
-pub const MapObj = struct {
-    obj: Obj,
-    key_ref: bool,
-    val_ref: bool,
-    /// Empty while `list` is in use.
-    entries: std.StringArrayHashMapUnmanaged(Entry) = .empty,
-    /// The values of a map whose keys are the Ints 0, 1, 2 and so on, first
-    /// set in that order: how a program builds a list. Any other key moves
-    /// them all to `entries`.
-    list: util.Vec(Value) = .{},
-
-    /// About what an entry takes, with its key, hash and spare room, and
-    /// what a value in `list` does.
-    pub const entry_cost = 96;
-    pub const listed_cost = 16;
-
-    pub fn count(m: *const MapObj) usize {
-        return m.list.len() + m.entries.count();
-    }
-    pub fn size(m: *const MapObj) usize {
-        return @sizeOf(MapObj) + m.entries.count() * entry_cost + m.list.len() * listed_cost;
-    }
-    /// Where `list` holds the value of `key`, if it does.
-    pub fn listed(m: *const MapObj, key: i64) ?usize {
-        return if (key >= 0 and key < m.list.len()) @intCast(key) else null;
-    }
-    /// Add the value of the next key, growing as `entries` does: 1, 2, 4, 8, then by more at once.
-    pub fn append(m: *MapObj, v: Value) void {
-        const n = m.list.len();
-        if (n < 8) m.list.list.ensureTotalCapacityPrecise(util.gpa, std.math.ceilPowerOfTwoAssert(usize, n + 1)) catch util.oom();
-        m.list.push(v);
-    }
-    /// Move the values of `list` to `entries`, in the same order.
-    pub fn unlist(m: *MapObj) void {
-        m.entries.ensureTotalCapacity(util.gpa, m.list.len()) catch util.oom();
-        for (m.list.slice(), 0..) |v, i| {
-            const k: i64 = @intCast(i);
-            m.entries.putAssumeCapacityNoClobber(util.dupe(u8, std.mem.asBytes(&k)), .{ .key = .{ .int = k }, .val = v });
-        }
-        m.list.deinit();
-        m.list = .{};
-    }
-};
 
 /// Does item `i` of an aggregate with this mask hold a reference?
 pub fn refAt(mask: u64, i: usize) bool {
@@ -159,7 +115,7 @@ pub const Value = extern union {
     pub fn variant(v: Value) *Variant {
         return @fieldParentPtr("obj", v.obj);
     }
-    pub fn map(v: Value) *MapObj {
+    pub fn map(v: Value) *Map {
         return @fieldParentPtr("obj", v.obj);
     }
 };
@@ -169,8 +125,8 @@ comptime {
     std.debug.assert(@sizeOf(Variant) % @alignOf(Value) == 0);
 }
 
-/// Object allocation and accounting for the collector. Blobs, arrays and
-/// variants are single blocks, and small ones live in pages (see pages.zig),
+/// Object allocation and accounting for the collector. Blobs, arrays,
+/// variants and maps are single blocks, and small ones live in pages (see pages.zig),
 /// which is much cheaper than a general-purpose malloc for the short-lived
 /// values a guest produces. Everything else is on the list of large objects.
 pub const Heap = struct {
@@ -198,8 +154,8 @@ pub const Heap = struct {
     /// so Valgrind and similar tools can see a use after free.
     pooled: bool = true,
 
-    /// Count memory that the program has asked for, here or for a map that grew.
-    pub inline fn grew(h: *Heap, size: usize) void {
+    /// Count memory that the program has asked for.
+    inline fn grew(h: *Heap, size: usize) void {
         h.recent += size;
         // A turn that has allocated its share stops after this instruction,
         // so the collector steps before the program allocates more.
@@ -210,13 +166,13 @@ pub const Heap = struct {
         if (h.fuel) |fuel| fuel.* = 1;
     }
     /// Space for a `T` followed by its data, `size` bytes in all, and what its header starts as.
-    inline fn alloc(h: *Heap, comptime T: type, kind: ObjKind, size: usize) struct { *T, Obj } {
+    pub inline fn alloc(h: *Heap, comptime T: type, kind: ObjKind, size: usize) struct { *T, Obj } {
         h.grew(size);
         if (size > pages.small_max or !h.pooled) return .{ @ptrCast(@alignCast(std.c.malloc(size) orelse util.oom())), .{ .kind = kind, .flags = .{ .large = true } } };
         return .{ @ptrCast(h.pages.alloc(size)), .{ .kind = kind } };
     }
 
-    /// Add an object allocated elsewhere (sources, tasks, handles, maps) to the collector's list.
+    /// Add an object allocated elsewhere (sources, tasks and handles) to the collector's list.
     pub fn track(h: *Heap, obj: *Obj, size: usize) void {
         obj.flags.large = true;
         h.adopt(obj);
@@ -231,13 +187,13 @@ pub const Heap = struct {
         h.pinned.push(obj);
     }
     /// The write barrier: call it with a reference stored where marking may
-    /// already have looked, in an existing map, source or handle. While a
+    /// already have looked, in existing storage, a source or handle. While a
     /// collection marks, the object is queued so marking cannot miss it.
     pub inline fn shade(h: *Heap, obj: *Obj) void {
         if (h.color == .gray and obj.mark()) h.gray.push(obj);
     }
     /// Color a new object for the collection under way, if any.
-    inline fn adopt(h: *Heap, obj: *Obj) void {
+    pub inline fn adopt(h: *Heap, obj: *Obj) void {
         if (obj.flags.large) h.large.push(obj);
         if (h.color != .white) h.tint(obj);
     }
@@ -317,9 +273,9 @@ pub const Heap = struct {
         return .{ .obj = &v.obj };
     }
     pub fn map(h: *Heap, key_ref: bool, val_ref: bool) Value {
-        const m = util.create(MapObj);
-        m.* = .{ .obj = .{ .kind = .map }, .key_ref = key_ref, .val_ref = val_ref };
-        h.track(&m.obj, @sizeOf(MapObj));
+        const m, const obj = h.alloc(Map, .map, @sizeOf(Map));
+        m.* = .{ .obj = obj, .key_ref = key_ref, .val_ref = val_ref };
+        h.adopt(&m.obj);
         return .{ .obj = &m.obj };
     }
 

@@ -8,6 +8,7 @@ const module = @import("module.zig");
 const cat = @import("catalog.zig");
 const verify = @import("verify.zig");
 const value = @import("value.zig");
+const map = @import("map.zig");
 const lower = @import("lower.zig");
 const wire = @import("wire.zig");
 const json = @import("json.zig");
@@ -1178,21 +1179,19 @@ pub const Runtime = struct {
                 continue :sw ip[0].op;
             },
             .map_len => {
-                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].map().count()) };
+                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].map().len) };
                 ip += 1;
                 continue :sw ip[0].op;
             },
             .map_get => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
-                const k = if (how.string) r[ip[0].c] else s[ip[0].c];
-                r[ip[0].a] = if (corelib.mapFind(r[ip[0].b].map(), how.string, k)) |v| heap.some(v, how.ref) else heap.none();
+                r[ip[0].a] = if (find(how, r[ip[0].b], s, r, ip[0].c)) |v| heap.some(v, how.ref) else heap.none();
                 ip += 1;
                 continue :sw ip[0].op;
             },
             .map_get_to => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
-                const k = if (how.string) r[ip[0].c] else s[ip[0].c];
-                if (corelib.mapFind(r[ip[0].b].map(), how.string, k)) |v| {
+                if (find(how, r[ip[0].b], s, r, ip[0].c)) |v| {
                     if (how.ref) r[ip[0].a] = v else s[ip[0].a] = v;
                     ip = frame.code.ins.ptr + ip[1].a;
                 } else ip = frame.code.ins.ptr + ip[1].b;
@@ -1200,19 +1199,21 @@ pub const Runtime = struct {
             },
             .map_set => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
-                corelib.mapSet(heap, r[ip[0].a].map(), how.string, if (how.string) r[ip[0].b] else s[ip[0].b], if (how.ref) r[ip[0].c] else s[ip[0].c]);
+                const m = r[ip[0].a].map();
+                const v = if (how.ref) r[ip[0].c] else s[ip[0].c];
+                if (how.string) m.put(heap, map.Bytes, .{}, r[ip[0].b], v) else m.put(heap, map.Int, .{}, s[ip[0].b], v);
                 ip += 1;
                 continue :sw ip[0].op;
             },
             .set_has => {
-                const how: lower.Keyed = @bitCast(ip[0].d);
-                s[ip[0].a] = Value.of(corelib.mapFind(r[ip[0].b].map(), how.string, if (how.string) r[ip[0].c] else s[ip[0].c]) != null);
+                s[ip[0].a] = Value.of(find(@bitCast(ip[0].d), r[ip[0].b], s, r, ip[0].c) != null);
                 ip += 1;
                 continue :sw ip[0].op;
             },
             .set_add => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
-                corelib.setAdd(heap, r[ip[0].a].map(), how.string, if (how.string) r[ip[0].b] else s[ip[0].b]);
+                const m = r[ip[0].a].map();
+                if (how.string) m.put(heap, map.Bytes, .{}, r[ip[0].b], .unit) else m.put(heap, map.Int, .{}, s[ip[0].b], .unit);
                 ip += 1;
                 continue :sw ip[0].op;
             },
@@ -1259,6 +1260,9 @@ pub const Runtime = struct {
     fn outOfRange(rt: *Runtime, index: i64, len: usize) Trap {
         @branchHint(.cold);
         return rt.trap("IndexOutOfRange", "list index {d} is out of range for length {d}", .{ index, len });
+    }
+    inline fn find(how: lower.Keyed, m: Value, s: [*]const Value, r: [*]const Value, k: u32) ?Value {
+        return if (how.string) m.map().find(map.Bytes, .{}, r[k]) else m.map().find(map.Int, .{}, s[k]);
     }
     inline fn sameBytes(a: Value, b: Value) bool {
         const x = a.blob();
@@ -1390,24 +1394,21 @@ pub const Runtime = struct {
         };
     }
 
-    /// How many references a map or array holds.
+    /// How many references a store or array holds.
     fn refCount(obj: *Obj) usize {
         return switch (obj.kind) {
             .array => {
                 const a: *value.Array = @fieldParentPtr("obj", obj);
                 return if (a.mask != 0) a.len else 0;
             },
-            .map => {
-                const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                return if (m.key_ref or m.val_ref) m.count() else 0;
-            },
+            .store => @as(*map.Store, @fieldParentPtr("obj", obj)).refCount(),
             else => 0,
         };
     }
     fn chunk(rt: *const Runtime) usize {
         return if (rt.gc_stress) stress_chunk else trace_chunk;
     }
-    /// Trace the next chunk of the large map or array under way.
+    /// Trace the next chunk of the large store or array under way.
     fn traceChunk(rt: *Runtime, obj: *Obj) void {
         const g = &rt.gc;
         const gray = &rt.heap.gray;
@@ -1419,29 +1420,18 @@ pub const Runtime = struct {
                 const a: *value.Array = @fieldParentPtr("obj", obj);
                 const items = a.items();
                 len = items.len;
-                const to = @min(len, from + step);
-                for (items[from..to], from..) |v, i| if (value.refAt(a.mask, i)) mark(gray, v.obj);
+                for (items[from..@min(len, from + step)], from..) |v, i| if (value.refAt(a.mask, i)) mark(gray, v.obj);
             },
-            .map => {
-                const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                len = m.count();
-                const to = @min(len, from + step);
-                if (m.list.len() > 0) {
-                    for (m.list.slice()[from..to]) |v| mark(gray, v.obj);
-                } else for (m.entries.values()[from..to]) |e| {
-                    if (m.key_ref) mark(gray, e.key.obj);
-                    if (m.val_ref) mark(gray, e.val.obj);
-                }
+            .store => {
+                const held: *map.Store = @fieldParentPtr("obj", obj);
+                len = held.used;
+                // A list may have lost its end since the last chunk.
+                if (from < len) held.trace(from, @min(len, from + step), gray, mark);
             },
             else => unreachable,
         }
         g.big_at = @min(len, from + step);
         if (g.big_at == len) g.big = null;
-    }
-    /// A map is about to remove entry `i`: if marking is part way through
-    /// it, the entries after `i` move back one, and so must its place.
-    pub fn mapRemoving(rt: *Runtime, m: *value.MapObj, i: usize) void {
-        if (rt.gc.big == &m.obj and i < rt.gc.big_at) rt.gc.big_at -= 1;
     }
 
     /// The pause that ends marking: trace again every task that ran since
@@ -1587,7 +1577,7 @@ pub const Runtime = struct {
         born: usize = 0,
         /// Objects and list entries this collection has gone through.
         work: usize = 0,
-        /// A large map or array marking is part way through, and how far.
+        /// A large store or array marking is part way through, and how far.
         big: ?*Obj = null,
         big_at: usize = 0,
         // For UVSTACK_GC_TRACE: started by a quiet spell, or finished at once.
@@ -1629,13 +1619,10 @@ pub const Runtime = struct {
                 const v: *value.Variant = @fieldParentPtr("obj", obj);
                 for (v.fields(), 0..) |f, i| if (value.refAt(v.mask, i)) mark(gray, f.obj);
             },
-            .map => {
-                const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                if (m.val_ref) for (m.list.slice()) |v| mark(gray, v.obj);
-                if (m.key_ref or m.val_ref) for (m.entries.values()) |e| {
-                    if (m.key_ref) mark(gray, e.key.obj);
-                    if (m.val_ref) mark(gray, e.val.obj);
-                };
+            .map => if (@as(*map.Map, @fieldParentPtr("obj", obj)).store) |held| mark(gray, &held.obj),
+            .store => {
+                const held: *map.Store = @fieldParentPtr("obj", obj);
+                held.trace(0, held.used, gray, mark);
             },
             .source => {
                 const src: *Source = @fieldParentPtr("obj", obj);
@@ -1696,7 +1683,8 @@ pub const Runtime = struct {
             .blob => value.Heap.blobSize(@as(*value.Blob, @fieldParentPtr("obj", obj)).len),
             .array => value.Heap.arraySize(@as(*value.Array, @fieldParentPtr("obj", obj)).len),
             .variant => value.Heap.variantSize(@as(*value.Variant, @fieldParentPtr("obj", obj)).len),
-            .map => @as(*value.MapObj, @fieldParentPtr("obj", obj)).size(),
+            .map => @sizeOf(map.Map),
+            .store => @as(*map.Store, @fieldParentPtr("obj", obj)).size(),
             .source => @sizeOf(Task),
         };
     }
@@ -1705,13 +1693,8 @@ pub const Runtime = struct {
             .blob => std.c.free(@as(*value.Blob, @fieldParentPtr("obj", obj))),
             .array => std.c.free(@as(*value.Array, @fieldParentPtr("obj", obj))),
             .variant => std.c.free(@as(*value.Variant, @fieldParentPtr("obj", obj))),
-            .map => {
-                const m: *value.MapObj = @fieldParentPtr("obj", obj);
-                for (m.entries.keys()) |k| util.gpa.free(k);
-                m.entries.deinit(util.gpa);
-                m.list.deinit();
-                util.gpa.destroy(m);
-            },
+            .map => std.c.free(@as(*map.Map, @fieldParentPtr("obj", obj))),
+            .store => std.c.free(@as(*map.Store, @fieldParentPtr("obj", obj))),
             .source => {
                 const src: *Source = @fieldParentPtr("obj", obj);
                 for (src.kinds) |*k| k.q.deinit();
