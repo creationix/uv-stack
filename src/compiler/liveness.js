@@ -8,12 +8,13 @@
 // to let locals of one type share a slot when they are never live together.
 
 /** Instructions after which control never falls through. */
-export const ENDS = new Set(['JMP', 'RET', 'RETR', 'RET_UNIT', 'FAIL', 'SWITCH', 'AWAIT', 'WAIT_EVENT', 'RESUME']);
+export const ENDS = new Set(['JMP', 'RET', 'RETR', 'RET_UNIT', 'FAIL', 'SWITCH', 'SELECT', 'AWAIT', 'WAIT_EVENT', 'RESUME']);
 const JUMPS = new Set(['JMP', 'JTRUE', 'JFALSE', 'JILT', 'JIGE', 'JIGT', 'JILE', 'JEQ', 'JNE']);
 
 export const targetsOf = (ins) => {
   if (JUMPS.has(ins[0])) return [ins[1]];
   if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') return ins[2];
+  if (ins[0] === 'SELECT') return [ins[2], ...ins[3].map((arm) => arm[1])];
   if (ins[0] === 'WAIT_EVENT') return ins[1].map((arm) => arm[2]);
   return [];
 };

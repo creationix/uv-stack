@@ -1282,6 +1282,17 @@ task main() -> Unit {
 fn at(b: Big) -> Int { match b { ${cases.map((c, i) => (i % 2 ? `${c} => ${i}` : `${c}(n) => n + ${i}`)).join('; ')} } }
 task main() -> Unit { print("\\(at(Big.C59)) \\(at(Big.C10(5)))") }`);
   assert.equal(module.functions[0].code.filter((ins) => ins[0] === 'SWITCH').length, 1);
+  // A few of very many, by name and with what they hold.
+  const many = Array.from({ length: 3000 }, (_, i) => `C${i}`);
+  assert.deepEqual(await runSource(`enum Plain { ${many.join('; ')} }
+enum Held { ${many.map((c, i) => (i % 3 ? c : `${c}(Int, String)`)).join('; ')} }
+fn plain(p: Plain) -> Int { match p { C2999 => 1; C0 => 2; C1500 => 3; _ => 4 } }
+fn held(h: Held) -> String { match h { C2997(n, s) => "\\(s)\\(n)"; C1 => "one"; C0(5, _) => "five"; C0(_, s) => s; C1500(n, _) => "\\(n)"; _ => "none" } }
+fn only(h: Held) -> Int { match h { C1500(n, _) => n; _ => -1 } }
+task main() -> Unit {
+  print("\\(plain(C0)) \\(plain(C1)) \\(plain(C1499)) \\(plain(C1500)) \\(plain(C2998)) \\(plain(C2999))")
+  for h in [Held.C2997(7, "n"), Held.C2999, Held.C1, Held.C2, Held.C0(5, "a"), Held.C0(6, "b"), Held.C1500(9, "c"), Held.C3(1, "d")] { print("\\(held(h)) \\(only(h))") }
+}`.replaceAll(/plain\((C\d+)\)/g, 'plain(Plain.$1)')), ['2 4 4 3 4 1', 'n7 -1', 'none -1', 'one -1', 'none -1', 'five -1', 'b -1', '9 9', 'none -1']);
   // A pair that is only taken apart is never made.
   const pair = compile('fn f(a: Int, b: Option<Int>) -> Int { match (a, b) { (0, Some(n)) => n; (_, None) => 1; (n, _) => n } }\ntask main() -> Unit { f(1, None); }');
   assert.ok(!pair.functions[0].code.some((ins) => ins[0] === 'RECORD'));

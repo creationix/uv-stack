@@ -80,6 +80,7 @@ pub const Op = enum(u8) {
     jfull,
     @"switch", // to targets[b + the tag of a]
     switchi, // to targets[b + a]
+    search, // to targets[b + i] if args[c + 1 + i] is the tag of a, or if d is set a itself, and past them if none of args[c] is
     part, // a = field c of the case b
     partr,
     record, // a = type b of args[c]
@@ -631,6 +632,15 @@ const Lowering = struct {
         return @as(u32, @intCast(l.x.stubs.len() - 1)) | stub_bit;
     }
 
+    /// Where a branch goes for case `c` of what `src` holds: its fields are loaded on arrival.
+    fn arriveWith(l: *Lowering, c: *const types.Case, src: u32, target: u32) u32 {
+        if (c.fields.len == 0) return l.arrive(target, null);
+        const sp: Spread = .{ .src = src, .fields = c.fields.len, .mask = c.mask };
+        if (!l.alone(target)) return l.arrive(target, sp);
+        l.spreads.put(util.gpa, target, sp) catch util.oom();
+        return l.base + target;
+    }
+
     /// The SWITCH that an Option is made for, if that comes next and is all that reads it.
     fn matched(l: *const Lowering) ?u32 {
         var pc = l.pc;
@@ -638,7 +648,7 @@ const Lowering = struct {
             pc += 1;
             switch (ins.op) {
                 .teer => if (l.live(pc + 1, ins.a)) return null,
-                .@"switch" => return pc,
+                .@"switch", .select => return pc,
                 else => return null,
             }
         }
@@ -655,11 +665,19 @@ const Lowering = struct {
         made.op = to;
         const trap_at = l.pc;
         l.pc = at;
-        const targets = l.f.tables[l.f.code[at].b];
+        const branch_at = l.f.code[at];
+        // With a SELECT for None alone, what was found goes unused.
+        var unused = false;
+        const targets: [2]u32 = if (branch_at.op == .select) blk: {
+            const sel = l.f.selects[branch_at.b];
+            const arm = sel.arms[0];
+            unused = arm.case == 0;
+            break :blk if (unused) .{ arm.target, sel.other } else .{ sel.other, arm.target };
+        } else l.f.tables[branch_at.b][0..2].*;
         const h = l.half(ref);
         made.a = h.own(h.depth);
         const some = targets[1];
-        if (l.alone(some)) {
+        if (!unused and l.alone(some)) {
             const first = l.f.code[some];
             const set = first.op == if (ref) module.Op.setr else .set;
             if (set and (!ref or l.live(some + 1, first.a))) made.a = l.localSlot(ref, first.a);
@@ -887,14 +905,41 @@ const Lowering = struct {
                 const src = l.pop(!plain);
                 l.settleAll();
                 const table = l.x.targets.len();
-                for (l.p.tys[ins.a].cases, l.f.tables[ins.b]) |c, target| {
-                    const sp: Spread = .{ .src = src, .fields = c.fields.len, .mask = c.mask };
-                    if (c.fields.len > 0 and l.alone(target)) {
-                        l.spreads.put(util.gpa, target, sp) catch util.oom();
-                        l.x.targets.push(l.base + target);
-                    } else l.x.targets.push(l.arrive(target, if (c.fields.len > 0) sp else null));
-                }
+                for (l.p.tys[ins.a].cases, l.f.tables[ins.b]) |c, target| l.x.targets.push(l.arriveWith(&c, src, target));
                 l.emit(.{ .op = if (plain) .switchi else .@"switch", .a = src, .b = @intCast(table) });
+                return false;
+            },
+            .select => {
+                const ty = l.p.tys[ins.a];
+                const sel = l.f.selects[ins.b];
+                const src = l.pop(!ty.plain);
+                l.settleAll();
+                if (!ty.plain and sel.arms.len == 1 and sel.arms[0].target == l.pc + 1 and l.alone(l.pc + 1)) {
+                    // One case goes on, and the others elsewhere.
+                    const k = sel.arms[0].case;
+                    _ = l.arriveWith(&ty.cases[k], src, l.pc + 1);
+                    l.jump(sel.other, .{ .op = .jisnt, .a = src, .b = k }, .{ .op = .jis, .a = src, .b = k });
+                    return true;
+                }
+                const other = l.arrive(sel.other, null);
+                // A table of every case, unless that is much longer than the list.
+                if (ty.cases.len <= 64 + 8 * sel.arms.len) {
+                    const table = l.x.targets.len();
+                    for (ty.cases) |_| l.x.targets.push(other);
+                    for (sel.arms) |arm| {
+                        const to = l.arriveWith(&ty.cases[arm.case], src, arm.target);
+                        l.x.targets.slice()[table + arm.case] = to;
+                    }
+                    l.emit(.{ .op = if (ty.plain) .switchi else .@"switch", .a = src, .b = @intCast(table) });
+                } else {
+                    const list_at = l.x.args.len();
+                    l.x.args.push(@intCast(sel.arms.len));
+                    for (sel.arms) |arm| l.x.args.push(arm.case);
+                    const table = l.x.targets.len();
+                    for (sel.arms) |arm| l.x.targets.push(l.arriveWith(&ty.cases[arm.case], src, arm.target));
+                    l.x.targets.push(other);
+                    l.emit(.{ .op = .search, .a = src, .b = @intCast(table), .c = @intCast(list_at), .d = @intFromBool(ty.plain) });
+                }
                 return false;
             },
             .record => {
@@ -1158,6 +1203,10 @@ fn sized(p: *const verify.Program, seen: []bool, index: u32, depth: u32) u32 {
     for (f.code, 0..) |ins, pc| switch (ins.op) {
         .jmp, .jtrue, .jfalse, .jilt, .jigt, .jile, .jige, .jeq, .jne => if (ins.a <= pc) return 0,
         .@"switch" => for (f.tables[ins.b]) |t| if (t <= pc) return 0,
+        .select => {
+            if (f.selects[ins.b].other <= pc) return 0;
+            for (f.selects[ins.b].arms) |arm| if (arm.target <= pc) return 0;
+        },
         .spawn, .cancel, .wait_event, .await, .uv, .@"resume" => return 0,
         .call => {
             const more = sized(p, seen, ins.a, depth + 1);
@@ -1169,6 +1218,16 @@ fn sized(p: *const verify.Program, seen: []bool, index: u32, depth: u32) u32 {
     if (n > max_inlined) return 0;
     f.inlined = n;
     return n;
+}
+/// The place of `case` in a list in order, or the list's length.
+pub fn search(listed: []const u32, case: u32) usize {
+    var from: usize = 0;
+    var to = listed.len;
+    while (from < to) {
+        const mid = from + (to - from) / 2;
+        if (listed[mid] < case) from = mid + 1 else to = mid;
+    }
+    return if (from < listed.len and listed[from] == case) from else listed.len;
 }
 /// Whether `f` stores to its parameter in slot `x`.
 fn writes(f: *const verify.Function, ref: bool, x: u32) bool {
@@ -1210,6 +1269,10 @@ fn leaders(f: *const verify.Function) []bool {
         },
         .@"switch", .await => for (f.tables[ins.b]) |t| {
             leader[t] = true;
+        },
+        .select => {
+            leader[f.selects[ins.b].other] = true;
+            for (f.selects[ins.b].arms) |arm| leader[arm.target] = true;
         },
         .wait_event => for (f.waits[ins.a]) |arm| {
             leader[arm.target] = true;

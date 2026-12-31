@@ -23,6 +23,7 @@ pub const Function = struct {
     code: []const module.Instr,
     consts: []const module.Const,
     tables: []const []const u32,
+    selects: []const module.Select,
     waits: []const []const module.Arm,
     cleanups: []const module.Cleanup = &.{},
     masked: []const module.Range = &.{},
@@ -484,7 +485,7 @@ pub fn verify(mod: *const module.Module, store: *Store, catalog: *const cat.Cata
         const locals = util.alloc(*const Ty, params.len + extra.len);
         @memcpy(locals[0..params.len], params);
         @memcpy(locals[params.len..], extra);
-        fns[i] = .{ .name = f.name, .mode = f.mode, .params = params, .locals = locals, .result = try typeAt(tys, f.result), .code = f.code, .consts = f.consts, .tables = f.tables, .waits = f.waits, .cleanups = f.cleanups, .masked = f.masked };
+        fns[i] = .{ .name = f.name, .mode = f.mode, .params = params, .locals = locals, .result = try typeAt(tys, f.result), .code = f.code, .consts = f.consts, .tables = f.tables, .selects = f.selects, .waits = f.waits, .cleanups = f.cleanups, .masked = f.masked };
         const slots = util.alloc(u32, locals.len);
         for (locals, slots, 0..) |t, *slot, n| {
             const count = if (t.isRef()) &fns[i].ref_locals else &fns[i].scalar_locals;
@@ -967,6 +968,19 @@ const Body = struct {
                 if (item.isRef() != (ins.op == .fieldr)) return b.err("field {d} has type {s}: scalars use FIELD and references use FIELDR", .{ ins.b, item.written() });
                 try b.expect(t);
                 try b.push(item);
+            },
+            .select => {
+                const t = try b.ty(ins.a);
+                if (!t.isSum()) return b.err("{s} is not a sum type", .{t.written()});
+                const select = b.f.selects[ins.b];
+                if (select.arms.len == 0 or select.arms.len >= t.cases.len) return b.err("SELECT lists some of the cases, but not all", .{});
+                try b.expect(t);
+                for (select.arms, 0..) |arm, i| {
+                    if (arm.case >= t.cases.len) return b.err("case ordinal {d} is out of range", .{arm.case});
+                    if (i > 0 and arm.case <= select.arms[i - 1].case) return b.err("SELECT lists cases in order", .{});
+                    try b.flowWith(arm.target, t.cases[arm.case].fields);
+                }
+                try b.flow(select.other);
             },
             .case => {
                 const t = try b.ty(ins.a);

@@ -25,6 +25,7 @@ const I64_MIN = -(2n ** 63n);
 const retarget = (ins, fn) => {
   if (JUMPS.has(ins[0])) ins[1] = fn(ins[1]);
   else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2] = ins[2].map(fn);
+  else if (ins[0] === 'SELECT') { ins[2] = fn(ins[2]); for (const arm of ins[3]) arm[1] = fn(arm[1]); }
   else if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) arm[2] = fn(arm[2]);
 };
 

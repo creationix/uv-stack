@@ -47,6 +47,7 @@ pub const Op = enum(u8) {
     jtrue = 0x29,
     jfalse = 0x2a,
     @"switch" = 0x2b,
+    select = 0x2c,
     // aggregates
     record = 0x30,
     field = 0x31,
@@ -94,10 +95,18 @@ pub const Op = enum(u8) {
 /// ordinal in that source's event set) and the instruction to resume at.
 pub const Arm = struct { local: u32, kind: u32, target: u32 };
 
+/// Where the listed cases of a type go, by ordinal, and where all the others do.
+pub const Select = struct {
+    other: u32,
+    arms: []const Listed,
+    pub const Listed = struct { case: u32, target: u32 };
+};
+
 /// One decoded instruction: 12 bytes, with large operands moved to
 /// per-function side tables.
 ///   INT, STRING, BYTES   a = index into Function.consts
 ///   SWITCH               a = type, b = index into Function.tables
+///   SELECT               a = type, b = index into Function.selects
 ///   AWAIT                a = import, b = index into Function.tables
 ///   IADDI                a = index into Function.consts
 ///   INC                  a = local, b = index into Function.consts
@@ -149,6 +158,7 @@ pub const Function = struct {
     code: []const Instr = &.{},
     consts: []const Const = &.{},
     tables: []const []const u32 = &.{},
+    selects: []const Select = &.{},
     waits: []const []const Arm = &.{},
     cleanups: []const Cleanup = &.{},
     masked: []const Range = &.{},
@@ -355,6 +365,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
         if (code.len == 0) return invalid("a body needs at least one instruction", .{});
         var consts: util.Vec(Const) = .{};
         var tables: util.Vec([]const u32) = .{};
+        var selects: util.Vec(Select) = .{};
         var waits: util.Vec([]const Arm) = .{};
         for (code) |*ins| {
             const opcode = try rb.byte();
@@ -395,6 +406,14 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                     ins.b = @intCast(tables.len());
                     tables.push(try rb.vecU());
                 },
+                .select => {
+                    ins.a = try rb.uint();
+                    ins.b = @intCast(selects.len());
+                    const other = try rb.uint();
+                    const arms = util.alloc(Select.Listed, try rb.count());
+                    for (arms) |*arm| arm.* = .{ .case = try rb.uint(), .target = try rb.uint() };
+                    selects.push(.{ .other = other, .arms = arms });
+                },
                 .wait_event => {
                     const arms = util.alloc(Arm, try rb.count());
                     for (arms) |*arm| arm.* = .{ .local = try rb.uint(), .kind = try rb.uint(), .target = try rb.uint() };
@@ -407,6 +426,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
         f.code = code;
         f.consts = consts.toOwned();
         f.tables = tables.toOwned();
+        f.selects = selects.toOwned();
         f.waits = waits.toOwned();
         const n: u32 = @intCast(code.len);
         const cleanups = util.alloc(Cleanup, try rb.count());

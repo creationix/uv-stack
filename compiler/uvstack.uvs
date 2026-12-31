@@ -2396,6 +2396,7 @@ enum Ins {
   JumpIf(Bool, Int)
   JumpWhen(Cond, Int) // a comparison and a jump
   Switch(Int, List<Int>) // on a type, and where each case goes
+  Select(Int, Int, List<Arrow>) // the same for some cases, after where the others go
   Record(Int)
   Field(Half, Int, Int)
   Case(Int, Int)
@@ -2418,6 +2419,9 @@ enum Ins {
   Await(Int, List<Int>) // an operation, and where each kind of event goes
   Gone // left out by a rewrite
 }
+
+/// Where a case of a type goes, by its number.
+record Arrow { case: Int; to: Int }
 
 /// Which stack a value is on, for the instructions that have a form for each.
 enum Half { Scalar; Reference }
@@ -2581,6 +2585,11 @@ fn placed(g: Gen, ins: Ins) -> Ins {
     Jump(label) => Ins.Jump(g.labels[label].at)
     JumpIf(when, label) => Ins.JumpIf(when, g.labels[label].at)
     Switch(ty, labels) => Ins.Switch(ty, label_places(g, labels))
+    Select(ty, other, arrows) => {
+      let made = Array<Arrow>.new()
+      for arrow in arrows { made.push(Arrow(case = arrow.case, to = g.labels[arrow.to].at)) }
+      Ins.Select(ty, g.labels[other].at, made.to_list())
+    }
     Await(operation, labels) => Ins.Await(operation, label_places(g, labels))
     Wait(events) => {
       let made = Array<Event>.new()
@@ -4161,29 +4170,29 @@ fn decide_case(g: Gen, m: Match, rows: List<Row>, spot: Int, name: String, miss:
     for row in rows { left.push(passed(g, m, row, spot, [])) }
     return decide(g, m, left.to_list(), miss)
   }
-  // SWITCH replaces the value with the fields of whichever case it holds.
-  let labels = Array<Int>.new()
+  // SWITCH replaces the value with the fields of whichever case it holds. SELECT does for the
+  // cases it lists; any other goes to one place, with nothing in its stead.
+  let arrows = Array<Arrow>.new()
   for i in cases.len() {
-    let fields = cases[i].fields
-    labels.push(if by_case[i].len() > 0 { leave_case(g, m, by_case[i].to_list(), spot, fields, miss) }
-      else if fields.len() > 0 { new_label(g, false) } else { miss })
+    if by_case[i].len() > 0 {
+      arrows.push(Arrow(case = i, to = leave_case(g, m, by_case[i].to_list(), spot, cases[i].fields, miss)))
+    }
   }
   if !is_dead(g) {
     let rest = below(g, 1)
-    for i in cases.len() {
+    let labels = Array<Int>.new()
+    for arrow in arrows {
       let mut entered = rest
-      for field in cases[i].fields { entered = entered.append(field) }
-      refer(g, labels[i], entered)
+      for field in cases[arrow.case].fields { entered = entered.append(field) }
+      refer(g, arrow.to, entered)
+      labels.push(arrow.to)
     }
-    emit(g, Ins.Switch(type_id(g.c, ty), labels.to_list()), false)
+    if arrows.len() == cases.len() { emit(g, Ins.Switch(type_id(g.c, ty), labels.to_list()), false) }
+    else {
+      refer(g, miss, rest)
+      emit(g, Ins.Select(type_id(g.c, ty), miss, arrows.to_list()), false)
+    }
     set_dead(g, true)
-  }
-  for i in cases.len() {
-    if cases[i].fields.len() > 0 && by_case[i].len() == 0 {
-      place(g, labels[i])
-      for _ in cases[i].fields { drop(g) }
-      jump(g, miss)
-    }
   }
   arrive(g, m, rows[0].arm)
 }
@@ -5078,6 +5087,11 @@ fn targets(ins: Ins) -> List<Int> {
     JumpIf(_, to) => [to]
     JumpWhen(_, to) => [to]
     Switch(_, all) => all
+    Select(_, other, arrows) => {
+      let all = Array.from_list([other])
+      for arrow in arrows { all.push(arrow.to) }
+      all.to_list()
+    }
     Await(_, all) => all
     Wait(events) => {
       let all = Array<Int>.new()
@@ -5095,6 +5109,11 @@ fn retarget(ins: Ins, moved: Array<Int>) -> Ins {
     JumpIf(when, to) => Ins.JumpIf(when, moved[to])
     JumpWhen(cond, to) => Ins.JumpWhen(cond, moved[to])
     Switch(ty, all) => Ins.Switch(ty, retargeted(all, moved))
+    Select(ty, other, arrows) => {
+      let made = Array<Arrow>.new()
+      for arrow in arrows { made.push(Arrow(case = arrow.case, to = moved[arrow.to])) }
+      Ins.Select(ty, moved[other], made.to_list())
+    }
     Await(operation, all) => Ins.Await(operation, retargeted(all, moved))
     Wait(events) => {
       let made = Array<Event>.new()
@@ -5121,6 +5140,7 @@ fn ends(ins: Ins) -> Bool {
     ReturnUnit => true
     Fail => true
     Switch(_, _) => true
+    Select(_, _, _) => true
     Await(_, _) => true
     Wait(_) => true
     Resume => true
@@ -5716,6 +5736,12 @@ fn put_body(w: Writer, function: Function) -> Unit {
       JumpIf(_, to) => put_number(w, to)
       JumpWhen(_, to) => put_number(w, to)
       Switch(ty, to) => { put_number(w, ty); put_numbers(w, to) }
+      Select(ty, other, arrows) => {
+        put_number(w, ty)
+        put_number(w, other)
+        put_number(w, arrows.len())
+        for arrow in arrows { put_number(w, arrow.case); put_number(w, arrow.to) }
+      }
       Record(ty) => put_number(w, ty)
       Field(_, ty, at) => { put_number(w, ty); put_number(w, at) }
       Case(ty, number) => { put_number(w, ty); put_number(w, number) }
@@ -5777,6 +5803,7 @@ fn code_of(ins: Ins) -> Int {
     Jump(_) => 0x28
     JumpIf(when, _) => if when { 0x29 } else { 0x2a }
     Switch(_, _) => 0x2b
+    Select(_, _, _) => 0x2c
     Record(_) => 0x30
     Field(half, _, _) => on(half, 0x31, 0x35)
     Case(_, _) => 0x32
@@ -5830,7 +5857,7 @@ fn code_names() -> List<Bytes> {
   split(String.join([
     "UNIT BOOL BYTE INT STRING BYTES GET SET DROP DUP SWAP GETR SETR DROPR DUPR SWAPR",
     "IADD ISUB IMUL IDIV IREM NOT - - ILT IGT ILE IGE BLT BGT BLE BGE",
-    "EQ - - EQ_BYTES - - - - JMP JTRUE JFALSE SWITCH - - - -",
+    "EQ - - EQ_BYTES - - - - JMP JTRUE JFALSE SWITCH SELECT - - -",
     "RECORD FIELD CASE LIST_LEN LIST_AT FIELDR LIST_ATR IS REFINE BASE ENCODE DECODE ENCODE_JSON DECODE_JSON - -",
     "CALL SPAWN RET FAIL RESUME - CANCEL UV NATIVE WAIT_EVENT RETR AWAIT - - - -",
     "TEE TEER IADDI INC RET_UNIT - - - JILT JIGT JILE JIGE JEQ JNE - -"
@@ -5873,6 +5900,11 @@ fn operand_text(ins: Ins) -> String {
     JumpIf(_, to) => " \(to)"
     JumpWhen(_, to) => " \(to)"
     Switch(ty, to) => " \(ty) \(numbers_text(to))"
+    Select(ty, other, arrows) => {
+      let parts = Array.from_list([" \(ty) \(other)"])
+      for arrow in arrows { parts.push(" \(arrow.case):\(arrow.to)") }
+      String.join(parts.to_list(), "")
+    }
     Record(ty) => " \(ty)"
     Field(_, ty, at) => " \(ty) \(at)"
     Case(ty, number) => " \(ty) \(number)"

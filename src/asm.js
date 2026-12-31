@@ -162,6 +162,7 @@ export function assemble(text) {
       else if (LOCAL_OPS.has(op)) { need(1); code.push([op, local(a[0])]); }
       else if (JUMPS.has(op)) { need(1); code.push([op, target(a[0])]); }
       else if (op === 'SWITCH') { if (a.length < 2) err('SWITCH needs a type and targets'); code.push([op, num(a[0]), a.slice(1).map(target)]); }
+      else if (op === 'SELECT') { if (a.length < 3) err('SELECT needs a type, a target and cases'); code.push([op, num(a[0]), target(a[1]), a.slice(2).map((c) => { const [ord, to] = c.split(':'); return [num(ord), target(to ?? '')]; })]); }
       else if (op === 'AWAIT') { if (a.length < 2) err('AWAIT needs an import and targets'); code.push([op, importIndex(a[0], 1), a.slice(1).map(target)]); }
       else if (op === 'CALL' || op === 'SPAWN') { need(1); code.push([op, fnIndex(a[0])]); }
       else if (op === 'UV' || op === 'NATIVE') { need(1); code.push([op, importIndex(a[0], op === 'UV' ? 1 : 0)]); }
@@ -182,6 +183,7 @@ export function assemble(text) {
     for (const ins of code) {
       if (JUMPS.has(ins[0])) ins[1] = resolve(ins[1]);
       else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2] = ins[2].map(resolve);
+      else if (ins[0] === 'SELECT') { ins[2] = resolve(ins[2]); for (const arm of ins[3]) arm[1] = resolve(arm[1]); }
       else if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) arm[2] = resolve(arm[2]);
     }
     fn.code = code;
@@ -213,6 +215,7 @@ export function disassemble(mod) {
     for (const ins of f.code) {
       if (JUMPS.has(ins[0])) targets.add(ins[1]);
       else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2].forEach((t) => targets.add(t));
+      else if (ins[0] === 'SELECT') { targets.add(ins[2]); ins[3].forEach((arm) => targets.add(arm[1])); }
       else if (ins[0] === 'WAIT_EVENT') ins[1].forEach((arm) => targets.add(arm[2]));
     }
     for (const range of [...(f.cleanups ?? []), ...(f.masked ?? [])]) range.forEach((t) => targets.add(t));
@@ -226,6 +229,7 @@ export function disassemble(mod) {
       else if (op === 'INC') text = `${names[a[0]] ?? a[0]} ${a[1]}`;
       else if (JUMPS.has(op)) text = `L${a[0]}`;
       else if (op === 'SWITCH' || op === 'AWAIT') text = `${a[0]} ${a[1].map((t) => `L${t}`).join(' ')}`;
+      else if (op === 'SELECT') text = `${a[0]} L${a[1]} ${a[2].map(([ord, t]) => `${ord}:L${t}`).join(' ')}`;
       else if (op === 'CALL' || op === 'SPAWN') text = mod.functions[a[0]]?.name ?? String(a[0]);
       else if (op === 'WAIT_EVENT') text = a[0].map(([slot, kind, t]) => `${names[slot] ?? slot}:${kind}:L${t}`).join(' ');
       else text = a.join(' ');

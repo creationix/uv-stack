@@ -1028,6 +1028,12 @@ pub const Runtime = struct {
                 ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + @as(usize, @intCast(s[ip[0].a].int))];
                 continue :sw ip[0].op;
             },
+            .search => {
+                const case: u32 = if (ip[0].d != 0) @intCast(s[ip[0].a].int) else r[ip[0].a].variant().tag;
+                const listed = frame.code.args[ip[0].c + 1 ..][0..frame.code.args[ip[0].c]];
+                ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + lower.search(listed, case)];
+                continue :sw ip[0].op;
+            },
             .part => {
                 s[ip[0].a] = r[ip[0].b].variant().fields()[ip[0].c];
                 ip += 1;

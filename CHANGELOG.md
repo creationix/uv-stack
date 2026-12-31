@@ -19,7 +19,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
   }
   ```
 
-  Values are still immutable and built from their parts, so they are trees, never cycles. Equality compares them however deep they go. A type that contains itself cannot be a map or set key, and one that could never be built, such as `record Node { next: Node }`, is an error. The bytecode format is unchanged, but a module that uses such a type needs a VM from this version on: an older one rejects it as recursive.
+  Values are still immutable and built from their parts, so they are trees, never cycles. Equality compares them however deep they go. A type that contains itself cannot be a map or set key, and one that could never be built, such as `record Node { next: Node }`, is an error.
 - A type that contains itself may be `@wire`, in both encodings. This encodes and decodes like any other record:
 
   ```uvs
@@ -49,6 +49,15 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
   `for x in a` visits an array too. It reads the length once, so what the loop pushes is not visited.
 - `xs[i]` reads an item of a `List`, an `Array` or `Bytes`, and stops the program with `IndexOutOfRange` when there is none. `get` still gives an `Option`. `a[i] = x` replaces an item of an `Array`. A `Map` has only `get`, since a missing key is ordinary.
 - **Breaking:** `Array` is now a built-in type name.
+- An enum none of whose cases has a field costs no more than an `Int`. Its values are numbers, on the stack, in a record's field, in a list or as a map's key, where each used to be a reference to an object. So a set of names is best written as an enum, not as strings or as numbers with a comment:
+
+  ```uvs
+  enum Cond { Less; Greater; Equal }
+  enum Step { Load(Int); Compare(Cond); Jump(Cond, Int); Stop }
+  ```
+
+  Nothing about how such an enum is written, encoded or compared has changed.
+- A `match` tests each part of its subject once, however many arms ask about it. Each arm used to test the value again from the start, so the last of sixty arms cost sixty branches. `match (a, b)` no longer makes the pair, unless an arm names it whole. `x == None`, or a comparison with any case that has no fields, only looks at which case `x` holds.
 - `for x in n` counts: `n` is an `Int`, and `x` goes from 0 to `n - 1`. It reads `n` once, and does nothing when `n` is zero or negative. It allocates nothing, and compiles to instructions every VM of this version has. A newtype's predicate can't count, because a predicate has to end.
 
   ```uvs
@@ -64,11 +73,19 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
   ```uvs
   let parts = Map<Int, Bytes>.new()
   parts.set(0, b"UVSB")
-  parts.set(1, b"\x00\x04")
+  parts.set(1, b"\x00\x05")
   let module = Bytes.concat(parts.values())
   ```
 - A line may end in the `>` that closes type arguments, as a record's `items: List<Item>` does. The next field used to be read as part of that line.
 - A routine may take a newtype whose predicate is declared below it. The compiler used to stop with an internal error.
+
+### Bytecode
+
+- **Breaking:** UVSB 0.5. A VM of this version refuses older modules, so compile them again.
+  - An enum none of whose cases has a field is a scalar: its value is the ordinal of its case, on the scalar stack.
+  - `EQ` compares two scalars of one type. It takes the place of `EQ_INT`, `EQ_BOOL` and `EQ_BYTE`. `JEQ` and `JNE` do the same with a jump, in place of `JIEQ` and `JINE`, which took only Ints.
+  - **New:** `IS T case` tells whether a value holds a case, and leaves no fields to drop.
+  - **New:** `SELECT T other case:target ...` is a `SWITCH` for some of the cases. The others go to one place with nothing on the stack, so a `match` with a `_` arm needs no code to drop the fields of the cases it doesn't name. The UVStack compiler's module went from 108,439 bytes to 86,991 with these, and with its own instructions written as an enum.
 
 ### Examples
 

@@ -25,7 +25,7 @@ export const TAG = {
 const TAG_ARITY = { 0x14: 1, 0x15: 2, 0x16: 1, 0x17: 2, 0x18: 1, 0x19: 1, 0x1a: 1, 0x1c: 1 };
 
 // Operand kinds: b byte, bool, i signed LEB, s string-pool ref, blob, u unsigned LEB,
-// vu vector of u, arms vector of (slot, event, target).
+// vu vector of u, arms vector of (slot, event, target), cases vector of (case, target).
 export const OPS = {
   // constants and the operand stack
   UNIT: [0x00], BOOL: [0x01, 'bool'], BYTE: [0x02, 'b'], INT: [0x03, 'i'], STRING: [0x04, 's'], BYTES: [0x05, 'blob'],
@@ -39,7 +39,7 @@ export const OPS = {
   // equality of scalars, and of String, Bytes and refinement values
   EQ: [0x20], EQ_BYTES: [0x23],
   // control
-  JMP: [0x28, 'u'], JTRUE: [0x29, 'u'], JFALSE: [0x2a, 'u'], SWITCH: [0x2b, 'u', 'vu'],
+  JMP: [0x28, 'u'], JTRUE: [0x29, 'u'], JFALSE: [0x2a, 'u'], SWITCH: [0x2b, 'u', 'vu'], SELECT: [0x2c, 'u', 'u', 'cases'],
   // aggregates
   RECORD: [0x30, 'u'], FIELD: [0x31, 'u', 'u'], CASE: [0x32, 'u', 'u'], LIST_LEN: [0x33], LIST_AT: [0x34],
   FIELDR: [0x35, 'u', 'u'], LIST_ATR: [0x36], IS: [0x37, 'u', 'u'],
@@ -130,6 +130,7 @@ export function encodeModule(mod) {
         case 'blob': w.blob(v); break;
         case 'u': w.u(v); break;
         case 'vu': w.vec(v, (x) => w.u(x)); break;
+        case 'cases': w.vec(v, (arm) => { w.u(arm[0]); w.u(arm[1]); }); break;
         case 'arms': w.vec(v, (arm) => { w.u(arm[0]); w.u(arm[1]); w.u(arm[2]); }); break;
       }
     });
@@ -272,6 +273,7 @@ export function decodeModule(bytes) {
           case 'blob': ins.push(rb.blob().slice()); break;
           case 'u': ins.push(rb.u()); break;
           case 'vu': ins.push(rb.vec(() => rb.u())); break;
+          case 'cases': ins.push(rb.vec(() => [rb.u(), rb.u()])); break;
           case 'arms': ins.push(rb.vec(() => [rb.u(), rb.u(), rb.u()])); break;
         }
       }

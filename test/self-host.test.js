@@ -150,7 +150,7 @@ function codeLines(decls) {
   const functions = [...c.routines.values()].map((r) => new FnGen(c, r).lower());
   for (const ty of c.userTypes.values()) c.b.tid(ty);
   const operand = (v) => (v instanceof Uint8Array ? `"${Buffer.from(v).toString('base64')}"` : typeof v === 'string' ? JSON.stringify(v) : `${v}`);
-  const text = ([op, ...rest]) => [op, ...(op === 'WAIT_EVENT' ? rest[0].map(([slot, kind, to]) => `${slot}.${kind}:${to}`) : rest.map(operand))].join(' ');
+  const text = ([op, ...rest]) => [op, ...(op === 'WAIT_EVENT' ? rest[0].map(([slot, kind, to]) => `${slot}.${kind}:${to}`) : op === 'SELECT' ? [rest[0], rest[1], ...rest[2].map((arm) => arm.join(':'))] : rest.map(operand))].join(' ');
   const out = functions.flatMap((f) => [
     `function ${f.name} ${f.mode} ${f.params} ${f.result} ${f.types}`,
     ...f.cleanups.map((range) => ` cleanup ${range.join(' ')}`), ...f.masked.map((range) => ` masked ${range.join(' ')}`),

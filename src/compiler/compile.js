@@ -359,6 +359,7 @@ export class FnGen {
       const at = (L) => L.pos;
       if (ins[0] === 'JMP' || ins[0] === 'JTRUE' || ins[0] === 'JFALSE') ins[1] = at(ins[1]);
       else if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') ins[2] = ins[2].map(at);
+      else if (ins[0] === 'SELECT') { ins[2] = at(ins[2]); for (const arm of ins[3]) arm[1] = at(arm[1]); }
       else if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) arm[2] = at(arm[2]);
     }
     const types = this.locals.map((ty) => this.b.tid(ty));
@@ -1129,28 +1130,26 @@ export class FnGen {
         rows = own.map((row) => without(row));
         continue;
       }
-      // SWITCH replaces the value with the fields of whichever case it holds.
+      // SWITCH replaces the value with the fields of whichever case it holds. SELECT does for
+      // the cases it lists; any other goes to one place, with nothing in its stead.
       const below = this.st.slice(0, -1);
       const byCase = cases.map(() => []);
       for (const row of own) byCase[testOf(row)[1].ord].push(row);
-      const labels = cases.map((c, ord) => {
+      const arms = [];
+      cases.forEach(({ fields: tys }, ord) => {
         const its = byCase[ord];
-        if (!its.length) return c.fields.length ? this.label() : miss;
+        if (!its.length) return;
         // A field that some row looks at is stored; the others are dropped.
-        const fields = c.fields.map((ty, i) => (its.some((row) => !['wild', 'unit'].includes(testOf(row)[1].args[i].k)) ? { ty, slot: this.temp(ty) } : null));
+        const fields = tys.map((ty, i) => (its.some((row) => !['wild', 'unit'].includes(testOf(row)[1].args[i].k)) ? { ty, slot: this.temp(ty) } : null));
         const next = its.map((row) => without(row, testOf(row)[1].args.flatMap((a, i) => (fields[i] ? [[fields[i], a]] : []))));
-        return group(next, miss, fields);
+        arms.push([ord, group(next, miss, fields)]);
       });
       if (!this.dead) {
-        this.emit(['SWITCH', this.b.tid(place.ty), labels.map((L, i) => this.ref(L, [...below, ...cases[i].fields]))]);
+        for (const [ord, label] of arms) this.ref(label, [...below, ...cases[ord].fields]);
+        if (arms.length === cases.length) this.emit(['SWITCH', this.b.tid(place.ty), arms.map((arm) => arm[1])]);
+        else this.emit(['SELECT', this.b.tid(place.ty), this.ref(miss, below), arms]);
         this.dead = true;
       }
-      cases.forEach((c, i) => {
-        if (!c.fields.length || byCase[i].length) return;
-        this.place(labels[i]);
-        for (const _ of c.fields) this.op(['DROP'], -1);
-        this.jmp(miss);
-      });
       ({ rows, miss } = this.arrive(later, rows[0].arm));
     }
     return rows[0];
