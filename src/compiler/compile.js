@@ -891,25 +891,27 @@ export class FnGen {
     return Unit;
   }
 
+  /** `for x in xs` visits a list; `for x in n` counts from 0 up to n, which it leaves out. */
   forLoop(n) {
-    const listTy = this.value(n.iter);
-    if (listTy.k !== 'List') fail(`for needs a List, found ${T.show(listTy)}`, n.iter);
-    const list = this.temp(listTy), index = this.temp(Int);
+    const ty = this.value(n.iter), counts = ty === Int;
+    if (counts) this.impure(n.iter, 'counting');
+    else if (ty.k !== 'List') fail(`for needs a List or an Int, found ${T.show(ty)}`, n.iter);
+    const over = this.temp(ty), index = this.temp(Int), item = counts ? Int : ty.a;
     const head = this.label(true), next = this.label(), end = this.label();
-    this.op(['SET', list], -1);
+    this.op(['SET', over], -1);
     this.op(['INT', 0n], 1);
     this.op(['SET', index], -1);
     this.place(head);
     this.op(['GET', index], 1, Int);
-    this.op(['GET', list], 1, listTy);
-    this.op(['LIST_LEN'], 0);
+    this.op(['GET', over], 1, ty);
+    if (!counts) this.op(['LIST_LEN'], 0);
     this.op(['ILT'], -1);
     this.jfalse(end);
     this.scoped(() => {
-      this.op(['GET', list], 1, listTy);
+      if (!counts) this.op(['GET', over], 1, ty);
       this.op(['GET', index], 1, Int);
-      this.op(['LIST_AT'], -1, listTy.a); // in range: the index was just compared with the length
-      this.op(['SET', this.declare(n.name, listTy.a, false, n)], -1);
+      if (!counts) this.op(['LIST_AT'], -1, item); // in range: the index was just compared with the length
+      this.op(['SET', this.declare(n.name, item, false, n)], -1);
       this.loops.push({ brk: end, cont: next, depth: this.st.length, scopes: this.cscopes.length });
       this.drop(this.expr(n.body));
       this.loops.pop();

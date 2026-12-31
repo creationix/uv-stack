@@ -36,6 +36,14 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
     Bytes.concat([Bytes.from_list([(n % 128 + 128).low_byte()]), leb128(n / 128)])
   }
   ```
+- `for x in n` counts: `n` is an `Int`, and `x` goes from 0 to `n - 1`. It reads `n` once, and does nothing when `n` is zero or negative. It allocates nothing, and compiles to instructions every VM of this version has. A newtype's predicate can't use it, because a predicate has to end.
+
+  ```uvs
+  let names = ["ann", "ben", "cat"]
+  for i in names.len() {
+    match names.get(i) { Some(name) => print("\(i + 1). \(name)"); None => {} }
+  }
+  ```
 - `s.contains(x)` asks whether a `Set` holds a value, and `m.len()` counts the keys of a `Map`. So `m.set(m.len(), x)` adds to a map that is used to build a list.
 - `m.keys()` and `m.values()` on a `Map` return its keys and its values as lists, in the order the keys were first set. Before, a program could look a key up but not walk a map. A `Map<Int, T>` filled in order also builds a long list in time in proportion to its length, where `append` takes the square:
 

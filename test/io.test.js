@@ -475,6 +475,37 @@ task main() -> Unit {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('bytes that only a write holds are kept until it ends', { skip: process.platform === 'win32', timeout: 60000 }, () => {
+  // Tasks make bytes, wait, and write them to a pipe that is not read until
+  // later, by when no stack holds them. A collection that began in between
+  // may not have reached the task by the time it ran.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-pipe-'));
+  const pipe = path.join(dir, 'pipe');
+  const r = runShell(`
+task nap(n: Int) -> Unit {
+  let t = timer.start(0, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+  if n > 1 { nap(n - 1) }
+}
+task send(n: Int) -> Unit {
+  let mut line = "\\(100 + n)"
+  for _ in 12 { line = "\\(line)\\(line)" }
+  let made = "\\(line)\\n".bytes()
+  nap(1 + n)
+  let writing = io.stdout().write(made)
+  wait {
+    writing.Done => {}
+    writing.Error(err) => log(err)
+  }
+}
+task main() -> Unit { for n in 40 { spawn send(n) } }`, { env: { UVSTACK_GC_STRESS: '1' }, limit: `mkfifo "${pipe}"; (exec < "${pipe}"; sleep 0.3; cat) & exec > "${pipe}";` });
+  const lines = r.stdout.split('\n').slice(0, -1).sort();
+  assert.deepEqual(lines.map((line) => [line.length, line.slice(0, 3)]), Array.from({ length: 40 }, (_, n) => [12288, `${100 + n}`]), r.stderr);
+  for (const line of lines) assert.equal(line, line.slice(0, 3).repeat(4096));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('a loop that never waits is collected while it runs', { skip: process.platform === 'win32', timeout: 60000 }, () => {
   // Twenty thousand appends copy 1.6 GB of lists, of which one is in use at
   // a time, and take a quarter of a million instructions: fewer than a turn

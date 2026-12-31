@@ -375,8 +375,10 @@ task main() -> Unit {}
     task('let r = stream.read(return)'), task('let r = stream.read(None)'), task('let r = stream.read(1)'), task('let r = stream.read(io.stdin()); r.dispose()'), task('handle.close(io.stdin())'), task('let v = (xs.append(1), [None].append(Some(1)))'),
     // one operation at different types
     fn('let m = Map<Int, Int>.new(); let n = Map<Int, String>.new(); let v = [m.get(1) == None, n.get(1) == None]; let w: Map<Int, Int> = Map<Int, Int>.new()'),
+    // counting
+    task('for i in 3 { unit(i) }; for i in xs.len() { for _ in i { if i == 2 { continue }; break } }'), task('for x in true {}'), task('for x in s {}'), task('for x in -1 { x = 2 }'), task('let v = for x in 2 {}'),
     // what a predicate may do
-    ...['true', 'ok(s)', 'main()', 'print(s); true', 'loop {}', '1 / 2 == 3', '1 % 2 == 3', '1 + 2 == 3', 'let t = timer.start(0, 1); true', 'N.from(s) == None', 'W.decode(s.bytes()) == W.decode(b"")', 's.encode() == b""', 'defer print(s); true', 'let m = Map<Int, Int>.new(); true', 'for b in s.bytes().to_list() { if !b.is_ascii_alnum() { return false } }; true', 'match s { "a" => true; "b" => false; _ => s == "c" }', '[1, 2] == [3]', 'args() == []', 'stop()', 'exit(1)', 'log(1); true',
+    ...['true', 'ok(s)', 'main()', 'print(s); true', 'loop {}', '1 / 2 == 3', '1 % 2 == 3', '1 + 2 == 3', 'let t = timer.start(0, 1); true', 'N.from(s) == None', 'W.decode(s.bytes()) == W.decode(b"")', 's.encode() == b""', 'defer print(s); true', 'let m = Map<Int, Int>.new(); true', 'for b in s.bytes().to_list() { if !b.is_ascii_alnum() { return false } }; true', 'for i in 3 {}; true', 'match s { "a" => true; "b" => false; _ => s == "c" }', '[1, 2] == [3]', 'args() == []', 'stop()', 'exit(1)', 'log(1); true',
       'match s.bytes().get(0) { Some(65) => true; Some(_) => false; None => true }', '"\\(1)\\(true)" == s', '[Map<Int, Int>.new()] == []', 'let xs: List<Map<Int, Int>> = []; xs == xs', 'spawn quiet(); true', 'wait { s.x => true }', 'xs', 'return "s"'].map(pure),
     // declared types that a body is first to use
     `${decls}record A1 { b: Option<A2> }\nrecord A2 { a: List<A1> }\nfn f() -> Unit { let v = [A2(a = [])]; let w = (A1(b = None), v) }`, `${decls}enum Q { A }\nfn f() -> Unit { let v = A }`,

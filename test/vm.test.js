@@ -1009,6 +1009,41 @@ ${lines.join('\n')}
   assert.deepEqual((await runSource(source, { env: { UVSTACK_GC_STRESS: '1' } })), expected);
 });
 
+test('for counts from 0 up to an Int', async () => {
+  const out = await runSource(`
+fn three(m: Map<Int, Int>) -> Int { m.set(m.len(), 0); 3 }
+task tick() -> Unit {
+  let t = timer.start(0, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+}
+task main() -> Unit {
+  let asked = Map<Int, Int>.new()
+  for x in three(asked) { print("\\(x)") }
+  print("asked \\(asked.len())")
+  for x in 0 { print("none \\(x)") }
+  for x in -5 { print("none \\(x)") }
+  let mut n = 3 // changing it does not change how often the loop runs
+  let mut sum = 0
+  for x in n { n = n + 10; sum = sum + x }
+  print("n \\(n), sum \\(sum)")
+  let words = ["a", "b", "c", "d", "e"]
+  for i in words.len() {
+    if i == 1 { continue }
+    if i == 4 { break }
+    for _ in i { tick() }
+    print("\\(i) \\(words.get(i) == Some("d"))")
+  }
+  for x in 9223372036854775807 { if x == 2 { print("stopped at \\(x)"); break } }
+}`);
+  assert.deepEqual(out, ['0', '1', '2', 'asked 1', 'n 33, sum 3', '0 false', '2 false', '3 true', 'stopped at 2']);
+  const error = (source, message) => assert.throws(() => compile(source), (e) => e.message.includes(message));
+  error('task main() -> Unit { for x in true {} }', 'for needs a List or an Int, found Bool');
+  error('fn f(b: Byte) -> Unit { for x in b {} }\ntask main() -> Unit {}', 'for needs a List or an Int, found Byte');
+  // A predicate must end, and a count can be as good as endless.
+  error('fn ok(s: String) -> Bool { for x in 3 {}; true }\nnewtype N(String) where ok\ntask main() -> Unit {}', 'counting is not allowed in validator code');
+});
+
 test('continue can be the last thing in a loop', async () => {
   assert.deepEqual(await runSource(`task main() -> Unit {
   for x in [1, 2, 3] { print("\\(x)"); if x == 2 { continue } }

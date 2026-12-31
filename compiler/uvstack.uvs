@@ -2438,22 +2438,11 @@ fn bytes_type() -> Int { 5 }
 
 fn problem(pos: Pos, message: String) -> CompileError { CompileError(message = message, pos = pos) }
 
-/// Every number from 0 up to `n`.
-fn up_to(n: Int) -> List<Int> {
-  let numbers = Map<Int, Int>.new()
-  loop {
-    if numbers.len() >= n { return numbers.values() }
-    numbers.set(numbers.len(), numbers.len())
-  }
-}
-
-/// The same numbers, from the last to the first.
+/// Every number from `n - 1` down to 0.
 fn down_from(n: Int) -> List<Int> {
   let numbers = Map<Int, Int>.new()
-  loop {
-    if numbers.len() >= n { return numbers.values() }
-    numbers.set(numbers.len(), n - 1 - numbers.len())
-  }
+  for i in n { numbers.set(i, n - 1 - i) }
+  numbers.values()
 }
 
 fn part_at(parts: List<Int>, i: Int) -> Int {
@@ -3276,7 +3265,7 @@ fn gen_leave(g: Gen, breaks: Bool, pos: Pos) -> Result<Int, CompileError> {
   match g.loops.get(g.loops.len() - 1) {
     Some(inner) => {
       if is_dead(g) { return Ok(never()) }
-      for _ in up_to(stack(g).len() - inner.depth) { drop(g) }
+      for _ in stack(g).len() - inner.depth { drop(g) }
       run_defers(g, inner.scopes)
       let was = under(g, handler_below(g, inner.scopes), false)
       jump(g, if breaks { inner.done } else { inner.next })
@@ -3320,7 +3309,7 @@ fn decimal(number: String) -> String {
   let digits = Map<Int, Int>.new() // the last comes first
   for digit in (if hex { src.slice(2, src.len()) } else { src }).to_list() {
     let mut carry = hex_digit(digit.to_int())
-    for i in up_to(digits.len()) {
+    for i in digits.len() {
       let value = number_at(digits, i) * (if hex { 16 } else { 10 }) + carry
       digits.set(i, value % 10)
       carry = value / 10
@@ -3527,11 +3516,17 @@ fn gen_body(g: Gen, body: Expr, done: Int, next: Int) -> Result<Unit, CompileErr
   Ok(())
 }
 
-fn gen_for(g: Gen, name: String, list: Expr, body: Expr, pos: Pos) -> Result<Int, CompileError> {
-  let ty = gen_value(g, list, none())?
+/// `for x in xs` visits a list; `for x in n` counts from 0 up to n, which it leaves out.
+fn gen_for(g: Gen, name: String, over: Expr, body: Expr, pos: Pos) -> Result<Int, CompileError> {
+  let ty = gen_value(g, over, none())?
+  let counts = ty == int_type()
   let element = match type_at(g.c.types, ty) {
     Built("List", element, _) => element
-    _ => return Err(problem(list.pos, "for needs a List, found \(shown(g, ty))"))
+    _ => {
+      if !counts { return Err(problem(over.pos, "for needs a List or an Int, found \(shown(g, ty))")) }
+      not_in_predicates(g, over.pos, "counting")?
+      ty
+    }
   }
   let (items, index) = (new_slot(g, ty), new_slot(g, int_type()))
   let (head, next) = (new_label(g, true), new_label(g, false))
@@ -3542,13 +3537,13 @@ fn gen_for(g: Gen, name: String, list: Expr, body: Expr, pos: Pos) -> Result<Int
   place(g, head)
   load(g, index, int_type())
   load(g, items, ty)
-  op(g, "LIST_LEN", Operand.Nothing, 1, int_type())
+  if !counts { op(g, "LIST_LEN", Operand.Nothing, 1, int_type()) }
   op(g, "ILT", Operand.Nothing, 2, bool_type())
   branch(g, "JFALSE", end)
   open_scope(g)
-  load(g, items, ty)
+  if !counts { load(g, items, ty) }
   load(g, index, int_type())
-  op(g, "LIST_AT", Operand.Nothing, 2, element) // in range: the index was just compared with the length
+  if !counts { op(g, "LIST_AT", Operand.Nothing, 2, element) } // in range: the index was just compared with the length
   store(g, bind(g, name, element, false, pos)?)
   gen_body(g, body, end, next)?
   end_scope(g)?
@@ -4049,7 +4044,7 @@ fn gen_await(g: Gen, arms: List<Awaiting>) -> Unit {
   g.code.remove(last)
   g.stack.set((), below(g, 1))
   let targets = Map<Int, Int>.new()
-  for number in up_to(arms.len()) {
+  for number in arms.len() {
     for each in arms {
       if each.event.kind == number {
         refer(g, each.event.to, each.fields)
@@ -4545,7 +4540,7 @@ fn prepare(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, receiver: I
     let mut params = operation.params
     if operation.variadic {
       params = []
-      for _ in up_to(total) { params = params.append(part_at(operation.params, 0)) }
+      for _ in total { params = params.append(part_at(operation.params, 0)) }
     }
     if params.len() == total {
       candidates = candidates.append(Candidate(operation = operation, params = params, binds = Map<Int, Int>.new()))
@@ -4565,7 +4560,7 @@ fn prepare(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, receiver: I
     }
     _ => {}
   }
-  for i in up_to(total) {
+  for i in total {
     let ty = if i < given { receiver } else {
       match args.get(i - given) {
         Some(arg) => {
@@ -4631,7 +4626,7 @@ fn wanted(t: Types, candidates: List<Candidate>, i: Int) -> Int {
 
 fn optimise(function: Function) -> Function {
   let mut best = function
-  for _ in up_to(20) {
+  for _ in 20 {
     match improve(best) {
       Some(better) => { best = better }
       None => return best
@@ -4666,7 +4661,7 @@ fn improve(function: Function) -> Option<Function> {
     targeted.insert(range.start)
     targeted.insert(range.end)
   }
-  for i in up_to(code.len()) { if rewrite(code, targeted, i) { changed = true } }
+  for i in code.len() { if rewrite(code, targeted, i) { changed = true } }
   if changed { Some(compact(now, code)) } else { None }
 }
 
@@ -4744,7 +4739,7 @@ fn ends(op: String) -> Bool {
 fn compact(function: Function, code: Map<Int, Instruction>) -> Function {
   let moved = Map<Int, Int>.new()
   let kept = Map<Int, Instruction>.new()
-  for i in up_to(code.len()) {
+  for i in code.len() {
     moved.set(i, kept.len())
     let ins = instruction_at(code, i)
     if !ins.op.is_empty() { kept.set(kept.len(), ins) }
@@ -4771,7 +4766,7 @@ fn moved_ranges(ranges: List<Range>, moved: Map<Int, Int>) -> List<Range> {
 /// A jump to a JMP goes straight to where that one goes.
 fn thread_jumps(code: Map<Int, Instruction>) -> Bool {
   let mut changed = false
-  for i in up_to(code.len()) {
+  for i in code.len() {
     let ins = instruction_at(code, i)
     let moved = Map<Int, Int>.new()
     let mut differs = false
@@ -4822,7 +4817,7 @@ fn remove_unreached(code: Map<Int, Instruction>, cleanups: List<Range>) -> Bool 
     next = next + 1
   }
   let mut changed = false
-  for i in up_to(code.len()) {
+  for i in code.len() {
     if !reached.contains(i) {
       code.set(i, gone())
       changed = true
@@ -4898,7 +4893,7 @@ fn rewrite(code: Map<Int, Instruction>, targeted: Set<Int>, i: Int) -> Bool {
 
 /// Put one instruction in the place of `count`.
 fn fuse(code: Map<Int, Instruction>, i: Int, count: Int, with: Instruction) -> Bool {
-  for k in up_to(count) { code.set(i + k, if k == 0 { with } else { gone() }) }
+  for k in count { code.set(i + k, if k == 0 { with } else { gone() }) }
   true
 }
 
@@ -5004,7 +4999,7 @@ fn block_starts(code: Map<Int, Instruction>, cleanups: List<Range>) -> List<Int>
     if to.len() > 0 || ends(ins.op) { starts.insert(i) }
   }
   let made = Map<Int, Int>.new()
-  for at in up_to(code.len()) { if starts.contains(at) { made.set(made.len(), at) } }
+  for at in code.len() { if starts.contains(at) { made.set(made.len(), at) } }
   made.values()
 }
 
