@@ -32,8 +32,9 @@ const call_depth = 10_000;
 /// use if that is more.
 const gc_step = 4 << 20;
 /// A major one is due once minor ones have found twice as much in use as the
-/// last major one did: at least `gc_step` more, and at most `gc_extra`, so that
-/// a large heap does not fill with old garbage.
+/// last major one did: at least `old_step` more, and at most `gc_extra`, so
+/// that a large heap does not fill with old garbage.
+const old_step = 8 << 20;
 const gc_extra = 32 << 20;
 /// Objects swept, and objects or list entries marked, per turn: each well
 /// under a millisecond, though marking does more when allocation calls for it.
@@ -320,8 +321,8 @@ pub const Runtime = struct {
     gc_threshold: usize = gc_step,
     /// How much the last collection left in use, and how much makes a major one due.
     in_use: usize = 0,
-    major_at: usize = gc_step,
-    /// Handles created since the last collection, and how many trigger the next.
+    major_at: usize = old_step,
+    /// Handles created since the last major collection, and how many trigger the next.
     handles_new: usize = 0,
     handle_threshold: usize = handle_step,
     gc_stress: bool = false,
@@ -485,14 +486,18 @@ pub const Runtime = struct {
         // finishes at once if the program, between its slices, allocates
         // another threshold of bytes, or half a threshold of handles: a
         // dropped handle holds a descriptor until a collection closes it.
+        // A minor one also makes way for the major one that handles call for.
         const g = &rt.gc;
         if (g.phase == .idle) {
             const due = rt.heap.recent > rt.gc_threshold or rt.handles_new > rt.handle_threshold;
-            // A dropped handle may be old, so handles call for a major one.
+            // A dropped handle may be old, so handles call for a major one, and
+            // minor ones leave the count alone.
             // Under stress, one in four is.
             const major = rt.in_use > rt.major_at or rt.handles_new > rt.handle_threshold or (rt.gc_stress and rt.cycles % 4 == 0);
             if (due or (rt.gc_stress and rt.ready.count() > 0)) rt.startCycle(major);
-        } else if (rt.heap.recent - g.recent0 > rt.gc_threshold or rt.handles_new - g.handles0 > rt.handle_threshold / 2) {
+        } else if (rt.heap.recent - g.recent0 > rt.gc_threshold or rt.handles_new - g.handles0 > rt.handle_threshold / 2 or
+            (!g.major and rt.handles_new > rt.handle_threshold))
+        {
             g.forced = true;
             rt.collect();
         }
@@ -501,7 +506,9 @@ pub const Runtime = struct {
         // allocation calls for, and sweep 16, so the program runs against a
         // collection and a sweep half done.
         const owed = rt.assist();
-        rt.collectStep((if (rt.gc_stress) @as(usize, 1) else collect_step) + owed, owed);
+        // A minor collection has little to do, and what is made before it ends
+        // survives it, so it gets all of a slice's time.
+        rt.collectStep((if (rt.gc_stress) @as(usize, 1) else if (g.major) collect_step else std.math.maxInt(usize) - owed) + owed, owed);
         rt.sweep(if (rt.gc_stress) 16 else sweep_step);
         // The turn ends early once it has allocated a quarter of what makes
         // a collection due, however few instructions that took: a loop that
@@ -1505,11 +1512,11 @@ pub const Runtime = struct {
         if (g.major) {
             rt.in_use = g.live.bytes;
             const kept = g.live.bytes -| g.born;
-            rt.major_at = rt.in_use + std.math.clamp(kept, gc_step, gc_extra);
+            rt.major_at = rt.in_use + std.math.clamp(kept, old_step, gc_extra);
+            rt.handles_new -= g.handles0;
+            rt.handle_threshold = @max(handle_step, g.open);
         } else rt.in_use += g.live.bytes;
         rt.gc_threshold = @max(gc_step, @min(rt.in_use / 4, gc_extra));
-        rt.handles_new -= g.handles0;
-        rt.handle_threshold = @max(handle_step, g.open);
         rt.gc_work[@intFromBool(g.major)] = g.work;
         g.phase = .idle;
         if (rt.gc_trace) std.debug.print("gc: live {d}KB | {s}: marked {d} objects, {d}KB | {d} slices over {d}us, longest {d}us | pause {d}us retracing {d} tasks{s}{s}\n", .{

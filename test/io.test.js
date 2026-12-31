@@ -370,6 +370,111 @@ task main() -> Unit {
   assert.equal(timer.stdout, 'released\n', timer.stderr);
 });
 
+test('a handle dropped once it is old is closed by the collector', { skip: process.platform === 'win32' }, () => {
+  // Each round keeps 20 files while it makes enough garbage for a collection
+  // or two, then drops them. Minor collections leave alone what earlier ones
+  // found in use, and little is, so only the count of handles calls for a
+  // major one.
+  const r = runShell(`
+task main() -> Unit {
+  let mut opened = 0
+  loop {
+    if opened == 600 { break }
+    let files = Map<Int, File>.new()
+    loop {
+      if files.len() == 20 { break }
+      let opening = fs.open("/dev/null", Read)
+      wait {
+        opening.Opened(file) => files.set(files.len(), file)
+        opening.Error(err) => { print("\\(err.code) after \\(opened)"); exit(1) }
+      }
+      opened = opened + 1
+    }
+    let mut waste = [0]
+    loop {
+      if waste.len() == 1500 { break }
+      waste = waste.append(opened)
+    }
+    if files.len() != 20 { print("lost a file") } // so they are in use until here
+  }
+  print("opened \\(opened)")
+}`, { env: { UVSTACK_GC_STRESS: '0' }, limit: 'ulimit -n 128;' });
+  assert.equal(r.stdout, 'opened 600\n', r.stderr);
+});
+
+test('what native code and old handles come to hold is kept', { skip: process.platform === 'win32', timeout: 60000 }, () => {
+  // Files that have outlived a collection get a read source, an observer that
+  // only they hold, and data that nobody waits for yet. Writes hold the only
+  // reference to their bytes, and tasks run that nothing refers to. Each
+  // matters only when it falls between two collections, or while one marks, so
+  // it is done many times over.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-old-'));
+  const [from, to] = [path.join(dir, 'in.txt'), path.join(dir, 'out.txt')];
+  fs.writeFileSync(from, 'hello\n');
+  for (const mode of ['1', '2']) {
+    const r = runShell(`
+task nap(n: Int) -> Unit {
+  let t = timer.start(0, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+  if n > 1 { nap(n - 1) }
+}
+task open(path: String, mode: OpenMode) -> File {
+  let opening = fs.open(path, mode)
+  wait {
+    opening.Opened(file) => file
+    opening.Error(err) => { log(err); exit(1) }
+  }
+}
+task alone(n: Int, done: Map<Int, String>) -> Unit {
+  let made = "task \\(n)"
+  nap(4)
+  done.set(n, made)
+}
+fn watch(file: File) -> Unit { let gone = file.released() }
+task main() -> Unit {
+  let out = open("${to}", CreateTruncate)
+  defer out.close()
+  let done = Map<Int, String>.new()
+  let mut read = 0
+  let mut round = 0
+  loop {
+    if round == 150 { break }
+    let file = open("${from}", Read)
+    spawn alone(2 * round, done)
+    spawn alone(2 * round + 1, done)
+    nap(1 + round % 7)
+    watch(file)
+    let reading = file.reader().read()
+    nap(3)
+    wait {
+      reading.Data(bytes) => { if bytes == b"hello\\n" { read = read + 1 } }
+      reading.Eof => print("eof")
+      reading.Error(err) => log(err)
+    }
+    file.close()
+    let writing = out.write_all("line \\(round)\\n".bytes())
+    nap(1)
+    wait {
+      writing.Written(n) => {}
+      writing.Error(err) => log(err)
+    }
+    round = round + 1
+  }
+  nap(10)
+  let mut kept = 0
+  loop {
+    if done.get(kept) != Some("task \\(kept)") { break }
+    kept = kept + 1
+  }
+  print("\\(read) read, \\(kept) kept")
+}`, { env: { UVSTACK_GC_STRESS: mode } });
+    assert.equal(r.stdout, '150 read, 300 kept\n', r.stderr);
+    assert.equal(fs.readFileSync(to, 'utf8'), Array.from({ length: 150 }, (_, i) => `line ${i}\n`).join(''));
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('a loop that never waits is collected while it runs', { skip: process.platform === 'win32', timeout: 60000 }, () => {
   // Twenty thousand appends copy 1.6 GB of lists, of which one is in use at
   // a time, and take a quarter of a million instructions: fewer than a turn
@@ -390,10 +495,10 @@ task main() -> Unit {
   assert.ok(collections.length >= 50, `${collections.length} collections`);
   const live = (lines) => Math.max(...lines.map((line) => Number(line.match(/live (\d+)KB/)[1])));
   const major = collections.filter((line) => line.includes('major'));
-  assert.ok(major.length >= 5, `${major.length} major collections`);
+  assert.ok(major.length >= 3, `${major.length} major collections`);
   assert.ok(live(major) < 1024, `a major collection found ${live(major)} KB in use`);
   // Minor collections keep what has died since it was found in use.
-  assert.ok(live(collections) < 8192, `${live(collections)} KB were taken to be in use`);
+  assert.ok(live(collections) < 16384, `${live(collections)} KB were taken to be in use`);
 });
 
 test('what a growing map takes makes a collection due', { skip: process.platform === 'win32', timeout: 60000 }, () => {

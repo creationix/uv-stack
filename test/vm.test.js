@@ -531,6 +531,67 @@ task main() -> Unit {
   assert.deepEqual(out, ['20000 good']);
 });
 
+test('what an old map comes to hold is kept', async () => {
+  // Between turns a minor collection passes over what earlier ones found, so
+  // it must be told of a new value or key stored there. Each kind of map
+  // outlives many collections while every value and key in it is replaced.
+  // Under 1, objects are blocks of their own; under 2 they stay in pages.
+  for (const mode of ['1', '2']) {
+    const out = await runSource(`
+task turn() -> Unit {
+  let t = timer.start(0, 0)
+  defer t.close()
+  wait { t.Tick => {} }
+}
+task main() -> Unit {
+  let list = Map<Int, String>.new()
+  let sparse = Map<Int, String>.new()
+  let names = Map<String, String>.new()
+  let many = Map<String, Int>.new()
+  let set = Set<String>.new()
+  let mut i = 0
+  loop {
+    if i == 6 { break }
+    list.set(i, "old")
+    sparse.set(i * 7 + 1, "old")
+    names.set("name \\(i)", "old")
+    i = i + 1
+  }
+  let mut round = 0
+  let mut good = 0
+  loop {
+    if round == 60 { break }
+    turn()
+    let k = round % 6
+    list.set(k, "list \\(round)")
+    turn()
+    sparse.set(k * 7 + 1, "sparse \\(round)")
+    turn()
+    names.set("name \\(k)", "names \\(round)")
+    turn()
+    many.set("many \\(round)", round)
+    if round >= 20 { many.remove("many \\(round - 20)") }
+    turn()
+    set.insert("set \\(round)")
+    if round >= 5 { set.remove("set \\(round - 5)") }
+    turn()
+    if round >= 20 {
+      let then = round - 5
+      if list.get(then % 6) == Some("list \\(then)") { good = good + 1 }
+      if sparse.get(then % 6 * 7 + 1) == Some("sparse \\(then)") { good = good + 1 }
+      if names.get("name \\(then % 6)") == Some("names \\(then)") { good = good + 1 }
+      if many.get("many \\(round - 19)") == Some(round - 19) { good = good + 1 }
+      if set.contains("set \\(round - 4)") { good = good + 1 }
+      for key in many.keys() { if many.get(key) == None { print("lost \\(key)") } }
+    }
+    round = round + 1
+  }
+  print("\\(good) good, \\(many.len()) kept")
+}`, { env: { UVSTACK_GC_STRESS: mode } });
+    assert.deepEqual(out, ['200 good, 20 kept'], `UVSTACK_GC_STRESS=${mode}`);
+  }
+});
+
 test('a record or an enum may contain itself', async () => {
   // Directly, through a list or an option, and through each other. The
   // collector's stress mode checks every edge of the trees as they are built.

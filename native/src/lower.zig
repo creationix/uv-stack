@@ -940,15 +940,36 @@ pub fn lower(p: *const verify.Program, c: *Code) void {
         l.goto(stub.target);
     }
     // Branches named places in the body until all of it had been laid out.
+    const laid = util.dupe(Ins, l.out.slice());
+    defer util.gpa.free(laid);
     const find = struct {
+        out: []const Ins,
         starts: []const u32,
         stubs: []const u32,
+
+        /// A branch to a jump goes where that does.
         fn find(x: @This(), target: *u32) void {
-            target.* = if (target.* & stub_bit != 0) x.stubs[target.* & ~stub_bit] else x.starts[target.*];
+            var to = x.at(target.*);
+            for (0..8) |_| {
+                if (x.out[to].op != .jmp) break;
+                to = x.at(x.out[to].a);
+            }
+            target.* = to;
         }
-    }{ .starts = starts, .stubs = stubs };
+        fn at(x: @This(), target: u32) u32 {
+            return if (target & stub_bit != 0) x.stubs[target & ~stub_bit] else x.starts[target];
+        }
+    }{ .out = laid, .starts = starts, .stubs = stubs };
     for (l.out.slice(), 0..) |*ins, i| switch (ins.op) {
-        .jmp, .loop => find.find(&ins.a),
+        .loop => find.find(&ins.a),
+        .jmp => {
+            find.find(&ins.a);
+            // To return there is to return here.
+            switch (laid[ins.a].op) {
+                .ret, .retr, .reti => ins.* = laid[ins.a],
+                else => {},
+            }
+        },
         .jlt, .jle, .jeq, .jne, .jlti, .jlei, .jgti, .jgei, .jeqi, .jnei, .jeqs, .jnes, .jeqk, .jnek, .jgelen, .jempty, .jfull => find.find(&ins.c),
         .map_get_to, .bytes_get_to, .list_get_to => {
             find.find(&l.out.slice()[i + 1].a);
