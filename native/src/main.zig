@@ -257,6 +257,8 @@ fn run(loop: *uv.uv_loop_t, bytes: []const u8, name: []const u8, argv: []const [
     const rt = util.create(vm.Runtime);
     rt.init(&program, loop, guest_args, stress, pooled);
     rt.gc_trace = trace;
+    env_len = env_buf.len;
+    if (uv.uv_os_getenv("UVSTACK_JIT", &env_buf, &env_len) == 0 and env_len > 0) rt.jit = env_buf[0] -| '0';
     rt.program_name = name;
     if (mode == .codec) return codec(rt, &store, guest_args);
 

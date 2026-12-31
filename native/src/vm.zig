@@ -10,6 +10,7 @@ const verify = @import("verify.zig");
 const value = @import("value.zig");
 const map = @import("map.zig");
 const lower = @import("lower.zig");
+const jit = @import("jit.zig");
 const wire = @import("wire.zig");
 const json = @import("json.zig");
 const corelib = @import("corelib.zig");
@@ -326,6 +327,8 @@ pub const Runtime = struct {
     handles_new: usize = 0,
     handle_threshold: usize = handle_step,
     gc_stress: bool = false,
+    /// 1 or 2: make machine code, in one of the two ways of jit.zig.
+    jit: u8 = 0,
     gc_trace: bool = false,
     /// The large objects the last collection left to sweep: the marked ones survive.
     sweeping: util.Vec(*Obj) = .{},
@@ -1158,6 +1161,18 @@ pub const Runtime = struct {
                 s = st.s.ptr + frame.sbase;
                 r = st.r.ptr + frame.rbase;
                 ip = callee.ins.ptr;
+                if (callee.native) |native| {
+                    const out = native.entry(s, r, fuel);
+                    if (out.pc == jit.done) {
+                        _ = st.frames.pop();
+                        frame = st.top();
+                        s = st.s.ptr + frame.sbase;
+                        r = st.r.ptr + frame.rbase;
+                        ip = frame.code.ins.ptr + frame.pc;
+                        s[ip[0].b].int = @bitCast(out.value);
+                        ip += 2;
+                    } else ip += out.pc;
+                }
                 continue :sw ip[0].op;
             },
             inline .ret, .retr, .reti => |op| {
@@ -1383,10 +1398,19 @@ pub const Runtime = struct {
         const y = b.blob();
         return x.len == y.len and std.mem.eql(u8, x, y);
     }
+    fn prepare(rt: *Runtime, code: *lower.Code) void {
+        @branchHint(.cold);
+        lower.lower(rt.prog, rt.codes, code);
+        if (rt.jit == 0) return;
+        for (code.ins) |ins| if (ins.op == .call and rt.codes[ins.a].ins.len == 0) rt.prepare(&rt.codes[ins.a]);
+        const from = uv.uv_hrtime();
+        code.native = jit.compile(rt.codes, code, rt.jit == 2);
+        if (rt.gc_trace) std.debug.print("jit: {s} {d} instructions {s} {d} ns\n", .{ code.func.name, code.ins.len, if (code.native != null) "compiled" else "left", uv.uv_hrtime() - from });
+    }
     /// The register code of a function, made when it first runs.
     inline fn codeOf(rt: *Runtime, index: usize) *const lower.Code {
         const code = &rt.codes[index];
-        if (code.ins.len == 0) lower.lower(rt.prog, rt.codes, code);
+        if (code.ins.len == 0) rt.prepare(code);
         return code;
     }
 
