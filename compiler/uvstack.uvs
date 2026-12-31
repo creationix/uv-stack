@@ -2438,13 +2438,6 @@ fn bytes_type() -> Int { 5 }
 
 fn problem(pos: Pos, message: String) -> CompileError { CompileError(message = message, pos = pos) }
 
-/// Every number from `n - 1` down to 0.
-fn down_from(n: Int) -> List<Int> {
-  let numbers = Map<Int, Int>.new()
-  for i in n { numbers.set(i, n - 1 - i) }
-  numbers.values()
-}
-
 fn part_at(parts: List<Int>, i: Int) -> Int {
   match parts.get(i) {
     Some(part) => part
@@ -2727,8 +2720,8 @@ fn spill(g: Gen, keep: Int) -> List<(Int, Int)> {
   let all = Map<Int, (Int, Int)>.new()
   for ty in types { all.set(all.len(), (new_slot(g, ty), ty)) }
   let saved = all.values()
-  for i in down_from(saved.len()) {
-    match saved.get(i) {
+  for k in saved.len() {
+    match saved.get(saved.len() - 1 - k) {
       Some((slot, _)) => store(g, slot)
       None => {}
     }
@@ -2830,8 +2823,8 @@ fn bind(g: Gen, name: String, ty: Int, mutable: Bool, pos: Pos) -> Result<Int, C
 }
 
 fn lookup(g: Gen, name: String) -> Option<Local> {
-  for depth in down_from(g.scopes.len()) {
-    let found = scope_at(g, depth).names.get(name)
+  for k in g.scopes.len() {
+    let found = scope_at(g, g.scopes.len() - 1 - k).names.get(name)
     if found != None { return found }
   }
   None
@@ -2858,8 +2851,8 @@ fn handler(g: Gen) -> Int {
 
 /// The landing pad for a trap outside the scopes from `depth` up.
 fn handler_below(g: Gen, depth: Int) -> Int {
-  for i in down_from(depth) {
-    let defers = scope_at(g, i).defers
+  for k in depth {
+    let defers = scope_at(g, depth - 1 - k).defers
     match defers.get(defers.len() - 1) {
       Some(deferred) => return deferred.pad
       None => {}
@@ -2907,10 +2900,12 @@ fn pad_before(g: Gen, depth: Int, k: Int) -> Int {
 /// leaves those scopes comes after, under `handler_below(g, depth)`.
 fn run_defers(g: Gen, depth: Int) -> Unit {
   if is_dead(g) { return }
-  for i in down_from(g.scopes.len()) {
-    if i < depth { return }
+  let top = g.scopes.len() - 1
+  for above in top + 1 - depth {
+    let i = top - above
     let defers = scope_at(g, i).defers
-    for k in down_from(defers.len()) {
+    for after in defers.len() {
+      let k = defers.len() - 1 - after
       match defers.get(k) {
         Some(deferred) => {
           // Until it is called a trap goes to its own pad, and from then on to the rest.
@@ -2939,7 +2934,8 @@ fn end_defers(g: Gen) -> Unit {
   jump(g, after)
   set_dead(g, false)
   g.stack.set((), [])
-  for k in down_from(defers.len()) {
+  for after in defers.len() {
+    let k = defers.len() - 1 - after
     match defers.get(k) {
       Some(deferred) => {
         g.labels.set(deferred.pad, Label(refs = 0, at = g.code.len(), stack = None, back = false))
@@ -3028,7 +3024,7 @@ fn gen_item(g: Gen, e: Expr, last: Bool, exp: Int, rest: List<Expr>) -> Result<I
       if is_dead(g) { return Ok(none()) }
       let slots = Map<Int, Int>.new()
       for param in target.params { slots.set(slots.len(), new_slot(g, param)) }
-      for i in down_from(slots.len()) { store(g, number_at(slots, i)) }
+      for k in slots.len() { store(g, number_at(slots, slots.len() - 1 - k)) }
       let defers = top_scope(g).defers
       defers.set(defers.len(), Deferred(target = target, slots = slots.values(), pad = new_label(g, false)))
     }
@@ -3323,7 +3319,7 @@ fn decimal(number: String) -> String {
   if digits.len() == 0 { return "0" }
   let parts = Map<Int, String>.new()
   if negative { parts.set(0, "-") }
-  for i in down_from(digits.len()) { parts.set(parts.len(), number_at(digits, i).to_string()) }
+  for k in digits.len() { parts.set(parts.len(), number_at(digits, digits.len() - 1 - k).to_string()) }
   String.join(parts.values(), "")
 }
 
@@ -3881,7 +3877,8 @@ fn gen_fields(g: Gen, patterns: List<Pattern>, types: List<Int>, miss: Int) -> R
   // Clear the stack first, so that a pattern that fails can jump to `miss` with nothing left
   // behind: names are bound directly, and what can fail goes through a slot.
   let waiting = Map<Int, Int>.new()
-  for i in down_from(types.len()) {
+  for k in types.len() {
+    let i = types.len() - 1 - k
     match patterns.get(i) {
       Some(p) => match p.test {
         Anything => drop(g)
@@ -5148,8 +5145,11 @@ fn share_slots(function: Function) -> Function {
     if slot < function.params || named.contains(slot) {
       let mut to = sharing.len()
       if slot >= function.params {
-        for i in down_from(sharing.len()) {
-          if number_at(types, i) == ty && fits_with(clashes, slot * width, list_at(sharing, i)) { to = i }
+        for i in sharing.len() {
+          if number_at(types, i) == ty && fits_with(clashes, slot * width, list_at(sharing, i)) {
+            to = i
+            break
+          }
         }
       }
       types.set(to, ty)
