@@ -8,6 +8,7 @@ const module = @import("module.zig");
 const cat = @import("catalog.zig");
 const verify = @import("verify.zig");
 const value = @import("value.zig");
+const lower = @import("lower.zig");
 const wire = @import("wire.zig");
 const json = @import("json.zig");
 const corelib = @import("corelib.zig");
@@ -16,13 +17,15 @@ const host = @import("host.zig");
 const Ty = types.Ty;
 const Value = value.Value;
 const Obj = value.Obj;
+const Ins = lower.Ins;
 const K = cat.K;
 
 pub const Trap = error{Trap};
 
-const quantum = 10_000; // guest instructions per dispatch
+const quantum = 10_000; // fuel per dispatch: about as many guest instructions
+const call_cost = 8;
 const turn_dispatches = 256; // task dispatches per loop iteration
-const validation_fuel = 5_000_000; // instructions per refinement validation
+const validation_fuel = 5_000_000; // fuel per refinement validation
 const call_depth = 10_000;
 /// Collect after allocating three times what the last collection found in use:
 /// at least `gc_step`, and at most `gc_extra` more than was in use, so that a
@@ -112,16 +115,20 @@ pub const Wait = struct { task: *Task, arms: []Arm };
 
 // -------------------------------------------------------------------- tasks
 
-fn truth(b: bool) Value {
-    return .{ .int = @intFromBool(b) };
-}
-
 pub const Frame = struct {
-    func: *const verify.Function,
+    code: *const lower.Code,
     pc: u32 = 0,
-    /// This frame's first scalar local and first reference local.
+    /// This frame's first scalar slot and first reference slot.
     sbase: usize,
     rbase: usize,
+
+    inline fn at(frame: *const Frame, ip: [*]const Ins) u32 {
+        return @intCast(ip - frame.code.ins.ptr);
+    }
+    /// The place in the body of what the frame is doing, for cleanup ranges.
+    fn place(frame: *const Frame) u32 {
+        return frame.code.places[frame.pc].at;
+    }
 };
 
 /// A guest call stack: one array of scalars and one of references. Each
@@ -168,35 +175,50 @@ pub const Stack = struct {
         st.resize(func.stack_s, func.stack_r);
         st.frames.list.ensureTotalCapacityPrecise(util.gpa, func.depth) catch util.oom();
     }
-    /// Enter `func`, whose arguments are on top of the two stacks.
-    fn enter(st: *Stack, func: *const verify.Function) void {
-        const sbase = st.sp - func.scalar_params;
-        const rbase = st.rp - func.ref_params;
-        const s_operands = sbase + func.scalar_locals;
-        const r_operands = rbase + func.ref_locals;
-        st.ensure(s_operands + func.max_s, r_operands + func.max_r);
-        @memset(st.s[st.sp..s_operands], Value.unit);
-        @memset(st.r[st.rp..r_operands], Value.nil);
-        st.sp = s_operands;
-        st.rp = r_operands;
-        st.frames.push(.{ .func = func, .sbase = sbase, .rbase = rbase });
+    /// Enter `code`, whose arguments are its first slots, at the two bases.
+    inline fn enter(st: *Stack, code: *const lower.Code, sbase: usize, rbase: usize) void {
+        if (sbase + code.scalars > st.s.len or rbase + code.refs > st.r.len) {
+            // What is there to move ends with the arguments.
+            st.sp = sbase + code.func.scalar_params;
+            st.rp = rbase + code.func.ref_params;
+            st.ensure(sbase + code.scalars, rbase + code.refs);
+        }
+        st.frames.push(.{ .code = code, .sbase = sbase, .rbase = rbase });
     }
-    fn init(func: *const verify.Function, scalars: []const Value, refs: []const Value) Stack {
+    inline fn top(st: *Stack) *Frame {
+        const frames = st.frames.slice();
+        return &frames.ptr[frames.len - 1];
+    }
+    /// Say that the innermost frame has nothing but its locals.
+    fn settle(st: *Stack, frame: *const Frame) void {
+        st.sp = frame.sbase + frame.code.func.scalar_locals;
+        st.rp = frame.rbase + frame.code.func.ref_locals;
+    }
+    /// The task's slice ends with the innermost frame about to run `ip`.
+    fn leave(st: *Stack, frame: *Frame, ip: [*]const Ins) Status {
+        frame.pc = frame.at(ip);
+        st.settle(frame);
+        const depth = frame.code.func.depths[frame.code.place(frame.pc, false)];
+        st.sp += depth.s;
+        st.rp += depth.r;
+        return .yield;
+    }
+    fn init(code: *const lower.Code, scalars: []const Value, refs: []const Value) Stack {
         var st: Stack = .{};
-        st.reserve(func);
+        st.reserve(code.func);
         @memcpy(st.s[0..scalars.len], scalars);
         @memcpy(st.r[0..refs.len], refs);
-        st.sp = scalars.len;
-        st.rp = refs.len;
-        st.enter(func);
+        st.enter(code, 0, 0);
+        st.settle(st.top());
         return st;
     }
     /// Like `init`, with the arguments in declaration order.
-    fn initOrdered(func: *const verify.Function, args: []const Value) Stack {
+    fn initOrdered(code: *const lower.Code, args: []const Value) Stack {
         var st: Stack = .{};
-        st.reserve(func);
-        for (func.params, args) |t, v| st.push(v, t.isRef());
-        st.enter(func);
+        st.reserve(code.func);
+        for (code.func.params, args) |t, v| st.push(v, t.isRef());
+        st.enter(code, 0, 0);
+        st.settle(st.top());
         return st;
     }
     fn deinit(st: *Stack) void {
@@ -216,45 +238,10 @@ pub const Stack = struct {
     }
 };
 
-/// Pop `dst.len` values, last on top, each from the stack its mask bit names.
-fn gather(dst: []Value, mask: u64, sp: *[*]Value, rp: *[*]Value) void {
-    var i = dst.len;
-    while (i > 0) {
-        i -= 1;
-        if (value.refAt(mask, i)) {
-            rp.* -= 1;
-            dst[i] = rp.*[0];
-        } else {
-            sp.* -= 1;
-            dst[i] = sp.*[0];
-        }
-    }
-}
-/// Push `src` in order, each value onto the stack its mask bit names.
-fn spread(src: []const Value, mask: u64, sp: *[*]Value, rp: *[*]Value) void {
-    for (src, 0..) |v, i| {
-        if (value.refAt(mask, i)) {
-            rp.*[0] = v;
-            rp.* += 1;
-        } else {
-            sp.*[0] = v;
-            sp.* += 1;
-        }
-    }
-}
-/// Pop the arguments of a call in declaration order.
-fn gatherArgs(dst: []Value, params: []const *const Ty, sp: *[*]Value, rp: *[*]Value) void {
-    var i = dst.len;
-    while (i > 0) {
-        i -= 1;
-        if (params[i].isRef()) {
-            rp.* -= 1;
-            dst[i] = rp.*[0];
-        } else {
-            sp.* -= 1;
-            dst[i] = sp.*[0];
-        }
-    }
+/// Fill `dst` from the slots that an instruction lists.
+inline fn gather(dst: []Value, slots: []const u32, s: [*]const Value, r: [*]const Value) void {
+    @setRuntimeSafety(false);
+    for (dst, slots[0..dst.len]) |*v, slot| v.* = if (slot & lower.ref_bit != 0) r[slot & ~lower.ref_bit] else s[slot];
 }
 
 const Failure = struct { trap: TrapInfo, seq: u64, observed: bool = false };
@@ -295,7 +282,8 @@ pub const Runtime = struct {
     loop: *uv.uv_loop_t,
     args: []const []const u8,
     heap: value.Heap = .{},
-    consts: [][]Value = &.{},
+    /// Each function as it runs, and its constants.
+    codes: []lower.Code = &.{},
     idle: uv.uv_idle_t = undefined,
     quiet: uv.uv_timer_t = undefined,
     scheduled: bool = false,
@@ -353,16 +341,17 @@ pub const Runtime = struct {
         rt.quiet.data = rt;
         uv.uv_unref(@ptrCast(&rt.quiet)); // never keeps the loop alive by itself
         // Constants are materialized once; string and byte constants stay pinned.
-        rt.consts = util.alloc([]Value, prog.functions.len);
-        for (prog.functions, rt.consts) |f, *slots| {
-            slots.* = util.alloc(Value, f.consts.len);
-            for (f.consts, slots.*) |c, *slot| switch (c) {
+        rt.codes = util.alloc(lower.Code, prog.functions.len);
+        for (prog.functions, rt.codes) |*f, *code| {
+            const consts = util.alloc(Value, f.consts.len);
+            for (f.consts, consts) |c, *slot| switch (c) {
                 .int => |n| slot.* = .{ .int = n },
                 .string, .bytes => |data| {
                     slot.* = rt.heap.bytes(data);
                     rt.heap.pin(slot.obj);
                 },
             };
+            code.* = .{ .func = f, .consts = consts, .scalars = f.scalar_locals + f.max_s, .refs = f.ref_locals + f.max_r };
         }
     }
 
@@ -444,7 +433,7 @@ pub const Runtime = struct {
         task.* = .{ .src = .{ .role = .task, .one_shot = true }, .result_ref = func.result.isRef() };
         task.src.kinds = &task.queues; // Done, Error
         rt.heap.track(&task.src.obj, @sizeOf(Task));
-        task.stack = Stack.init(func, scalars, refs);
+        task.stack = Stack.init(rt.codeOf(fi), scalars, refs);
         task.next = rt.tasks;
         if (rt.tasks) |head| head.prev = task;
         rt.tasks = task;
@@ -584,16 +573,13 @@ pub const Runtime = struct {
     }
     /// Continue unwinding from where the innermost frame stopped: its pc is
     /// the instruction that trapped, RESUME, the wait a parked task is at, or
-    /// the next instruction of a preempted one. A caller is stopped at its call.
+    /// the next instruction of a preempted one, and a caller's its call.
     fn unwindFrames(rt: *Runtime, st: *Stack) bool {
-        var innermost = true;
-        while (st.frames.len() > 0) : (innermost = false) {
-            const frame = &st.frames.slice()[st.frames.len() - 1];
-            const at = if (innermost) frame.pc else frame.pc - 1;
-            if (verify.handlerAt(frame.func.cleanups, at)) |handler| {
-                frame.pc = handler;
-                st.sp = frame.sbase + frame.func.scalar_locals;
-                st.rp = frame.rbase + frame.func.ref_locals;
+        while (st.frames.len() > 0) {
+            const frame = st.top();
+            if (verify.cleanupAt(frame.code.func.cleanups, frame.place())) |i| {
+                frame.pc = frame.code.handlers[i];
+                st.settle(frame);
                 return true;
             }
             st.sp = frame.sbase;
@@ -611,10 +597,7 @@ pub const Runtime = struct {
     fn masked(st: *Stack) bool {
         if (st.unwinding != null) return true;
         const frames = st.frames.slice();
-        for (frames, 0..) |f, i| {
-            const at = if (i == frames.len - 1) f.pc else f.pc - 1;
-            if (verify.inRange(f.func.masked, at)) return true;
-        }
+        for (frames) |*f| if (verify.inRange(f.code.func.masked, f.place())) return true;
         return false;
     }
 
@@ -769,7 +752,7 @@ pub const Runtime = struct {
     /// Run a non-suspending function to completion (deferred calls, validators).
     /// `args` are in declaration order.
     pub fn callSync(rt: *Runtime, fi: u32, args: []const Value, fuel: u64) Trap!Value {
-        var stack = Stack.initOrdered(&rt.prog.functions[fi], args);
+        var stack = Stack.initOrdered(rt.codeOf(fi), args);
         const status = rt.exec(&stack, null, fuel) catch |e| {
             const info = rt.cur;
             rt.unwind(&stack);
@@ -792,19 +775,6 @@ pub const Runtime = struct {
         return (try rt.callSync(ty.validator, &.{s}, validation_fuel)).boolean;
     }
 
-    fn constsOf(rt: *const Runtime, func: *const verify.Function) [*]const Value {
-        const index = (@intFromPtr(func) - @intFromPtr(rt.prog.functions.ptr)) / @sizeOf(verify.Function);
-        return rt.consts[index].ptr;
-    }
-
-    /// The interpreter loop. The verifier has already proved operand types,
-    /// stack depths and branch targets, so no handler inspects a value to
-    /// find out what it is. The innermost frame's state is kept in locals
-    /// (`pc`, the two stack pointers, the two local bases, `code`) and written
-    /// back only when control leaves the frame.
-    ///
-    /// `sp` and `sl` are the scalar stack and this frame's scalar locals;
-    /// `rp` and `rl` are the same for references.
     fn exec(rt: *Runtime, st: *Stack, running: ?*Task, limit: u64) Trap!Status {
         var fuel = limit;
         // Only a task's slice may be cut short: a validator's fuel is its limit.
@@ -823,426 +793,483 @@ pub const Runtime = struct {
         }
     }
 
+    /// The interpreter loop, over the register code that `lower` makes of a
+    /// function. The verifier has already proved types, stack depths and
+    /// branch targets, so no handler inspects a value to find out what it is.
+    ///
+    /// `s` and `r` are the scalar and reference slots of the innermost frame,
+    /// and `ip` its next instruction: they are written back only when control
+    /// leaves the frame. Fuel is spent by loops and calls, so there, and at a
+    /// wait, is where a task can be interrupted.
     fn run(rt: *Runtime, st: *Stack, running: ?*Task, fuel: *u64) Trap!Status {
-        const prog = rt.prog;
-        const tys = prog.tys;
+        @setRuntimeSafety(false);
+        const heap = &rt.heap;
+        const tys = rt.prog.tys;
 
-        var frame: *Frame = &st.frames.slice()[st.frames.len() - 1];
-        var code: [*]const module.Instr = frame.func.code.ptr;
-        var consts = rt.constsOf(frame.func);
-        var sl: [*]Value = st.s.ptr + frame.sbase;
-        var rl: [*]Value = st.r.ptr + frame.rbase;
-        var sp: [*]Value = st.s.ptr + st.sp; // one past the top scalar
-        var rp: [*]Value = st.r.ptr + st.rp; // one past the top reference
-        var pc: u32 = frame.pc;
+        var frame = st.top();
+        var s: [*]Value = st.s.ptr + frame.sbase;
+        var r: [*]Value = st.r.ptr + frame.rbase;
+        var ip: [*]const Ins = frame.code.ins.ptr + frame.pc;
         // A trap leaves the innermost frame at the instruction that raised it.
-        errdefer frame.pc = pc - 1;
+        errdefer frame.pc = frame.at(ip);
 
-        while (fuel.* > 0) : (fuel.* -= 1) {
-            const ins = code[pc];
-            pc += 1;
-            switch (ins.op) {
-                // ---- constants
-                .unit => {
-                    sp[0] = .unit;
-                    sp += 1;
-                },
-                .boolean => {
-                    sp[0] = .{ .int = ins.a };
-                    sp += 1;
-                },
-                .byte => {
-                    sp[0] = .{ .int = ins.a };
-                    sp += 1;
-                },
-                .int => {
-                    sp[0] = consts[ins.a];
-                    sp += 1;
-                },
-                .string, .bytes => {
-                    rp[0] = consts[ins.a];
-                    rp += 1;
-                },
+        sw: switch (ip[0].op) {
+            .ext => unreachable,
+            .mov => {
+                s[ip[0].a] = s[ip[0].b];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .movr => {
+                r[ip[0].a] = r[ip[0].b];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .loadi => {
+                s[ip[0].a] = .{ .int = ip[0].int() };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .loadr => {
+                r[ip[0].a] = frame.code.consts[ip[0].b];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- the scalar stack
-                .get => {
-                    sp[0] = sl[ins.a];
-                    sp += 1;
-                },
-                .set => {
-                    sp -= 1;
-                    sl[ins.a] = sp[0];
-                },
-                .drop => sp -= 1,
-                .dup => {
-                    sp[0] = (sp - 1)[0];
-                    sp += 1;
-                },
-                .swap => std.mem.swap(Value, &(sp - 1)[0], &(sp - 2)[0]),
+            // ---- Int arithmetic and Bool negation
+            .add => {
+                const x = @addWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
+                if (x[1] != 0) return rt.overflow();
+                s[ip[0].a].int = x[0];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .addi => {
+                const x = @addWithOverflow(s[ip[0].b].int, Ins.small(ip[0].c));
+                if (x[1] != 0) return rt.overflow();
+                s[ip[0].a].int = x[0];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .sub => {
+                const x = @subWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
+                if (x[1] != 0) return rt.overflow();
+                s[ip[0].a].int = x[0];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .mul => {
+                const x = @mulWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
+                if (x[1] != 0) return rt.overflow();
+                s[ip[0].a].int = x[0];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .div => {
+                const a = s[ip[0].b].int;
+                const b = s[ip[0].c].int;
+                if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
+                if (b == -1 and a == std.math.minInt(i64)) return rt.overflow();
+                s[ip[0].a].int = @divTrunc(a, b);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .rem => {
+                const a = s[ip[0].b].int;
+                const b = s[ip[0].c].int;
+                if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
+                s[ip[0].a].int = if (b == -1) 0 else @rem(a, b);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .lowb => {
+                s[ip[0].a].int = s[ip[0].b].int & 0xff;
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .not => {
+                s[ip[0].a].int = s[ip[0].b].int ^ 1;
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- the reference stack
-                .getr => {
-                    rp[0] = rl[ins.a];
-                    rp += 1;
-                },
-                .setr => {
-                    rp -= 1;
-                    rl[ins.a] = rp[0];
-                },
-                .dropr => rp -= 1,
-                .dupr => {
-                    rp[0] = (rp - 1)[0];
-                    rp += 1;
-                },
-                .swapr => std.mem.swap(Value, &(rp - 1)[0], &(rp - 2)[0]),
+            // ---- comparison
+            .lt => {
+                s[ip[0].a] = Value.of(s[ip[0].b].int < s[ip[0].c].int);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .le => {
+                s[ip[0].a] = Value.of(s[ip[0].b].int <= s[ip[0].c].int);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .eq => {
+                s[ip[0].a] = Value.of(s[ip[0].b].int == s[ip[0].c].int);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .eqs => {
+                s[ip[0].a] = Value.of(sameBytes(r[ip[0].b], r[ip[0].c]));
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- fused forms: each does what the sequence in its comment does
-                .tee => sl[ins.a] = (sp - 1)[0], // SET a; GET a
-                .teer => rl[ins.a] = (rp - 1)[0], // SETR a; GETR a
-                .iaddi => { // INT k; IADD
-                    const r = @addWithOverflow((sp - 1)[0].int, consts[ins.a].int);
-                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0].int = r[0];
-                },
-                .inc => { // GET a; INT k; IADD; SET a
-                    const r = @addWithOverflow(sl[ins.a].int, consts[ins.b].int);
-                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    sl[ins.a].int = r[0];
-                },
-                .jilt => { // ILT; JTRUE
-                    sp -= 2;
-                    if (sp[0].int < sp[1].int) pc = ins.a;
-                },
-                .jigt => {
-                    sp -= 2;
-                    if (sp[0].int > sp[1].int) pc = ins.a;
-                },
-                .jile => {
-                    sp -= 2;
-                    if (sp[0].int <= sp[1].int) pc = ins.a;
-                },
-                .jige => {
-                    sp -= 2;
-                    if (sp[0].int >= sp[1].int) pc = ins.a;
-                },
-                .jieq => {
-                    sp -= 2;
-                    if (sp[0].int == sp[1].int) pc = ins.a;
-                },
-                .jine => {
-                    sp -= 2;
-                    if (sp[0].int != sp[1].int) pc = ins.a;
-                },
+            // ---- control
+            .jmp => {
+                ip = frame.code.ins.ptr + ip[0].a;
+                continue :sw ip[0].op;
+            },
+            .loop => {
+                const cost = ip[0].b;
+                ip = frame.code.ins.ptr + ip[0].a;
+                if (fuel.* <= cost) return st.leave(frame, ip);
+                fuel.* -= cost;
+                continue :sw ip[0].op;
+            },
+            inline .jlt, .jle, .jeq, .jne => |op| {
+                const a = s[ip[0].a].int;
+                const b = s[ip[0].b].int;
+                ip = if (switch (op) {
+                    .jlt => a < b,
+                    .jle => a <= b,
+                    .jeq => a == b,
+                    else => a != b,
+                }) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            inline .jlti, .jlei, .jgti, .jgei, .jeqi, .jnei => |op| {
+                const a = s[ip[0].a].int;
+                const b = Ins.small(ip[0].b);
+                ip = if (switch (op) {
+                    .jlti => a < b,
+                    .jlei => a <= b,
+                    .jgti => a > b,
+                    .jgei => a >= b,
+                    .jeqi => a == b,
+                    else => a != b,
+                }) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            inline .jeqs, .jnes => |op| {
+                ip = if (sameBytes(r[ip[0].a], r[ip[0].b]) == (op == .jeqs)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            inline .jeqk, .jnek => |op| {
+                ip = if (sameBytes(r[ip[0].a], frame.code.consts[ip[0].b]) == (op == .jeqk)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            .jgelen => {
+                ip = if (s[ip[0].a].int >= r[ip[0].b].array().len) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            inline .jempty, .jfull => |op| {
+                ip = if ((r[ip[0].a].blob().len == 0) == (op == .jempty)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
+            .@"switch" => {
+                ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + r[ip[0].a].variant().tag];
+                continue :sw ip[0].op;
+            },
+            .part => {
+                s[ip[0].a] = r[ip[0].b].variant().fields()[ip[0].c];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .partr => {
+                r[ip[0].a] = r[ip[0].b].variant().fields()[ip[0].c];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- Int arithmetic and Bool negation
-                .iadd => {
-                    sp -= 1;
-                    const r = @addWithOverflow((sp - 1)[0].int, sp[0].int);
-                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0].int = r[0];
-                },
-                .isub => {
-                    sp -= 1;
-                    const r = @subWithOverflow((sp - 1)[0].int, sp[0].int);
-                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0].int = r[0];
-                },
-                .imul => {
-                    sp -= 1;
-                    const r = @mulWithOverflow((sp - 1)[0].int, sp[0].int);
-                    if (r[1] != 0) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0].int = r[0];
-                },
-                .idiv => {
-                    sp -= 1;
-                    const a = (sp - 1)[0].int;
-                    const b = sp[0].int;
-                    if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
-                    if (b == -1 and a == std.math.minInt(i64)) return rt.trap("Overflow", "integer overflow", .{});
-                    (sp - 1)[0].int = @divTrunc(a, b);
-                },
-                .irem => {
-                    sp -= 1;
-                    const a = (sp - 1)[0].int;
-                    const b = sp[0].int;
-                    if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
-                    (sp - 1)[0].int = if (b == -1) 0 else @rem(a, b);
-                },
-                .not => (sp - 1)[0] = truth(!(sp - 1)[0].boolean),
+            // ---- aggregates
+            .record => {
+                const mask = tys[ip[0].b].mask;
+                const args = frame.code.args[ip[0].c..];
+                const made = heap.newArray(args[0], mask);
+                gather(made.items(), args[1..], s, r);
+                r[ip[0].a] = .{ .obj = &made.obj };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .case => {
+                const args = frame.code.args[ip[0].c..];
+                const tag = args[args[0] + 1];
+                const made = heap.newVariant(tag, args[0]);
+                made.mask = tys[ip[0].b].cases[tag].mask;
+                gather(made.fields(), args[1..], s, r);
+                r[ip[0].a] = .{ .obj = &made.obj };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .empty => {
+                r[ip[0].a] = heap.variant(ip[0].c, &.{}, 0);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .field => {
+                s[ip[0].a] = r[ip[0].b].array()[ip[0].c];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .fieldr => {
+                r[ip[0].a] = r[ip[0].b].array()[ip[0].c];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .list_len => {
+                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].array().len) };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .list_at => {
+                const items = r[ip[0].b].array();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                s[ip[0].a] = items[i];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .list_atr => {
+                const items = r[ip[0].b].array();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                r[ip[0].a] = items[i];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .list_new => {
+                const args = frame.code.args[ip[0].c..];
+                const made = heap.newArray(args[0], if (ip[0].b != 0) ~@as(u64, 0) else 0);
+                gather(made.items(), args[1..], s, r);
+                r[ip[0].a] = .{ .obj = &made.obj };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- ordered comparison
-                .ilt => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].int < sp[0].int);
-                },
-                .igt => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].int > sp[0].int);
-                },
-                .ile => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].int <= sp[0].int);
-                },
-                .ige => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].int >= sp[0].int);
-                },
-                .blt => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].byte < sp[0].byte);
-                },
-                .bgt => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].byte > sp[0].byte);
-                },
-                .ble => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].byte <= sp[0].byte);
-                },
-                .bge => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].byte >= sp[0].byte);
-                },
+            // ---- refinements and codecs
+            .refine => {
+                const x = r[ip[0].b]; // stays in its slot while the validator runs
+                r[ip[0].a] = if (try rt.validate(tys[ip[0].c], x)) heap.some(x, true) else heap.none();
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .encode, .encode_json => |op| {
+                const x = if (ip[0].d == 1) s[ip[0].b] else r[ip[0].b];
+                const t = tys[ip[0].c];
+                r[ip[0].a] = if (op == .encode) try wire.encode(rt, t, x) else try json.encode(rt, t, x);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .decode, .decode_json => |op| {
+                const data = r[ip[0].b].blob();
+                const t = tys[ip[0].c];
+                r[ip[0].a] = if (op == .decode) try wire.decode(rt, t, data) else try json.decode(rt, t, data);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
-                // ---- equality
-                .eq_int => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].int == sp[0].int);
-                },
-                .eq_bool => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].boolean == sp[0].boolean);
-                },
-                .eq_byte => {
-                    sp -= 1;
-                    (sp - 1)[0] = truth((sp - 1)[0].byte == sp[0].byte);
-                },
-                .eq_bytes => {
-                    rp -= 2;
-                    sp[0] = truth(std.mem.eql(u8, rp[0].blob(), rp[1].blob()));
-                    sp += 1;
-                },
+            // ---- calls, tasks and waits
+            .call => {
+                if (fuel.* <= call_cost) return st.leave(frame, ip);
+                fuel.* -= call_cost;
+                if (st.frames.len() >= call_depth) return rt.trap("StackOverflow", "call depth limit exceeded", .{});
+                frame.pc = frame.at(ip); // a caller stands at its call
+                const callee = rt.codeOf(ip[0].a);
+                // Its arguments are in place: they are its first locals.
+                st.enter(callee, frame.sbase + ip[0].c, frame.rbase + ip[1].a);
+                frame = st.top();
+                s = st.s.ptr + frame.sbase;
+                r = st.r.ptr + frame.rbase;
+                ip = callee.ins.ptr;
+                continue :sw ip[0].op;
+            },
+            inline .ret, .retr, .reti => |op| {
+                const result: Value = switch (op) {
+                    .ret => s[ip[0].a],
+                    .retr => r[ip[0].a],
+                    else => .{ .int = Ins.small(ip[0].a) },
+                };
+                _ = st.frames.pop();
+                if (st.frames.len() == 0) return .{ .done = result };
+                frame = st.top();
+                s = st.s.ptr + frame.sbase;
+                r = st.r.ptr + frame.rbase;
+                ip = frame.code.ins.ptr + frame.pc;
+                (if (op == .retr) r else s)[ip[0].b] = result;
+                ip += 2;
+                continue :sw ip[0].op;
+            },
+            .spawn => {
+                const callee = &rt.prog.functions[ip[0].a];
+                const task = rt.spawn(ip[0].a, (s + ip[0].c)[0..callee.scalar_params], (r + ip[1].a)[0..callee.ref_params]);
+                r[ip[0].b] = task.src.val();
+                ip += 2;
+                continue :sw ip[0].op;
+            },
+            .fail => return rt.trap("Fail", "{s}", .{r[ip[0].a].blob()}),
+            .@"resume" => {
+                frame.pc = frame.at(ip);
+                return .unwind;
+            },
+            .cancel => {
+                rt.cancel(Task.of(r[ip[0].a]));
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .native => {
+                const imp = &rt.prog.imports[ip[0].b];
+                const slots = frame.code.args[ip[0].c..];
+                var few: [8]Value = undefined;
+                const args = if (slots[0] <= few.len) few[0..slots[0]] else util.alloc(Value, slots[0]);
+                defer if (args.len > few.len) util.gpa.free(args);
+                gather(args, slots[1..], s, r);
+                const result = try corelib.call(rt, imp, args);
+                if (ip[0].d == 1) s[ip[0].a] = result;
+                if (ip[0].d == 2) r[ip[0].a] = result;
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .wait => {
+                const task = running.?;
+                const specs = frame.code.waits[ip[0].a];
+                const arms = util.alloc(Arm, specs.len);
+                errdefer util.gpa.free(arms);
+                // Validate every arm before touching any queue or registration.
+                for (specs, 0..) |spec, i| {
+                    const src = Source.of(r[spec.local]);
+                    if (src.disposed) return rt.trap("ClosedSource", "wait on a disposed source", .{});
+                    const q = &src.kinds[spec.kind];
+                    for (arms[0..i]) |prev| if (prev.q == q) return rt.trap("DuplicateArm", "two arms name the same source and kind", .{});
+                    if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
+                    arms[i] = .{ .q = q, .target = spec.target };
+                }
+                st.settle(frame);
+                frame.pc = frame.at(ip); // parked at the wait itself, for unwinding
+                return rt.waitOn(st, task, arms);
+            },
+            .await => {
+                // Submit a UV operation and wait for whichever event its request publishes.
+                const task = running.?;
+                const imp = &rt.prog.imports[ip[0].a];
+                const slots = frame.code.args[ip[0].c..];
+                var few: [8]Value = undefined;
+                const args = if (slots[0] <= few.len) few[0..slots[0]] else util.alloc(Value, slots[0]);
+                defer if (args.len > few.len) util.gpa.free(args);
+                gather(args, slots[1..], s, r);
+                const src = Source.of(try corelib.call(rt, imp, args));
+                const targets = frame.code.targets[ip[0].b..][0..src.kinds.len];
+                const arms = util.alloc(Arm, targets.len);
+                errdefer util.gpa.free(arms);
+                for (targets, arms, src.kinds) |target, *arm, *q| {
+                    if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
+                    arm.* = .{ .q = q, .target = target };
+                }
+                st.settle(frame);
+                task.awaiting = src; // no local holds the request, so the task keeps it alive
+                frame.pc = frame.at(ip); // parked at the wait itself, for unwinding
+                return rt.waitOn(st, task, arms);
+            },
 
-                // ---- control
-                .jmp => pc = ins.a,
-                .jtrue => {
-                    sp -= 1;
-                    if (sp[0].boolean) pc = ins.a;
-                },
-                .jfalse => {
-                    sp -= 1;
-                    if (!sp[0].boolean) pc = ins.a;
-                },
-                .@"switch" => {
-                    // Replace the value with its case's fields and branch on the case.
-                    rp -= 1;
-                    const v = rp[0].variant();
-                    spread(v.fields(), v.mask, &sp, &rp);
-                    pc = frame.func.tables[ins.b][v.tag];
-                },
-
-                // ---- aggregates
-                .record => {
-                    const t = tys[ins.a];
-                    const made = rt.heap.newArray(t.items.len, t.mask);
-                    gather(made.items(), t.mask, &sp, &rp);
-                    rp[0] = .{ .obj = &made.obj };
-                    rp += 1;
-                },
-                .field => {
-                    rp -= 1;
-                    sp[0] = rp[0].array()[ins.b];
-                    sp += 1;
-                },
-                .fieldr => {
-                    const item = (rp - 1)[0].array()[ins.b];
-                    (rp - 1)[0] = item;
-                },
-                .case => {
-                    const c = &tys[ins.a].cases[ins.b];
-                    const made = rt.heap.newVariant(ins.b, c.fields.len);
-                    if (c.fields.len > 0) {
-                        gather(made.fields(), c.mask, &sp, &rp);
-                        made.mask = c.mask;
-                    }
-                    rp[0] = .{ .obj = &made.obj };
-                    rp += 1;
-                },
-                .list_len => {
-                    rp -= 1;
-                    sp[0] = .{ .int = @intCast(rp[0].array().len) };
-                    sp += 1;
-                },
-                .list_at => {
-                    rp -= 1;
-                    const items = rp[0].array();
-                    const index = (sp - 1)[0].int;
-                    if (index < 0 or index >= items.len) return rt.trap("IndexOutOfRange", "list index {d} is out of range for length {d}", .{ index, items.len });
-                    (sp - 1)[0] = items[@intCast(index)];
-                },
-                .list_atr => {
-                    sp -= 1;
-                    const items = (rp - 1)[0].array();
-                    const index = sp[0].int;
-                    if (index < 0 or index >= items.len) return rt.trap("IndexOutOfRange", "list index {d} is out of range for length {d}", .{ index, items.len });
-                    (rp - 1)[0] = items[@intCast(index)];
-                },
-
-                // ---- refinements and codecs
-                .refine => {
-                    const s = (rp - 1)[0]; // stays on the stack while the validator runs
-                    const refined = if (try rt.validate(tys[ins.a], s)) rt.heap.some(s, true) else rt.heap.none();
-                    (rp - 1)[0] = refined;
-                },
-                .base => {}, // a refinement is represented by its base string
-                .encode, .encode_json => {
-                    // The root is usually a reference; a scalar root moves from one stack to the other.
-                    const t = tys[ins.a];
-                    if (!t.isRef()) {
-                        sp -= 1;
-                        rp[0] = sp[0];
-                        rp += 1;
-                    }
-                    const packet = if (ins.op == .encode) try wire.encode(rt, t, (rp - 1)[0]) else try json.encode(rt, t, (rp - 1)[0]);
-                    (rp - 1)[0] = packet;
-                },
-                .decode => {
-                    const result = try wire.decode(rt, tys[ins.a], (rp - 1)[0].blob());
-                    (rp - 1)[0] = result;
-                },
-                .decode_json => {
-                    const result = try json.decode(rt, tys[ins.a], (rp - 1)[0].blob());
-                    (rp - 1)[0] = result;
-                },
-
-                // ---- calls, tasks and waits
-                .call => {
-                    if (st.frames.len() >= call_depth) return rt.trap("StackOverflow", "call depth limit exceeded", .{});
-                    frame.pc = pc;
-                    st.sp = sp - st.s.ptr;
-                    st.rp = rp - st.r.ptr;
-                    st.enter(&prog.functions[ins.a]); // may move the frame list and both value arrays
-                    frame = &st.frames.slice()[st.frames.len() - 1];
-                    code = frame.func.code.ptr;
-                    consts = rt.constsOf(frame.func);
-                    sl = st.s.ptr + frame.sbase;
-                    rl = st.r.ptr + frame.rbase;
-                    sp = st.s.ptr + st.sp;
-                    rp = st.r.ptr + st.rp;
-                    pc = 0;
-                },
-                .spawn => {
-                    const callee = &prog.functions[ins.a];
-                    sp -= callee.scalar_params;
-                    rp -= callee.ref_params;
-                    const task = rt.spawn(ins.a, sp[0..callee.scalar_params], rp[0..callee.ref_params]);
-                    rp[0] = task.src.val();
-                    rp += 1;
-                },
-                .ret, .retr, .ret_unit => {
-                    const result = switch (ins.op) {
-                        .ret => (sp - 1)[0],
-                        .retr => (rp - 1)[0],
-                        else => Value.unit,
-                    };
-                    const finished = st.frames.pop().?;
-                    st.sp = finished.sbase;
-                    st.rp = finished.rbase;
-                    if (st.frames.len() == 0) return .{ .done = result };
-                    // The result lands where the callee's arguments began.
-                    frame = &st.frames.slice()[st.frames.len() - 1];
-                    code = frame.func.code.ptr;
-                    consts = rt.constsOf(frame.func);
-                    sl = st.s.ptr + frame.sbase;
-                    rl = st.r.ptr + frame.rbase;
-                    sp = st.s.ptr + st.sp;
-                    rp = st.r.ptr + st.rp;
-                    pc = frame.pc;
-                    if (ins.op == .retr) {
-                        rp[0] = result;
-                        rp += 1;
-                    } else {
-                        sp[0] = result;
-                        sp += 1;
-                    }
-                },
-                .fail => return rt.trap("Fail", "{s}", .{(rp - 1)[0].blob()}),
-                .@"resume" => {
-                    frame.pc = pc - 1;
-                    st.sp = sp - st.s.ptr;
-                    st.rp = rp - st.r.ptr;
-                    return .unwind;
-                },
-                .cancel => {
-                    rp -= 1;
-                    rt.cancel(Task.of(rp[0]));
-                    sp[0] = .unit;
-                    sp += 1;
-                },
-                .uv, .native => {
-                    // Imports take their arguments in declaration order.
-                    const imp = &prog.imports[ins.a];
-                    var few: [8]Value = undefined;
-                    const args = if (imp.params.len <= few.len) few[0..imp.params.len] else util.alloc(Value, imp.params.len);
-                    defer if (imp.params.len > few.len) util.gpa.free(args);
-                    gatherArgs(args, imp.params, &sp, &rp);
-                    const result = try corelib.call(rt, imp, args);
-                    if (imp.result.isRef()) {
-                        rp[0] = result;
-                        rp += 1;
-                    } else {
-                        sp[0] = result;
-                        sp += 1;
-                    }
-                },
-                .wait_event => {
-                    const task = running.?;
-                    const specs = frame.func.waits[ins.a];
-                    const arms = util.alloc(Arm, specs.len);
-                    errdefer util.gpa.free(arms);
-                    // Validate every arm before touching any queue or registration.
-                    for (specs, 0..) |spec, i| {
-                        const src = Source.of(rl[spec.local]);
-                        if (src.disposed) return rt.trap("ClosedSource", "wait on a disposed source", .{});
-                        const q = &src.kinds[spec.kind];
-                        for (arms[0..i]) |prev| if (prev.q == q) return rt.trap("DuplicateArm", "two arms name the same source and kind", .{});
-                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
-                        arms[i] = .{ .q = q, .target = spec.target };
-                    }
-                    st.sp = sp - st.s.ptr;
-                    st.rp = rp - st.r.ptr;
-                    frame.pc = pc - 1; // parked at the wait itself, for unwinding
-                    return rt.waitOn(st, task, arms);
-                },
-                .await => {
-                    // Submit a UV operation and wait for whichever event its request publishes.
-                    const task = running.?;
-                    const imp = &prog.imports[ins.a];
-                    var few: [8]Value = undefined;
-                    const args = if (imp.params.len <= few.len) few[0..imp.params.len] else util.alloc(Value, imp.params.len);
-                    defer if (imp.params.len > few.len) util.gpa.free(args);
-                    gatherArgs(args, imp.params, &sp, &rp);
-                    const src = Source.of(try corelib.call(rt, imp, args));
-                    const targets = frame.func.tables[ins.b];
-                    const arms = util.alloc(Arm, targets.len);
-                    errdefer util.gpa.free(arms);
-                    for (targets, arms, src.kinds) |target, *arm, *q| {
-                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
-                        arm.* = .{ .q = q, .target = target };
-                    }
-                    st.sp = sp - st.s.ptr;
-                    st.rp = rp - st.r.ptr;
-                    task.awaiting = src; // no local holds the request, so the task keeps it alive
-                    frame.pc = pc - 1; // parked at the wait itself, for unwinding
-                    return rt.waitOn(st, task, arms);
-                },
-                _ => unreachable, // rejected by the verifier
-            }
+            // ---- the library's most frequent operations
+            .bytes_len => {
+                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].blob().len) };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .map_len => {
+                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].map().count()) };
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .map_get => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                const k = if (how.string) r[ip[0].c] else s[ip[0].c];
+                r[ip[0].a] = if (corelib.mapFind(r[ip[0].b].map(), how.string, k)) |v| heap.some(v, how.ref) else heap.none();
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .map_get_to => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                const k = if (how.string) r[ip[0].c] else s[ip[0].c];
+                if (corelib.mapFind(r[ip[0].b].map(), how.string, k)) |v| {
+                    if (how.ref) r[ip[0].a] = v else s[ip[0].a] = v;
+                    ip = frame.code.ins.ptr + ip[1].a;
+                } else ip = frame.code.ins.ptr + ip[1].b;
+                continue :sw ip[0].op;
+            },
+            .map_set => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                corelib.mapSet(heap, r[ip[0].a].map(), how.string, if (how.string) r[ip[0].b] else s[ip[0].b], if (how.ref) r[ip[0].c] else s[ip[0].c]);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .set_has => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                s[ip[0].a] = Value.of(corelib.mapFind(r[ip[0].b].map(), how.string, if (how.string) r[ip[0].c] else s[ip[0].c]) != null);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .set_add => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                corelib.setAdd(heap, r[ip[0].a].map(), how.string, if (how.string) r[ip[0].b] else s[ip[0].b]);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .bytes_get => {
+                const data = r[ip[0].b].blob();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                r[ip[0].a] = if (i < data.len) heap.some(Value.of(data[i]), false) else heap.none();
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .bytes_get_to => {
+                const data = r[ip[0].b].blob();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i < data.len) {
+                    s[ip[0].a] = Value.of(data[i]);
+                    ip = frame.code.ins.ptr + ip[1].a;
+                } else ip = frame.code.ins.ptr + ip[1].b;
+                continue :sw ip[0].op;
+            },
+            .list_get => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                const items = r[ip[0].b].array();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                r[ip[0].a] = if (i < items.len) heap.some(items[i], how.ref) else heap.none();
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .list_get_to => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                const items = r[ip[0].b].array();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i < items.len) {
+                    if (how.ref) r[ip[0].a] = items[i] else s[ip[0].a] = items[i];
+                    ip = frame.code.ins.ptr + ip[1].a;
+                } else ip = frame.code.ins.ptr + ip[1].b;
+                continue :sw ip[0].op;
+            },
         }
-        frame.pc = pc;
-        st.sp = sp - st.s.ptr;
-        st.rp = rp - st.r.ptr;
-        return .yield;
+    }
+    fn overflow(rt: *Runtime) Trap {
+        @branchHint(.cold);
+        return rt.trap("Overflow", "integer overflow", .{});
+    }
+    fn outOfRange(rt: *Runtime, index: i64, len: usize) Trap {
+        @branchHint(.cold);
+        return rt.trap("IndexOutOfRange", "list index {d} is out of range for length {d}", .{ index, len });
+    }
+    inline fn sameBytes(a: Value, b: Value) bool {
+        const x = a.blob();
+        const y = b.blob();
+        return x.len == y.len and std.mem.eql(u8, x, y);
+    }
+    /// The register code of a function, made when it first runs.
+    inline fn codeOf(rt: *Runtime, index: usize) *const lower.Code {
+        const code = &rt.codes[index];
+        if (code.ins.len == 0) lower.lower(rt.prog, code);
+        return code;
     }
 
     // ------------------------------------------------------------- GC
@@ -1635,11 +1662,9 @@ pub const Runtime = struct {
     fn traceStack(gray: *util.Vec(*Obj), st: *Stack) void {
         const frames = st.frames.slice();
         for (frames, 0..) |fr, k| {
-            const f = fr.func;
+            const f = fr.code.func;
             const caller = k + 1 < frames.len;
-            // A caller stands at its call; the innermost frame at the
-            // instruction it runs next, or the wait it is parked on.
-            const live = if (f.live_words == 0) &[_]u64{} else f.liveAt(if (caller) fr.pc - 1 else fr.pc);
+            const live = if (f.live_words == 0) &[_]u64{} else f.liveAt(fr.code.place(fr.pc, caller));
             for (st.r[fr.rbase..][0..f.ref_locals], 0..) |*slot, i| {
                 if ((live[i / 64] >> @intCast(i % 64)) & 1 == 1) {
                     if (slot.ref()) |held| mark(gray, held);

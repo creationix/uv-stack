@@ -136,6 +136,11 @@ pub const Value = extern union {
     byte: u8,
     obj: *Obj,
 
+    /// Bool and Byte leave the rest of the slot zero, so an Int comparison serves all three.
+    pub fn of(x: anytype) Value {
+        return .{ .int = if (@TypeOf(x) == bool) @intFromBool(x) else @as(u8, x) };
+    }
+
     pub const unit: Value = .{ .int = 0 };
     /// An empty reference slot (an uninitialized local).
     pub const nil: Value = .{ .int = 0 };

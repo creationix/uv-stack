@@ -10,7 +10,7 @@ const Value = value.Value;
 const Runtime = vm.Runtime;
 
 fn boolean(b: bool) Value {
-    return .{ .boolean = b };
+    return Value.of(b);
 }
 fn int(n: usize) Value {
     return .{ .int = @intCast(n) };
@@ -44,6 +44,43 @@ fn room(m: *value.MapObj, k: []const u8) void {
 fn unlist(heap: *value.Heap, m: *value.MapObj) void {
     heap.grew(m.list.len() * value.MapObj.entry_cost);
     m.unlist();
+}
+
+/// The value of a key, which is an Int, or `string`: a String, Bytes or a refinement.
+pub fn mapFind(m: *value.MapObj, string: bool, k: Value) ?Value {
+    if (!string and m.list.len() > 0) return if (m.listed(k.int)) |i| m.list.slice()[i] else null;
+    return (m.entries.get(key(if (string) &types.string_t else &types.int_t, k)) orelse return null).val;
+}
+pub fn mapSet(heap: *value.Heap, m: *value.MapObj, string: bool, k: Value, v: Value) void {
+    if (m.val_ref) heap.shade(v.obj);
+    if (!string and m.entries.count() == 0) {
+        if (m.listed(k.int)) |i| {
+            m.list.slice()[i] = v;
+            return;
+        }
+        if (k.int == m.list.len()) {
+            m.append(v);
+            return heap.grew(value.MapObj.listed_cost);
+        }
+        unlist(heap, m);
+    }
+    put(heap, m, key(if (string) &types.string_t else &types.int_t, k), k, v);
+}
+fn put(heap: *value.Heap, m: *value.MapObj, bytes: []const u8, k: Value, v: Value) void {
+    room(m, bytes);
+    const slot = m.entries.getOrPut(util.gpa, bytes) catch util.oom();
+    if (!slot.found_existing) {
+        slot.key_ptr.* = util.dupe(u8, slot.key_ptr.*); // the map owns its keys
+        heap.grew(value.MapObj.entry_cost);
+    }
+    slot.value_ptr.* = .{ .key = k, .val = v };
+    if (m.key_ref) heap.shade(k.obj);
+}
+pub fn setAdd(heap: *value.Heap, m: *value.MapObj, string: bool, k: Value) void {
+    add(heap, m, key(if (string) &types.string_t else &types.int_t, k), k);
+}
+fn add(heap: *value.Heap, m: *value.MapObj, bytes: []const u8, k: Value) void {
+    if (m.entries.getIndex(bytes) == null) put(heap, m, bytes, k, .unit);
 }
 
 /// Call a linked import. `a` holds the arguments in declaration order and
@@ -88,7 +125,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .bytes_to_list => {
             const b = a[0].blob();
             const list = heap.newArray(b.len, 0);
-            for (b, list.items()) |x, *slot| slot.* = .{ .byte = x };
+            for (b, list.items()) |x, *slot| slot.* = Value.of(x);
             return .{ .obj = &list.obj };
         },
         .bytes_split_once_byte => {
@@ -110,9 +147,9 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
 
         .byte_is_ascii_alnum => return boolean(isAlnum(a[0].byte)),
         .byte_to_int => return .{ .int = a[0].byte },
-        .byte_from => return if (a[0].int >= 0 and a[0].int <= 255) heap.some(.{ .byte = @intCast(a[0].int) }, false) else heap.none(),
+        .byte_from => return if (a[0].int >= 0 and a[0].int <= 255) heap.some(Value.of(@as(u8, @intCast(a[0].int))), false) else heap.none(),
         // The low eight bits of the two's-complement Int: -1 gives 255.
-        .int_low_byte => return .{ .byte = @truncate(@as(u64, @bitCast(a[0].int))) },
+        .int_low_byte => return Value.of(@as(u8, @truncate(@as(u64, @bitCast(a[0].int))))),
         .bytes_from_list => {
             const items = a[0].array();
             const out = heap.newBlob(items.len);
@@ -154,29 +191,12 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             return if (m.entries.get(key(imp.binds.get('K'), a[1]))) |e| heap.some(e.val, imp.binds.get('V').isRef()) else heap.none();
         },
         .map_set => {
+            const k = imp.binds.get('K');
             const m = a[0].map();
-            if (m.val_ref) heap.shade(a[2].obj);
-            if (imp.binds.get('K').kind == .int and m.entries.count() == 0) {
-                if (m.listed(a[1].int)) |i| {
-                    m.list.slice()[i] = a[2];
-                    return .unit;
-                }
-                if (a[1].int == m.list.len()) {
-                    m.append(a[2]);
-                    heap.grew(value.MapObj.listed_cost);
-                    return .unit;
-                }
-                unlist(heap, m);
+            if (k.kind == .int) mapSet(heap, m, false, a[1], a[2]) else {
+                if (m.val_ref) heap.shade(a[2].obj);
+                put(heap, m, key(k, a[1]), a[1], a[2]);
             }
-            const k = key(imp.binds.get('K'), a[1]);
-            room(m, k);
-            const slot = m.entries.getOrPut(util.gpa, k) catch util.oom();
-            if (!slot.found_existing) {
-                slot.key_ptr.* = util.dupe(u8, slot.key_ptr.*); // the map owns its keys
-                heap.grew(value.MapObj.entry_cost);
-            }
-            slot.value_ptr.* = .{ .key = a[1], .val = a[2] };
-            if (m.key_ref) heap.shade(a[1].obj);
             return .unit;
         },
         .map_remove, .set_remove => {
@@ -201,15 +221,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
             return .unit;
         },
         .set_insert => {
-            const k = key(imp.binds.get('T'), a[1]);
-            room(a[0].map(), k);
-            const slot = a[0].map().entries.getOrPut(util.gpa, k) catch util.oom();
-            if (!slot.found_existing) {
-                slot.key_ptr.* = util.dupe(u8, slot.key_ptr.*); // the set owns its keys
-                heap.grew(value.MapObj.entry_cost);
-                slot.value_ptr.* = .{ .key = a[1], .val = .unit };
-                if (a[0].map().key_ref) heap.shade(a[1].obj);
-            }
+            add(heap, a[0].map(), key(imp.binds.get('T'), a[1]), a[1]);
             return .unit;
         },
         .set_contains => return boolean(a[0].map().entries.contains(key(imp.binds.get('T'), a[1]))),
@@ -288,7 +300,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .bytes_get => {
             const b = a[0].blob();
             const i = a[1].int;
-            return if (i >= 0 and i < b.len) heap.some(.{ .byte = b[@intCast(i)] }, false) else heap.none();
+            return if (i >= 0 and i < b.len) heap.some(Value.of(b[@intCast(i)]), false) else heap.none();
         },
         .bytes_slice => {
             // Bounds are clamped to the bytes, so a slice never traps.

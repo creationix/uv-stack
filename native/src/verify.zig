@@ -53,6 +53,12 @@ pub const Function = struct {
     /// these, so a reference a body is done with stops keeping its value alive.
     live: []const u64 = &.{},
     live_words: u32 = 0,
+    /// How many operands are on each stack before each instruction.
+    depths: []const Depth = &.{},
+    /// How many instructions lead to each one, or 2 for any more than one.
+    preds: []const u8 = &.{},
+
+    pub const Depth = struct { s: u32, r: u32 };
 
     /// The live reference slots before instruction `pc`.
     pub fn liveAt(f: *const Function, pc: u32) []const u64 {
@@ -1094,13 +1100,17 @@ pub fn inRange(ranges: []const module.Range, pc: u32) bool {
 }
 /// The handler for a trap at `pc`, if a cleanup range covers it.
 pub fn handlerAt(cleanups: []const module.Cleanup, pc: u32) ?u32 {
+    return cleanups[cleanupAt(cleanups, pc) orelse return null].handler;
+}
+/// Which cleanup range covers `pc`.
+pub fn cleanupAt(cleanups: []const module.Cleanup, pc: u32) ?usize {
     var lo: usize = 0;
     var hi = cleanups.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         if (cleanups[mid].range.end <= pc) lo = mid + 1 else hi = mid;
     }
-    return if (lo < cleanups.len and cleanups[lo].range.start <= pc) cleanups[lo].handler else null;
+    return if (lo < cleanups.len and cleanups[lo].range.start <= pc) lo else null;
 }
 
 fn verifyBody(p: *const Program, shared: *Shared, f: *Function) Invalid!void {
@@ -1146,6 +1156,17 @@ fn verifyBody(p: *const Program, shared: *Shared, f: *Function) Invalid!void {
         calls.push(.{ .func = ins.a, .s = @intCast(s.?.s.len() - callee.scalar_params), .r = @intCast(s.?.r.len() - callee.ref_params) });
     };
     f.calls = calls.toOwned();
+    const depths = util.alloc(Function.Depth, f.code.len);
+    for (b.states, depths) |s, *d| d.* = .{ .s = @intCast(s.?.s.len()), .r = @intCast(s.?.r.len()) };
+    f.depths = depths;
+    const preds = util.alloc(u8, f.code.len);
+    @memset(preds, 0);
+    preds[0] = 1;
+    for (b.succ) |list| for (list.slice()) |t| {
+        preds[t] = @min(2, preds[t] + 1);
+    };
+    for (f.cleanups) |c| preds[c.handler] = 2;
+    f.preds = preds;
     try liveness(f, b.succ, &shared.budget);
 }
 

@@ -574,7 +574,7 @@ pub const Handle = struct {
         u.queued += n;
         const data: [*]const u8 = @ptrCast(buf.*.base);
         const from = fromSockaddr(rt, @ptrCast(@alignCast(addr)));
-        const datagram = rt.heap.array(&.{ from, rt.heap.bytes(data[0..n]), .{ .boolean = flags & uv.UV_UDP_PARTIAL != 0 } }, 0b011);
+        const datagram = rt.heap.array(&.{ from, rt.heap.bytes(data[0..n]), Value.of(flags & uv.UV_UDP_PARTIAL != 0) }, 0b011);
         rt.publishHook(&h.src, K.udp_datagram, datagram, .udp_bytes, h, n);
     }
 
@@ -919,7 +919,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             try parseAddress(rt, a[0].blob(), a[1].int, &addr);
             return fromSockaddr(rt, &addr);
         },
-        .endpoint_equal => return .{ .boolean = value.equal(rt.prog.catalog.endpoint_t, a[0], a[1]) },
+        .endpoint_equal => return Value.of(value.equal(rt.prog.catalog.endpoint_t, a[0], a[1])),
 
         .tcp_listen => {
             var addr: SockAddr = undefined;

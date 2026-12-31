@@ -151,9 +151,9 @@ const Decoder = struct {
             .boolean => {
                 const b = try d.byte();
                 if (b > 1) return d.fail(.InvalidTag);
-                return .{ .boolean = b == 1 };
+                return Value.of(b == 1);
             },
-            .byte => return .{ .byte = try d.byte() },
+            .byte => return Value.of(try d.byte()),
             .int => {
                 const z = try d.uvar(10, 0x01);
                 return .{ .int = @as(i64, @bitCast(z >> 1)) ^ -@as(i64, @intCast(z & 1)) };

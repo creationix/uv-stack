@@ -239,7 +239,7 @@ const SchemaDecoder = struct {
         const heap = &d.rt.heap;
         switch (ty.kind) {
             .unit => return if (n.* == .null) .unit else d.fail(.JsonShape),
-            .boolean => return if (n.* == .boolean) .{ .boolean = n.boolean } else d.fail(.JsonShape),
+            .boolean => return if (n.* == .boolean) Value.of(n.boolean) else d.fail(.JsonShape),
             .byte => {
                 if (n.* != .number) return d.fail(.JsonShape);
                 const raw = n.number;
@@ -250,7 +250,7 @@ const SchemaDecoder = struct {
                     v = v * 10 + (ch - '0');
                 }
                 if (v > 255) return d.fail(.InvalidValue);
-                return .{ .byte = @intCast(v) };
+                return Value.of(@as(u8, @intCast(v)));
             },
             .int => {
                 if (n.* != .string) return d.fail(.JsonShape);
