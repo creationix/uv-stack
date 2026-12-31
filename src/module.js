@@ -1,4 +1,4 @@
-// UVSB 0.3 binary module format: in-memory model, reader and writer.
+// UVSB 0.5 binary module format: in-memory model, reader and writer.
 //
 // Module model:
 //   types:     raw type_defs; entry n has ID 6+n
@@ -6,7 +6,8 @@
 //              { tag: 0x11, key, flags, cases: [{ name, wireTag, fields: [typeId] }] }
 //              { tag: 0x12, key, flags, base, validator }
 //              { tag: 0x13, key }
-//              { tag: 0x14..0x1B, args: [typeId] }
+//              { tag: 0x14..0x1C, args: [typeId] }
+//              { tag: 0x1D, key, fields: [{ name, type, mut }] }
 //   imports:   [{ kind, key, params: [typeId], result, pure }]
 //   functions: [{ name, mode, params: [typeId], result, locals: [typeId], code: [instr] }]
 //   entry:     function index
@@ -20,7 +21,7 @@ export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x05];
 export const MODES = ['fn', 'task', 'pure'];
 export const TAG = {
   RECORD: 0x10, ENUM: 0x11, NEWTYPE: 0x12, OPAQUE: 0x13, OPTION: 0x14, RESULT: 0x15,
-  LIST: 0x16, MAP: 0x17, SET: 0x18, TASK: 0x19, SOURCE: 0x1a, TUPLE: 0x1b, ARRAY: 0x1c,
+  LIST: 0x16, MAP: 0x17, SET: 0x18, TASK: 0x19, SOURCE: 0x1a, TUPLE: 0x1b, ARRAY: 0x1c, OBJECT: 0x1d,
 };
 const TAG_ARITY = { 0x14: 1, 0x15: 2, 0x16: 1, 0x17: 2, 0x18: 1, 0x19: 1, 0x1a: 1, 0x1c: 1 };
 
@@ -46,6 +47,8 @@ export const OPS = {
   // refinements and codecs
   REFINE: [0x38, 'u'], BASE: [0x39, 'u'], ENCODE: [0x3a, 'u'], DECODE: [0x3b, 'u'],
   ENCODE_JSON: [0x3c, 'u'], DECODE_JSON: [0x3d, 'u'],
+  // replacing a field of an object
+  PUT: [0x3e, 'u', 'u'], PUTR: [0x3f, 'u', 'u'],
   // calls, tasks and waits
   CALL: [0x40, 'u'], SPAWN: [0x41, 'u'], RET: [0x42], FAIL: [0x43], RESUME: [0x44],
   CANCEL: [0x46], UV: [0x47, 'u'], NATIVE: [0x48, 'u'], WAIT_EVENT: [0x49, 'arms'], RETR: [0x4a], AWAIT: [0x4b, 'u', 'vu'],
@@ -96,6 +99,10 @@ export function encodeModule(mod) {
   const types = section((w) => w.vec(mod.types, (t) => {
     w.byte(t.tag);
     switch (t.tag) {
+      case TAG.OBJECT:
+        w.u(str(t.key));
+        w.vec(t.fields, (f) => { w.u(str(f.name)); w.u(f.type); w.byte(+f.mut); });
+        break;
       case TAG.RECORD:
         w.u(str(t.key)); w.byte(t.flags);
         w.vec(t.fields, (f) => { w.u(str(f.name)); w.u(f.type); });
@@ -225,11 +232,13 @@ export function decodeModule(bytes) {
     if (!allowEmpty && pool[i] === '') throw new FormatError('names and keys must be nonempty');
     return pool[i];
   };
-  const flags = (r) => { const f = r.byte(); if (f > 1) throw new FormatError('invalid type flags'); return f; };
+  const bit = (r, what) => { const b = r.byte(); if (b > 1) throw new FormatError(`invalid ${what}`); return b; };
+  const flags = (r) => bit(r, 'type flags');
 
   const types = rt.vec(() => {
     const tag = rt.byte();
     switch (tag) {
+      case TAG.OBJECT: return { tag, key: str(rt), fields: rt.vec(() => ({ name: str(rt), type: rt.u(), mut: !!bit(rt, 'field mutability') })) };
       case TAG.RECORD: return { tag, key: str(rt), flags: flags(rt), fields: rt.vec(() => ({ name: str(rt), type: rt.u() })) };
       case TAG.ENUM: return {
         tag, key: str(rt), flags: flags(rt),
@@ -247,7 +256,6 @@ export function decodeModule(bytes) {
   });
   done(rt, 2);
 
-  const bit = (r, what) => { const b = r.byte(); if (b > 1) throw new FormatError(`invalid ${what}`); return b; };
   const imports = ri.vec(() => ({
     kind: bit(ri, 'import kind'), key: str(ri), params: ri.vec(() => ri.u()), result: ri.u(), pure: bit(ri, 'purity flag'),
   }));

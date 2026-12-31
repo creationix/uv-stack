@@ -38,7 +38,8 @@ export function assemble(text) {
     if (dir === '.type') {
       if (funcs.length) err('metadata must precede function declarations');
       const a = json(rest), tag = a[0];
-      if (tag === TAG.RECORD) mod.types.push({ tag, key: a[1], flags: a[2], fields: a[3].map(([name, type]) => ({ name, type })) });
+      if (tag === TAG.OBJECT) mod.types.push({ tag, key: a[1], fields: a[2].map(([name, type, mut]) => ({ name, type, mut: !!mut })) });
+      else if (tag === TAG.RECORD) mod.types.push({ tag, key: a[1], flags: a[2], fields: a[3].map(([name, type]) => ({ name, type })) });
       else if (tag === TAG.ENUM) mod.types.push({ tag, key: a[1], flags: a[2], cases: a[3].map(([name, wireTag, fields]) => ({ name, wireTag, fields })) });
       else if (tag === TAG.NEWTYPE) mod.types.push({ tag, key: a[1], flags: a[2], base: a[3], validator: a[4] });
       else if (tag === TAG.OPAQUE) mod.types.push({ tag, key: a[1] });
@@ -197,7 +198,8 @@ export function disassemble(mod) {
   const J = JSON.stringify;
   for (const t of mod.types) {
     let a;
-    if (t.tag === TAG.RECORD) a = [t.tag, t.key, t.flags, t.fields.map((f) => [f.name, f.type])];
+    if (t.tag === TAG.OBJECT) a = [t.tag, t.key, t.fields.map((f) => [f.name, f.type, +f.mut])];
+    else if (t.tag === TAG.RECORD) a = [t.tag, t.key, t.flags, t.fields.map((f) => [f.name, f.type])];
     else if (t.tag === TAG.ENUM) a = [t.tag, t.key, t.flags, t.cases.map((c) => [c.name, c.wireTag, c.fields])];
     else if (t.tag === TAG.NEWTYPE) a = [t.tag, t.key, t.flags, t.base, mod.functions[t.validator]?.name ?? t.validator];
     else if (t.tag === TAG.OPAQUE) a = [t.tag, t.key];

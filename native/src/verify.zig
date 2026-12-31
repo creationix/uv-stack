@@ -192,7 +192,7 @@ const TypeResolver = struct {
                 for (r.refs.of(id)) |part| {
                     if (part >= r.tys.len) return invalid("type ID {d} is out of range", .{part});
                     if (r.tys[part] != null) continue;
-                    if (r.visiting[part]) return invalid("type {d} contains itself, which only a record or enum of the module's own may", .{part});
+                    if (r.visiting[part]) return invalid("type {d} contains itself, which only a record, object or enum of the module's own may", .{part});
                     work.push(part);
                 }
             }
@@ -209,13 +209,13 @@ const TypeResolver = struct {
     fn register(r: *TypeResolver) void {
         for (types.prims, 0..) |p, id| r.declare(id, p) catch unreachable;
         for (r.mod.types, 6..) |*d, id| {
-            if (d.tag != tag.record and d.tag != tag.enumeration) continue;
+            if (d.tag != tag.record and d.tag != tag.object and d.tag != tag.enumeration) continue;
             // A key that is reserved or already taken is only compared with the one known.
             if (r.store.find(d.key) != null or isReserved(d.key)) continue;
             const plain = d.tag == tag.enumeration and for (d.cases) |c| {
                 if (c.fields.len > 0) break false;
             } else true;
-            const p = r.store.reserve(if (d.tag == tag.record) .record else .enumeration, d.key, d.flags == 1, plain);
+            const p = r.store.reserve(if (d.tag == tag.record) .record else if (d.tag == tag.object) .object else .enumeration, d.key, d.flags == 1, plain);
             r.own[id] = p;
             r.declare(id, p) catch unreachable;
         }
@@ -345,7 +345,7 @@ const TypeResolver = struct {
     /// record or enum of the module's own.
     fn build(r: *TypeResolver, d: *const module.TypeDef, own: ?*Ty) Invalid!*const Ty {
         switch (d.tag) {
-            tag.record => {
+            tag.record, tag.object => {
                 if (d.fields.len > types.max_fields) return invalid("{s} has more than {d} fields", .{ d.key, types.max_fields });
                 const names = util.alloc([]const u8, d.fields.len);
                 const items = util.alloc(*const Ty, d.fields.len);
@@ -356,10 +356,11 @@ const TypeResolver = struct {
                     items[i] = try r.get(f.type);
                 }
                 if (own) |p| {
+                    for (d.fields, 0..) |f, i| p.muts |= @as(u64, @intFromBool(f.mut)) << @intCast(i);
                     Store.finish(p, names, items, &.{});
                     return p;
                 }
-                return r.nominal(.{ .kind = .record, .name = d.key, .wire = d.flags == 1, .names = names, .items = items });
+                return r.nominal(.{ .kind = if (d.tag == tag.record) .record else .object, .name = d.key, .wire = d.flags == 1, .names = names, .items = items });
             },
             tag.enumeration => {
                 if (d.cases.len == 0) return invalid("enum {s} has no cases", .{d.key});
@@ -956,18 +957,30 @@ const Body = struct {
             },
             .record => {
                 const t = try b.ty(ins.a);
-                if (!t.isAggregate()) return b.err("{s} is not a record or tuple", .{t.written()});
+                if (!t.isAggregate()) return b.err("{s} is not a record, an object or a tuple", .{t.written()});
+                if (t.kind == .object and b.f.mode == 2) return b.err("a pure function cannot make an object", .{});
                 try b.popArgs(t.items);
                 try b.push(t);
             },
             .field, .fieldr => {
                 const t = try b.ty(ins.a);
-                if (!t.isAggregate()) return b.err("{s} is not a record or tuple", .{t.written()});
+                if (!t.isAggregate()) return b.err("{s} is not a record, an object or a tuple", .{t.written()});
                 if (ins.b >= t.items.len) return b.err("field ordinal {d} is out of range", .{ins.b});
                 const item = t.items[ins.b];
                 if (item.isRef() != (ins.op == .fieldr)) return b.err("field {d} has type {s}: scalars use FIELD and references use FIELDR", .{ ins.b, item.written() });
                 try b.expect(t);
                 try b.push(item);
+            },
+            .put, .putr => {
+                const t = try b.ty(ins.a);
+                if (t.kind != .object) return b.err("{s} is not an object", .{t.written()});
+                if (ins.b >= t.items.len) return b.err("field ordinal {d} is out of range", .{ins.b});
+                if (t.muts >> @intCast(ins.b) & 1 == 0) return b.err("field {s} of {s} cannot change", .{ t.names[ins.b], t.written() });
+                const item = t.items[ins.b];
+                if (item.isRef() != (ins.op == .putr)) return b.err("field {d} has type {s}: scalars use PUT and references use PUTR", .{ ins.b, item.written() });
+                try b.expect(item);
+                try b.expect(t);
+                try b.next();
             },
             .select => {
                 const t = try b.ty(ins.a);

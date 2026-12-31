@@ -8,7 +8,7 @@
 const std = @import("std");
 const util = @import("util.zig");
 
-pub const Kind = enum { unit, boolean, byte, int, string, bytes, record, enumeration, newtype, handle, option, result, list, array, map, set, task, source, tuple, variable };
+pub const Kind = enum { unit, boolean, byte, int, string, bytes, record, object, enumeration, newtype, handle, option, result, list, array, map, set, task, source, tuple, variable };
 
 pub const Case = struct {
     name: []const u8,
@@ -26,9 +26,9 @@ pub const Ty = struct {
     wire: bool = false,
     a: ?*const Ty = null,
     b: ?*const Ty = null,
-    /// Tuple items or record field types.
+    /// Tuple items, or the field types of a record or an object.
     items: []const *const Ty = &.{},
-    /// Record field names.
+    /// The field names of a record or an object.
     names: []const []const u8 = &.{},
     /// Cases of an enum; synthesized for Option and Result, and for a Task's event set.
     cases: []const Case = &.{},
@@ -37,8 +37,10 @@ pub const Ty = struct {
     plain: bool = false,
     /// Function index of a newtype's validator.
     validator: u32 = 0,
-    /// Record or tuple: bit i is set when item i is a reference (filled in when the type is interned).
+    /// Record, object or tuple: bit i is set when item i is a reference (filled in when the type is interned).
     mask: u64 = 0,
+    /// Object: bit i is set when field i can be replaced.
+    muts: u64 = 0,
     /// A record or enum of a module that is still being resolved: it is not
     /// yet known whether it contains itself, so it passes no check.
     open: bool = false,
@@ -58,7 +60,7 @@ pub const Ty = struct {
         return self.kind == .enumeration or self.kind == .option or self.kind == .result;
     }
     pub fn isAggregate(self: *const Ty) bool {
-        return self.kind == .record or self.kind == .tuple;
+        return self.kind == .record or self.kind == .object or self.kind == .tuple;
     }
     /// Scalars (Unit, Bool, Byte, Int and plain enums) live on the scalar stack; every
     /// other value is a reference to a heap object and lives on the reference stack.
@@ -260,7 +262,7 @@ pub fn hasRef(ty: *const Ty) bool {
 /// Does this type, as far as its parts say so far, hold a reference?
 fn holdsRef(ty: *const Ty) bool {
     switch (ty.kind) {
-        .array, .map, .set, .task, .source, .handle => return true,
+        .object, .array, .map, .set, .task, .source, .handle => return true,
         else => {},
     }
     if (ty.a) |a| if (a.holds_ref) return true;

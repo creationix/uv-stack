@@ -1298,6 +1298,123 @@ task main() -> Unit {
   assert.ok(!pair.functions[0].code.some((ins) => ins[0] === 'RECORD'));
 });
 
+test('an object is shared, and only its mut fields change', async () => {
+  assert.deepEqual(await runSource(`object Count { mut n: Int; name: String; mut last: String }
+object Empty {}
+record Held { count: Count }
+fn bump(c: Count, by: Int) -> Int { c.n = c.n + by; c.last = "by \\(by)"; c.n }
+fn say(what: String) -> Int { print(what); what.bytes().len() }
+fn pick(c: Count, what: String) -> Count { print(what); c }
+task later(c: Count) -> Unit { let t = timer.start(0, 1); defer t.close(); wait { t.Tick => { c.n = 100 } } }
+task main() -> Unit {
+  let a = Count(n = 1, name = "a", last = "")
+  let b = a
+  let held = Held(count = a)
+  let all = [a, b, held.count]
+  print("\\(bump(b, 2)) \\(bump(held.count, 3)) \\(a.n) \\(all[2].last) \\(all[0].name)")
+  // The old value is read before the new one is stored, and the object before the value.
+  print("\\(a.n + { a.n = 50; a.n } + a.n)")
+  pick(a, "object").n = say("value")
+  print("\\(a.n)")
+  // Two are equal when they are one.
+  let twin = Count(n = a.n, name = a.name, last = a.last)
+  print("\\(a == b) \\(a == twin) \\(a != twin) \\(Some(a) == Some(b)) \\([a] == [twin]) \\(held == Held(count = b)) \\(Empty() == Empty())")
+  later(a)
+  print("\\(b.n)")
+}`), ['3 6 6 by 3 a', '106', 'object', 'value', '5', 'true false true true false true false', '100']);
+  const error = (src, message) => assert.throws(() => compile(`object O { mut n: Int; m: Int }\nrecord R { n: Int }\ntask main() -> Unit {}\n${src}`), (e) => e instanceof CompileError && e.message.includes(message), message);
+  error('fn f(r: R) -> Unit { r.n = 1 }', 'the fields of a record do not change: declare app.R as an object with `mut n`');
+  error('fn f(o: O) -> Unit { o.m = 1 }', 'm is not declared `mut` in app.O');
+  error('fn f(o: O) -> Unit { o.x = 1 }', 'app.O has no field x');
+  error('fn f(o: O) -> Unit { o.n = "s" }', 'expected Int');
+  error('fn f(o: Set<O>) -> Unit {}', 'app.O cannot be a Set key');
+  error('@wire record W { o: O }', 'without a wire schema');
+  error('@wire object W { n: Int }', '@wire applies to enum, record and newtype declarations');
+  error('record Q { mut n: Int }', 'declare it as an object');
+  error('object Q { mut next: Q }', 'can never be built');
+});
+
+test('objects refer to one another in cycles, and are collected with what they hold', async () => {
+  assert.deepEqual(await runSource(`object Node { value: Int; mut prev: Option<Node>; mut next: Option<Node>; mut note: String }
+object Ring { mut first: Option<Node>; mut size: Int }
+fn add(r: Ring, value: Int) -> Unit {
+  let made = Node(value = value, prev = None, next = None, note = "")
+  match r.first {
+    None => { made.next = Some(made); made.prev = Some(made); r.first = Some(made) }
+    Some(first) => match first.prev {
+      Some(last) => { made.prev = Some(last); made.next = Some(first); last.next = Some(made); first.prev = Some(made) }
+      None => {}
+    }
+  }
+  r.size = r.size + 1
+}
+fn drop(r: Ring, node: Node) -> Unit {
+  match (node.prev, node.next) {
+    (Some(p), Some(n)) => { p.next = Some(n); n.prev = Some(p); r.size = r.size - 1; if r.first == Some(node) { r.first = Some(n) } }
+    _ => {}
+  }
+}
+fn sum(r: Ring) -> Int {
+  let mut total = 0
+  let mut at = r.first
+  for _ in r.size { match at { Some(n) => { total = total + n.value; n.note = "\\(n.note)."; at = n.next }; None => {} } }
+  total
+}
+task tick() -> Unit { let t = timer.start(0, 1); defer t.close(); wait { t.Tick => {} } }
+task main() -> Unit {
+  let kept = Ring(first = None, size = 0)
+  for i in 300 { add(kept, i) }
+  for round in 40 {
+    // A ring that nothing keeps, and an old one that comes to hold what is new.
+    let lost = Ring(first = None, size = 0)
+    for i in 50 { add(lost, i) }
+    match kept.first { Some(first) => { drop(kept, first); add(kept, first.value) }; None => {} }
+    if round % 8 == 0 { print("\\(sum(kept)) \\(kept.size) \\(sum(lost))"); tick() }
+  }
+  match kept.first { Some(first) => print("\\(first.value) \\(first.note)"); None => {} }
+}`), [...Array(5).fill('44850 300 1225'), '40 .....']);
+  // A timer that only a dropped cycle holds is closed, so the program ends.
+  assert.deepEqual(await runSource(`object Holder { t: Timer; mut me: Option<Holder> }
+fn make() -> Unit { let h = Holder(t = timer.start(3600000, 0), me = None); h.me = Some(h) }
+task main() -> Unit { for i in 20 { make() }; print("done") }`), ['done']);
+});
+
+test('random changes to objects end as a model of them says', async () => {
+  let seed = 7;
+  const random = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >> 8) % n; };
+  const objects = Array.from({ length: 6 }, (_, i) => ({ id: i, n: i, b: false, s: `s${i}`, xs: [i], next: null, c: 'Red', y: i }));
+  const body = [], colors = ['Red', 'Green', 'Blue'];
+  const show = (o) => `${o.id} ${o.n} ${o.b} ${o.s} ${o.xs.length} ${o.next ? o.next.n : 'none'} ${colors.indexOf(o.c)} ${o.y}`;
+  const out = [];
+  for (let i = 0; i < 600; i++) {
+    const a = random(6), b = random(6), x = objects[a], y = objects[b], k = random(100);
+    switch (random(10)) {
+      case 0: body.push(`o${a}.n = o${b}.n + ${k}`); x.n = y.n + k; break;
+      case 1: body.push(`o${a}.b = o${b}.n > ${k * 5}`); x.b = y.n > k * 5; break;
+      case 2: body.push(`o${a}.s = "\\(o${b}.s.bytes().slice(0, 1).len())-${k}"`); x.s = `1-${k}`; break;
+      case 3: body.push(`o${a}.xs = o${b}.xs.append(${k})`); x.xs = [...y.xs, k]; break;
+      case 4: body.push(`o${a}.next = ${k % 4 ? `Some(o${b})` : 'None'}`); x.next = k % 4 ? y : null; break;
+      case 5: body.push(`match o${a}.next { Some(n) => { n.n = n.n - ${k}; n.y = ${k} }; None => { o${a}.y = ${k * 2} } }`); if (x.next) { x.next.n -= k; x.next.y = k; } else x.y = k * 2; break;
+      case 6: body.push(`o${a}.c = ${colors[k % 3]}`); x.c = colors[k % 3]; break;
+      case 7: body.push(`o${a}.xs = o${b}.xs`); x.xs = y.xs; break;
+      case 8: body.push(`o${a}.y = twice(o${a}, o${b})`); x.n = Math.trunc(x.n / 2); y.n += 1; x.y = x.n + y.n; break;
+      default: body.push(`print(show(o${a}))`); out.push(show(x));
+    }
+  }
+  assert.deepEqual(await runSource(`enum Color { Red; Green; Blue }
+object O { id: Int; mut n: Int; mut b: Bool; mut s: String; mut xs: List<Int>; mut next: Option<O>; mut c: Color; mut y: Int }
+fn twice(p: O, q: O) -> Int { p.n = p.n / 2; q.n = q.n + 1; p.n + q.n }
+fn show(o: O) -> String {
+  let next = match o.next { Some(n) => "\\(n.n)"; None => "none" }
+  let c = match o.c { Red => 0; Green => 1; Blue => 2 }
+  "\\(o.id) \\(o.n) \\(o.b) \\(o.s) \\(o.xs.len()) \\(next) \\(c) \\(o.y)"
+}
+task main() -> Unit {
+${objects.map((_, i) => `  let o${i} = O(id = ${i}, n = ${i}, b = false, s = "s${i}", xs = [${i}], next = None, c = Red, y = ${i})`).join('\n')}
+  ${body.join('\n  ')}
+}`), out);
+});
+
 test('continue can be the last thing in a loop', async () => {
   assert.deepEqual(await runSource(`task main() -> Unit {
   for x in [1, 2, 3] { print("\\(x)"); if x == 2 { continue } }

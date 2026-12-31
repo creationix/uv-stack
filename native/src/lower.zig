@@ -88,6 +88,8 @@ pub const Op = enum(u8) {
     empty, // a = case c, without fields
     field, // a = field c of b
     fieldr,
+    put, // field c of a = b
+    putr,
     list_len, // a = the length of b
     list_at, // a = b[c]
     list_atr,
@@ -973,6 +975,12 @@ const Lowering = struct {
             .field, .fieldr => {
                 const x = l.pop(true);
                 l.result(ins.op == .fieldr, .{ .op = if (ins.op == .fieldr) .fieldr else .field, .b = x, .c = ins.b });
+            },
+            .put, .putr => {
+                const ref = ins.op == .putr;
+                const v = l.pop(ref);
+                const x = l.pop(true);
+                l.emit(.{ .op = if (ref) .putr else .put, .a = x, .b = v, .c = ins.b });
             },
             .list_len => {
                 const x = l.pop(true);

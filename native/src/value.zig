@@ -5,7 +5,7 @@
 //! are scalars, stored inline. Everything else is a reference to a
 //! garbage-collected object:
 //!   Blob     String and Bytes
-//!   Array    records, tuples and lists
+//!   Array    records, objects, tuples and lists
 //!   Variant  enum, Option and Result values: a case ordinal and that case's fields
 //!   Map      Map and Set, and Store their contents (see map.zig)
 //!   Source   plain sources, tasks and handles (see vm.zig)
@@ -317,7 +317,7 @@ pub fn ordinal(ty: *const Ty, v: Value) u32 {
 }
 
 pub fn equal(ty: *const Ty, a: Value, b: Value) bool {
-    if (ty.recursive) return equalDeep(ty, a, b);
+    if (ty.recursive and ty.kind != .object) return equalDeep(ty, a, b);
     switch (ty.kind) {
         .unit => return true,
         .boolean => return a.boolean == b.boolean,
@@ -343,7 +343,7 @@ pub fn equal(ty: *const Ty, a: Value, b: Value) bool {
             for (xs, ys) |x, y| if (!equal(ty.a.?, x, y)) return false;
             return true;
         },
-        else => return a.obj == b.obj, // handles, tasks, sources and mutable collections: identity
+        else => return a.obj == b.obj, // objects, handles, tasks, sources and mutable collections: identity
     }
 }
 

@@ -64,6 +64,9 @@ pub const Op = enum(u8) {
     decode = 0x3b,
     encode_json = 0x3c,
     decode_json = 0x3d,
+    // replacing a field of an object
+    put = 0x3e,
+    putr = 0x3f,
     // calls, tasks and waits
     call = 0x40,
     spawn = 0x41,
@@ -134,9 +137,10 @@ pub const tag = struct {
     pub const source = 0x1a;
     pub const tuple = 0x1b;
     pub const array = 0x1c;
+    pub const object = 0x1d;
 };
 
-pub const FieldDef = struct { name: []const u8, type: u32 };
+pub const FieldDef = struct { name: []const u8, type: u32, mut: bool = false };
 pub const CaseDef = struct { name: []const u8, wire_tag: u32, fields: []const u32 };
 pub const TypeDef = struct {
     tag: u8,
@@ -307,6 +311,12 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                 for (fields) |*f| f.* = .{ .name = try strs.get(rt, false), .type = try rt.uint() };
                 t.fields = fields;
             },
+            tag.object => {
+                t.key = try strs.get(rt, false);
+                const fields = util.alloc(FieldDef, try rt.count());
+                for (fields) |*f| f.* = .{ .name = try strs.get(rt, false), .type = try rt.uint(), .mut = try rt.bit("field mutability") == 1 };
+                t.fields = fields;
+            },
             tag.enumeration => {
                 t.key = try strs.get(rt, false);
                 t.flags = try rt.bit("type flags");
@@ -397,7 +407,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                     ins.b = @intCast(consts.len());
                     consts.push(.{ .int = try rb.sint() });
                 },
-                .field, .fieldr, .case, .is => {
+                .field, .fieldr, .put, .putr, .case, .is => {
                     ins.a = try rb.uint();
                     ins.b = try rb.uint();
                 },

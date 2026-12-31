@@ -9,7 +9,7 @@ export class CompileError extends Error {
   }
 }
 
-export const KEYWORDS = new Set(('fn task enum record newtype where let mut if else loop for in match wait spawn defer ' +
+export const KEYWORDS = new Set(('fn task enum record object newtype where let mut if else loop for in match wait spawn defer ' +
   'return break continue true false').split(' '));
 const PUNCT = ['->', '=>', '==', '!=', '<=', '>=', '&&', '||', ...'+-*/%<>=!.,:;(){}[]?@'];
 // A newline directly after one of these continues the current construct.

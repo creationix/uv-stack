@@ -50,7 +50,7 @@ test('malformed binaries are rejected', () => {
   for (const b of bad) assert.throws(() => checkBytes(b), LoadError);
   for (const b of bad) assert.throws(() => decodeModule(b), FormatError); // the disassembler's reader agrees
   // a reserved type tag
-  const withType = Uint8Array.from([...MINIMAL.slice(0, 14), 0x02, 0x02, 0x01, 0x1d, ...MINIMAL.slice(17)]);
+  const withType = Uint8Array.from([...MINIMAL.slice(0, 14), 0x02, 0x02, 0x01, 0x1e, ...MINIMAL.slice(17)]);
   assert.throws(() => decodeModule(withType), /reserved type tag/);
   assert.throws(() => checkBytes(withType), LoadError);
 });
@@ -380,6 +380,7 @@ test('the compiler turns a request and the wait on it into AWAIT', () => {
 
 test('verifier rejects invalid modules before execution', () => {
   const timer = '.type [19,"uv.Timer"]\n.import [1,"timer.start",[3,3],6,0]';
+  const object = '.type [29,"app.O",[["n",3,1],["m",3,0]]]';
   const plain = '.type [17,"app.Lamp",0,[["On",0,[]],["Off",1,[]]]]';
   const main = (body, locals = '[]') => `.func task main [] -> 0 locals ${locals}\n${body}\n.end`;
   const start = ' INT 1\n INT 0\n UV timer.start\n SETR t\n';
@@ -417,6 +418,17 @@ test('verifier rejects invalid modules before execution', () => {
     'SELECT of a case that is not there': asm(main(' CASE 6 1\n SELECT 6 a 2:a\na:\n UNIT\n RET'), plain),
     'SELECT ignoring the fields': asm(main(' INT 1\n CASE 6 1\n SELECT 6 a 1:a\na:\n UNIT\n RET'), '.type [20,3]'),
     'SELECT with fields for the other cases': asm(main(' INT 1\n CASE 6 1\n SELECT 6 b 0:a\nb:\n DROP\na:\n UNIT\n RET'), '.type [20,3]'),
+    'PUT to a record': asm(main(' INT 1\n RECORD 6\n INT 2\n PUT 6 0\n UNIT\n RET'), '.type [16,"app.R",0,[["n",3]]]'),
+    'PUT to a field that cannot change': asm(main(' INT 1\n INT 1\n RECORD 6\n INT 2\n PUT 6 1\n UNIT\n RET'), object),
+    'PUT to a field that is not there': asm(main(' INT 1\n INT 1\n RECORD 6\n INT 2\n PUT 6 2\n UNIT\n RET'), object),
+    'PUT of another type': asm(main(' INT 1\n INT 1\n RECORD 6\n BOOL 1\n PUT 6 0\n UNIT\n RET'), object),
+    'PUTR to a scalar field': asm(main(' INT 1\n INT 1\n RECORD 6\n CONST "x"\n PUTR 6 0\n UNIT\n RET'), object),
+    'PUT to a reference field': asm(main(' CONST "a"\n RECORD 6\n INT 1\n PUT 6 0\n UNIT\n RET'), '.type [29,"app.O",[["s",4,1]]]'),
+    'PUT without the object': asm(main(' INT 2\n PUT 6 0\n UNIT\n RET'), object),
+    'an object as a key': asm(main(' UNIT\n RET'), `${object}\n.type [24,6]`),
+    'an object in a wire type': asm(main(' UNIT\n RET'), `${object}\n.type [16,"app.W",1,[["o",6]]]`),
+    'an object with one field twice': asm(main(' UNIT\n RET'), '.type [29,"app.O",[["n",3,1],["n",3,0]]]'),
+    'an object in a pure function': asm(`.func pure f [["s",4]] -> 1 locals []\n INT 1\n INT 1\n RECORD 6\n FIELD 6 0\n INT 1\n EQ\n RET\n.end\n${main(' UNIT\n RET')}`, object),
     'EQ on references': asm(main(' CONST "a"\n CONST "a"\n EQ\n DROP\n UNIT\n RET')),
     'EQ on Units': asm(main(' UNIT\n UNIT\n EQ\n DROP\n UNIT\n RET')),
     'EQ on a plain enum and an Int': asm(main(' CASE 6 1\n INT 1\n EQ\n DROP\n UNIT\n RET'), plain),

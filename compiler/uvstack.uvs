@@ -55,7 +55,7 @@ enum Nest {
 fn keywords() -> Set<String> {
   let words = Set<String>.new()
   for word in [
-    "fn", "task", "enum", "record", "newtype", "where", "let", "mut", "if", "else", "loop", "for",
+    "fn", "task", "enum", "record", "object", "newtype", "where", "let", "mut", "if", "else", "loop", "for",
     "in", "match", "wait", "spawn", "defer", "return", "break", "continue", "true", "false"
   ] { words.insert(word) }
   words
@@ -393,6 +393,7 @@ record Decl { name: String; wire: Bool; kind: DeclKind; pos: Pos }
 enum DeclKind {
   Enum(List<Variant>)
   Record(List<Field>)
+  Object(List<ObjectField>)
   Newtype(TypeExpr, String) // its base, and the predicate's name
   Routine(Bool, List<Field>, TypeExpr, Expr) // is it a task, parameters, result, body
 }
@@ -400,6 +401,9 @@ enum DeclKind {
 record Variant { name: String; fields: List<TypeExpr>; tag: Option<String>; pos: Pos }
 
 record Field { name: String; of: TypeExpr; pos: Pos }
+
+/// A field of an object. One that is `mut` can be replaced.
+record ObjectField { field: Field; mutable: Bool }
 
 record TypeExpr { kind: TypeKind; pos: Pos }
 
@@ -427,6 +431,7 @@ enum Node {
   Assign(String, Expr)
   Index(Expr, Expr)
   Put(Expr, Expr, Expr) // `of[at] = value`
+  Replace(Expr, String, Expr) // `of.name = value`
   Defer(Expr)
   If(Expr, Expr, Option<Expr>)
   Loop(Expr)
@@ -628,6 +633,10 @@ fn declaration(p: Parser) -> Result<Decl, CompileError> {
       pos = peek(p, 0).pos
     ))
   }
+  if eat_word(p, "object") {
+    let name = identifier(p, "an identifier")?
+    return Ok(Decl(name = name, wire = false, kind = DeclKind.Object(object_parts(p)?), pos = pos))
+  }
   let is_task = eat_word(p, "task")
   if !is_task && !eat_word(p, "fn") { return Err(expected(p, "a declaration")) }
   let name = identifier(p, "an identifier")?
@@ -673,10 +682,29 @@ fn record_fields(p: Parser) -> Result<List<Field>, CompileError> {
   separators(p)
   loop {
     if eat_op(p, "}") { break }
+    if peek(p, 0).tok == Tok.Keyword("mut") {
+      return Err(CompileError(
+        message = "the fields of a record do not change: declare it as an object to have `mut` ones",
+        pos = peek(p, 0).pos
+      ))
+    }
     fields.push(field(p)?)
     item_end(p)?
   }
   Ok(fields.to_list())
+}
+
+fn object_parts(p: Parser) -> Result<List<ObjectField>, CompileError> {
+  let parts = Array<ObjectField>.new()
+  expect_op(p, "{")?
+  separators(p)
+  loop {
+    if eat_op(p, "}") { break }
+    let mutable = eat_word(p, "mut")
+    parts.push(ObjectField(field = field(p)?, mutable = mutable))
+    item_end(p)?
+  }
+  Ok(parts.to_list())
 }
 
 fn field(p: Parser) -> Result<Field, CompileError> {
@@ -753,6 +781,7 @@ fn item(p: Parser) -> Result<Expr, CompileError> {
   let value = expr(p)?
   match value.node {
     Index(of, at) => if eat_op(p, "=") { return Ok(Expr(node = Node.Put(of, at, expr(p)?), pos = value.pos)) }
+    Member(of, name) => if eat_op(p, "=") { return Ok(Expr(node = Node.Replace(of, name, expr(p)?), pos = value.pos)) }
     _ => {}
   }
   Ok(value)
@@ -1138,6 +1167,13 @@ fn show_decl(decl: Decl) -> Unit {
       show("", decl.pos, "record \(decl.name)\(wire)")
       show_fields(fields)
     }
+    Object(parts) => {
+      show("", decl.pos, "object \(decl.name)")
+      for part in parts {
+        show(" ", part.field.pos, "\(if part.mutable { "mut " } else { "" })field \(part.field.name)")
+        show_type("  ", part.field.of)
+      }
+    }
     Newtype(base, predicate) => {
       show("", decl.pos, "newtype \(decl.name)\(wire) where \(predicate)")
       show_type(" ", base)
@@ -1247,6 +1283,7 @@ fn show_expr(indent: String, e: Expr) -> Unit {
       show_expr(below, at)
       show_expr(below, value)
     }
+    Replace(of, name, value) => { show(indent, e.pos, "replace \(name)"); show_expr(below, of); show_expr(below, value) }
     Defer(call) => { show(indent, e.pos, "defer"); show_expr(below, call) }
     If(test, then, otherwise) => {
       show(indent, e.pos, "if")
@@ -1348,12 +1385,13 @@ record Declared { key: String; wire: Bool; shape: Shape; recursive: Bool }
 
 enum Shape {
   Fields(List<Slot>)
+  Parts(List<Slot>) // of an object, whose mutable fields change
   Cases(List<Case>)
   Checked(String) // a String that passes the predicate of this name
   Opaque
 }
 
-record Slot { name: String; of: Int }
+record Slot { name: String; of: Int; mutable: Bool }
 
 record Case { name: String; fields: List<Int>; tag: Int }
 
@@ -1426,17 +1464,33 @@ fn arity_of(name: String) -> Int {
   }
 }
 
+fn types_of(slots: List<Slot>) -> List<Int> {
+  let types = Array<Int>.new()
+  for slot in slots { types.push(slot.of) }
+  types.to_list()
+}
+
+/// The fields of a record or an object, if a type has any.
+fn slots_of(t: Types, ty: Int) -> Option<List<Slot>> {
+  match declared_at(t, ty).shape {
+    Fields(slots) => Some(slots)
+    Parts(slots) => Some(slots)
+    _ => None
+  }
+}
+
+fn is_object(t: Types, ty: Int) -> Bool {
+  match declared_at(t, ty).shape { Parts(_) => true; _ => false }
+}
+
 /// The types that make up a type, in order.
 fn parts_of(t: Types, ty: Int) -> List<Int> {
   match type_at(t, ty) {
     Built(_, first, second) => if second < 0 { [first] } else { [first, second] }
     Tuple(first, second) => [first, second]
     Nominal(_) => match declared_at(t, ty).shape {
-      Fields(slots) => {
-        let parts = Array<Int>.new()
-        for slot in slots { parts.push(slot.of) }
-        parts.to_list()
-      }
+      Fields(slots) => types_of(slots)
+      Parts(slots) => types_of(slots)
       Cases(cases) => {
         let parts = Array<Int>.new()
         for case in cases { for of in case.fields { parts.push(of) } }
@@ -1502,7 +1556,7 @@ fn is_hashable(t: Types, ty: Int, seen: Set<Int>) -> Bool {
     Tuple(_, _) => true
     Nominal(_) => {
       let declared = declared_at(t, ty)
-      declared.shape != Shape.Opaque && !declared.recursive
+      declared.shape != Shape.Opaque && !declared.recursive && !is_object(t, ty)
     }
     Variable(_) => false
   }
@@ -1553,7 +1607,7 @@ fn standard_types(t: Types) -> Map<String, Int> {
         let slots = Array<Slot>.new()
         for field in rest {
           let (name, of) = cut(field, 58) // ':'
-          slots.push(Slot(name = text(name), of = signature_type(t, of, 0).ty))
+          slots.push(Slot(name = text(name), of = signature_type(t, of, 0).ty, mutable = false))
         }
         Some(Shape.Fields(slots.to_list()))
       }
@@ -1799,20 +1853,23 @@ fn user_type(c: Compiler, decl: Decl) -> Result<Int, CompileError> {
     None => {}
   }
   let key = "app.\(name)"
-  // A record or an enum is known before its fields are, so that they can refer to it.
+  // A record, an object or an enum is known before its fields are, so that they can refer to it.
   let shape = match decl.kind {
     Record(fields) => {
-      let seen = Set<String>.new()
-      for field in fields {
-        if seen.contains(field.name) {
-          return Err(CompileError(message = "duplicate field \(field.name)", pos = field.pos))
-        }
-        seen.insert(field.name)
-      }
+      distinct_names(fields)?
       c.user_types.set(name, declare_type(c.types, Declared(key = key, wire = decl.wire, shape = Shape.Fields([]), recursive = false)))
       let slots = Array<Slot>.new()
-      for field in fields { slots.push(Slot(name = field.name, of = resolve(c, field.of)?)) }
+      for field in fields { slots.push(Slot(name = field.name, of = resolve(c, field.of)?, mutable = false)) }
       Shape.Fields(slots.to_list())
+    }
+    Object(parts) => {
+      let fields = Array<Field>.new()
+      for part in parts { fields.push(part.field) }
+      distinct_names(fields.to_list())?
+      c.user_types.set(name, declare_type(c.types, Declared(key = key, wire = false, shape = Shape.Parts([]), recursive = false)))
+      let slots = Array<Slot>.new()
+      for part in parts { slots.push(Slot(name = part.field.name, of = resolve(c, part.field.of)?, mutable = part.mutable)) }
+      Shape.Parts(slots.to_list())
     }
     Enum(variants) => {
       if variants.len() == 0 {
@@ -1836,6 +1893,15 @@ fn user_type(c: Compiler, decl: Decl) -> Result<Int, CompileError> {
   if decl.wire { when_settled(c, Check.Wire(name, ty, decl.pos))? }
   c.user_types.set(name, ty)
   Ok(ty)
+}
+
+fn distinct_names(fields: List<Field>) -> Result<Unit, CompileError> {
+  let seen = Set<String>.new()
+  for field in fields {
+    if seen.contains(field.name) { return Err(CompileError(message = "duplicate field \(field.name)", pos = field.pos)) }
+    seen.insert(field.name)
+  }
+  Ok(())
 }
 
 fn enum_cases(c: Compiler, wire: Bool, variants: List<Variant>) -> Result<List<Case>, CompileError> {
@@ -1937,7 +2003,7 @@ fn run_check(c: Compiler, check: Check) -> Result<Unit, CompileError> {
   Ok(())
 }
 
-/// A record or an enum must have a value that can be built: every value of
+/// A record, an object or an enum must have a value that can be built: every value of
 /// `record Node { next: Node }` would need another one first.
 fn check_buildable(c: Compiler) -> Result<Unit, CompileError> {
   let unknown = Set<Int>.new()
@@ -1946,11 +2012,8 @@ fn check_buildable(c: Compiler) -> Result<Unit, CompileError> {
     let mut grew = false
     for ty in unknown.values() {
       let built = match declared_at(c.types, ty).shape {
-        Fields(slots) => {
-          let mut all = true
-          for slot in slots { all = all && has_value(c.types, slot.of, unknown) }
-          all
-        }
+        Fields(slots) => all_have_values(c.types, types_of(slots), unknown)
+        Parts(slots) => all_have_values(c.types, types_of(slots), unknown)
         Cases(cases) => {
           let mut any = false
           for case in cases { any = any || all_have_values(c.types, case.fields, unknown) }
@@ -2060,6 +2123,7 @@ fn inside(e: Expr) -> List<Expr> {
     Assign(_, value) => return [value]
     Index(of, at) => return [of, at]
     Put(of, at, value) => return [of, at, value]
+    Replace(of, _, value) => return [of, value]
     Defer(call) => return [call]
     If(test, then, None) => return [test, then]
     If(test, then, Some(otherwise)) => return [test, then, otherwise]
@@ -2094,6 +2158,7 @@ record Import { host: Bool; key: String; params: List<Int>; result: Int; pure: B
 enum TypeDef {
   Reserved // its ID is taken, and its definition is being made
   Record(String, Bool, List<Slot>) // key, wire, and fields by type ID
+  Object(String, List<Slot>)
   Enum(String, Bool, List<Case>)
   Newtype(String, Bool, Int) // key, wire, and the predicate's index
   Opaque(String)
@@ -2157,11 +2222,8 @@ fn take_id(c: Compiler, ty: Int) -> Int {
 
 fn nominal_def(c: Compiler, declared: Declared) -> TypeDef {
   match declared.shape {
-    Fields(slots) => {
-      let made = Array<Slot>.new()
-      for slot in slots { made.push(Slot(name = slot.name, of = type_id(c, slot.of))) }
-      TypeDef.Record(declared.key, declared.wire, made.to_list())
-    }
+    Fields(slots) => TypeDef.Record(declared.key, declared.wire, numbered(c, slots))
+    Parts(slots) => TypeDef.Object(declared.key, numbered(c, slots))
     Cases(cases) => {
       let made = Array<Case>.new()
       for case in cases {
@@ -2177,6 +2239,13 @@ fn nominal_def(c: Compiler, declared: Declared) -> TypeDef {
     })
     Opaque => TypeDef.Opaque(declared.key)
   }
+}
+
+/// Fields by the IDs of their types in the module.
+fn numbered(c: Compiler, slots: List<Slot>) -> List<Slot> {
+  let made = Array<Slot>.new()
+  for slot in slots { made.push(Slot(name = slot.name, of = type_id(c, slot.of), mutable = slot.mutable)) }
+  made.to_list()
 }
 
 fn type_tag(name: String) -> Int {
@@ -2232,6 +2301,11 @@ fn def_text(def: TypeDef) -> String {
       let parts = Array<String>.new()
       for slot in slots { parts.push(" \(slot.name):\(slot.of)") }
       "record \(key) \(wire)\(String.join(parts.to_list(), ""))"
+    }
+    Object(key, slots) => {
+      let parts = Array<String>.new()
+      for slot in slots { parts.push(" \(if slot.mutable { "mut " } else { "" })\(slot.name):\(slot.of)") }
+      "object \(key)\(String.join(parts.to_list(), ""))"
     }
     Enum(key, wire, cases) => {
       let parts = Array<String>.new()
@@ -2345,7 +2419,7 @@ fn substitute(t: Types, pattern: Int, binds: Map<Int, Int>) -> Int {
 fn has_reference(t: Types, ty: Int, seen: Set<Int>) -> Bool {
   let itself = match type_at(t, ty) {
     Built(name, _, _) => name == "Array" || name == "Map" || name == "Set" || name == "Task" || name == "Source"
-    _ => is_handle(t, ty)
+    _ => is_handle(t, ty) || is_object(t, ty)
   }
   if itself { return true }
   if seen.contains(ty) { return false }
@@ -2399,6 +2473,7 @@ enum Ins {
   Select(Int, Int, List<Arrow>) // the same for some cases, after where the others go
   Record(Int)
   Field(Half, Int, Int)
+  Replace(Half, Int, Int) // a field of an object
   Case(Int, Int)
   Is(Int, Int)
   Length
@@ -3100,6 +3175,7 @@ fn gen_item(g: Gen, e: Expr, last: Bool, exp: Int, rest: List<Expr>) -> Result<I
       gen_native(g, "core.index.set", [ty, int_type(), item], unit_type())?
       drop(g)
     }
+    Replace(of, name, value) => gen_replace(g, of, name, value, e.pos)?
     Defer(call) => {
       not_in_predicates(g, e.pos, "defer")?
       let target = deferred_target(g, call, e.pos)?
@@ -3349,6 +3425,7 @@ fn gen(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
     Let(_, _, _, _) => Err(problem(e.pos, "let is not an expression"))
     Assign(_, _) => Err(problem(e.pos, "assign is not an expression"))
     Put(_, _, _) => Err(problem(e.pos, "put is not an expression"))
+    Replace(_, _, _) => Err(problem(e.pos, "put is not an expression"))
     Defer(_) => Err(problem(e.pos, "defer is not an expression"))
   }
 }
@@ -4474,20 +4551,32 @@ fn gen_member(g: Gen, of: Expr, name: String, exp: Int, pos: Pos) -> Result<Int,
     if ty != none() { return construct(g, name, ty, [], exp, pos) }
   }
   let ty = gen_value(g, of, none())?
-  match (type_at(g.c.types, ty), declared_at(g.c.types, ty).shape) {
-    (Nominal(_), Fields(slots)) => {
-      let mut i = 0
-      for slot in slots {
-        if slot.name == name {
-          field_of(g, type_id(g.c, ty), i, slot.of)
-          return Ok(slot.of)
-        }
-        i = i + 1
-      }
-    }
-    _ => {}
+  let (at, slot) = slot_named(g, ty, name, pos)?
+  field_of(g, type_id(g.c, ty), at, slot.of)
+  Ok(slot.of)
+}
+
+/// The field of `ty` with this name, and where it is.
+fn slot_named(g: Gen, ty: Int, name: String, pos: Pos) -> Result<(Int, Slot), CompileError> {
+  match slots_of(g.c.types, ty) {
+    Some(slots) => for i in slots.len() { if slots[i].name == name { return Ok((i, slots[i])) } }
+    None => {}
   }
   Err(problem(pos, "\(shown(g, ty)) has no field \(name)"))
+}
+
+/// `of.name = value`: give a field of an object another value.
+fn gen_replace(g: Gen, of: Expr, name: String, value: Expr, pos: Pos) -> Result<Unit, CompileError> {
+  let ty = gen_value(g, of, none())?
+  let (at, slot) = slot_named(g, ty, name, pos)?
+  if !is_object(g.c.types, ty) {
+    return Err(problem(pos, "the fields of a record do not change: declare \(shown(g, ty)) as an object with `mut \(name)`"))
+  }
+  if !slot.mutable { return Err(problem(pos, "\(name) is not declared `mut` in \(shown(g, ty))")) }
+  let made = gen_value(g, value, slot.of)?
+  must(g, made, slot.of, value.pos, "expression")?
+  op(g, Ins.Replace(half(g, slot.of), type_id(g.c, ty), at), 2, none())
+  Ok(())
 }
 
 /// The number of the case of `ty` that `e` names, if that is all it does and the case has no fields, or -1.
@@ -4577,7 +4666,7 @@ fn gen_arguments(g: Gen, args: List<Arg>, params: List<Int>, pos: Pos) -> Result
   }
   let mut i = 0
   for arg in args {
-    if arg.name != None { return Err(problem(pos, "named arguments are only for record construction")) }
+    if arg.name != None { return Err(problem(pos, "named arguments are only for making a record or an object")) }
     gen_as(g, arg.value, part_at(params, i), "argument")?
     i = i + 1
   }
@@ -4611,9 +4700,9 @@ fn gen_call(g: Gen, callee: Expr, args: List<Arg>, exp: Int, pos: Pos) -> Result
       }
       if !builtin(name).is_empty() { return call_operation(g, builtin(name), args, exp, pos, none()) }
       let ty = type_of_name(g.c, callee)?
-      match (type_at(g.c.types, ty), declared_at(g.c.types, ty).shape) {
-        (Nominal(_), Fields(slots)) => return gen_record(g, ty, slots, args, pos)
-        _ => {}
+      match slots_of(g.c.types, ty) {
+        Some(slots) => return gen_record(g, ty, slots, args, pos)
+        None => {}
       }
       if is_upper(name) && types == None { return construct(g, name, none(), args, exp, pos) }
       return Err(problem(pos, "unknown function \(name)"))
@@ -4693,6 +4782,7 @@ fn operation_target(g: Gen, of: Expr, name: String, args: List<Arg>, exp: Int, p
 }
 
 fn gen_record(g: Gen, ty: Int, slots: List<Slot>, args: List<Arg>, pos: Pos) -> Result<Int, CompileError> {
+  if is_object(g.c.types, ty) { not_in_predicates(g, pos, "making an object")? }
   if args.len() != slots.len() {
     return Err(problem(pos, "\(shown(g, ty)) has \(slots.len()) field(s), found \(args.len())"))
   }
@@ -4701,7 +4791,7 @@ fn gen_record(g: Gen, ty: Int, slots: List<Slot>, args: List<Arg>, pos: Pos) -> 
     match slots.get(i) {
       Some(slot) => {
         if arg.name != Some(slot.name) {
-          return Err(problem(pos, "record fields are written in declaration order as name = value; expected \(slot.name)"))
+          return Err(problem(pos, "fields are written in declaration order as name = value; expected \(slot.name)"))
         }
         gen_as(g, arg.value, slot.of, "field \(slot.name)")?
       }
@@ -4973,7 +5063,7 @@ fn prepare(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, receiver: I
     let ty = if i < given { receiver } else {
       match args.get(i - given) {
         Some(arg) => {
-          if arg.name != None { return Err(problem(pos, "named arguments are only for record construction")) }
+          if arg.name != None { return Err(problem(pos, "named arguments are only for making a record or an object")) }
           gen_value(g, arg.value, wanted(types, candidates, i))?
         }
         None => none()
@@ -5690,6 +5780,12 @@ fn put_type(w: Writer, def: TypeDef) -> Unit {
       put_number(w, slots.len())
       for slot in slots { put_text(w, slot.name); put_number(w, slot.of) }
     }
+    Object(key, slots) => {
+      put(w, 0x1d)
+      put_text(w, key)
+      put_number(w, slots.len())
+      for slot in slots { put_text(w, slot.name); put_number(w, slot.of); put_flag(w, slot.mutable) }
+    }
     Enum(key, wire, cases) => {
       put(w, 0x11)
       put_text(w, key)
@@ -5744,6 +5840,7 @@ fn put_body(w: Writer, function: Function) -> Unit {
       }
       Record(ty) => put_number(w, ty)
       Field(_, ty, at) => { put_number(w, ty); put_number(w, at) }
+      Replace(_, ty, at) => { put_number(w, ty); put_number(w, at) }
       Case(ty, number) => { put_number(w, ty); put_number(w, number) }
       Is(ty, number) => { put_number(w, ty); put_number(w, number) }
       Refine(ty) => put_number(w, ty)
@@ -5806,6 +5903,7 @@ fn code_of(ins: Ins) -> Int {
     Select(_, _, _) => 0x2c
     Record(_) => 0x30
     Field(half, _, _) => on(half, 0x31, 0x35)
+    Replace(half, _, _) => on(half, 0x3e, 0x3f)
     Case(_, _) => 0x32
     Length => 0x33
     Item(half) => on(half, 0x34, 0x36)
@@ -5858,7 +5956,7 @@ fn code_names() -> List<Bytes> {
     "UNIT BOOL BYTE INT STRING BYTES GET SET DROP DUP SWAP GETR SETR DROPR DUPR SWAPR",
     "IADD ISUB IMUL IDIV IREM NOT - - ILT IGT ILE IGE BLT BGT BLE BGE",
     "EQ - - EQ_BYTES - - - - JMP JTRUE JFALSE SWITCH SELECT - - -",
-    "RECORD FIELD CASE LIST_LEN LIST_AT FIELDR LIST_ATR IS REFINE BASE ENCODE DECODE ENCODE_JSON DECODE_JSON - -",
+    "RECORD FIELD CASE LIST_LEN LIST_AT FIELDR LIST_ATR IS REFINE BASE ENCODE DECODE ENCODE_JSON DECODE_JSON PUT PUTR",
     "CALL SPAWN RET FAIL RESUME - CANCEL UV NATIVE WAIT_EVENT RETR AWAIT - - - -",
     "TEE TEER IADDI INC RET_UNIT - - - JILT JIGT JILE JIGE JEQ JNE - -"
   ], " ").bytes(), 32)
@@ -5907,6 +6005,7 @@ fn operand_text(ins: Ins) -> String {
     }
     Record(ty) => " \(ty)"
     Field(_, ty, at) => " \(ty) \(at)"
+    Replace(_, ty, at) => " \(ty) \(at)"
     Case(ty, number) => " \(ty) \(number)"
     Is(ty, number) => " \(ty) \(number)"
     Refine(ty) => " \(ty)"

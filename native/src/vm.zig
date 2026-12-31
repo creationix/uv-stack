@@ -1080,6 +1080,19 @@ pub const Runtime = struct {
                 ip += 1;
                 continue :sw ip[0].op;
             },
+            .put => {
+                r[ip[0].a].array()[ip[0].c] = s[ip[0].b];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .putr => {
+                const into = r[ip[0].a];
+                const v = r[ip[0].b];
+                into.array()[ip[0].c] = v;
+                heap.shade(into.obj, v.obj);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
             .list_len => {
                 s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].array().len) };
                 ip += 1;

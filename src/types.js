@@ -54,13 +54,15 @@ export const GENERICS = { __proto__: null, Option, Result, List, Array: ArrayT, 
 export const GENERIC_ARITY = { __proto__: null, Option: 1, Result: 2, List: 1, Array: 1, Map: 2, Set: 1, Task: 1, Source: 1 };
 
 
-// A record or enum is `recursive` when it contains itself, directly or through
+// A record, object or enum is `recursive` when it contains itself, directly or through
 // other types. Its values nest without bound, so it is no key. While the
 // compiler is still resolving declarations that is not yet
 // known: the type is `open`, and passes no check.
 
 /** fields: [[name, Ty]] */
 export const record = (key, wire, fields) => ({ k: 'record', key, wire: !!wire, fields });
+/** A shared value whose `mut` fields change. fields: [[name, Ty, mut]] */
+export const object = (key, fields) => ({ k: 'object', key, wire: false, fields });
 /** cases: [[name, [Ty], wireTag?]] */
 export const enumT = (key, wire, cases) => ({
   k: 'enum', key, wire: !!wire,
@@ -95,7 +97,7 @@ export function children(ty) {
     case 'Option': case 'List': case 'Array': case 'Set': case 'Task': case 'Source': return [ty.a];
     case 'Result': case 'Map': return [ty.a, ty.b];
     case 'Tuple': return ty.items;
-    case 'record': return ty.fields.map((f) => f[1]);
+    case 'record': case 'object': return ty.fields.map((f) => f[1]);
     case 'enum': return ty.cases.flatMap((c) => c.fields);
     case 'newtype': return [ty.base];
     default: return [];
@@ -169,7 +171,7 @@ export function hasRef(ty) {
   const seen = new Set();
   const visit = (t) => {
     switch (t.k) {
-      case 'Array': case 'Map': case 'Set': case 'Task': case 'Source': case 'opaque': return true;
+      case 'object': case 'Array': case 'Map': case 'Set': case 'Task': case 'Source': case 'opaque': return true;
     }
     if (seen.has(t)) return false;
     seen.add(t);
@@ -188,7 +190,7 @@ export function unify(pat, ty, binds) {
   }
   if (pat.k !== ty.k) return false;
   switch (pat.k) {
-    case 'record': case 'enum': case 'newtype': case 'opaque': return pat.key === ty.key;
+    case 'record': case 'object': case 'enum': case 'newtype': case 'opaque': return pat.key === ty.key;
     case 'Tuple': return pat.items.length === ty.items.length && pat.items.every((p, i) => unify(p, ty.items[i], binds));
     case 'Option': case 'List': case 'Array': case 'Set': case 'Task': case 'Source': return unify(pat.a, ty.a, binds);
     case 'Result': case 'Map': return unify(pat.a, ty.a, binds) && unify(pat.b, ty.b, binds);

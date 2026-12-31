@@ -24,7 +24,7 @@ const PURE_PUSH = new Set(['UNIT', 'BOOL', 'BYTE', 'INT', 'STRING', 'BYTES', 'GE
 const isRef = (ty) => !(ty === Unit || ty === Bool || ty === Byte || ty === Int || T.isPlain(ty));
 // Instructions with a reference-stack twin. The emitter picks the twin from
 // the type on top of the stack, or from the type the instruction pushes.
-const TWIN_BY_TOP = new Set(['SET', 'DROP', 'DUP', 'RET']);
+const TWIN_BY_TOP = new Set(['SET', 'DROP', 'DUP', 'RET', 'PUT']);
 const TWIN_BY_PUSH = new Set(['GET', 'FIELD', 'LIST_AT']);
 /** Instructions that always push the same type. */
 const PUSHES = {
@@ -33,7 +33,7 @@ const PUSHES = {
   ILT: Bool, IGT: Bool, ILE: Bool, IGE: Bool, BLT: Bool, BGT: Bool, BLE: Bool, BGE: Bool,
   EQ: Bool, EQ_BYTES: Bool, IS: Bool, ENCODE: Bytes, ENCODE_JSON: Bytes, BASE: Str,
 };
-const PUSHES_NOTHING = new Set(['SET', 'DROP', 'RET', 'FAIL', 'RESUME']);
+const PUSHES_NOTHING = new Set(['SET', 'DROP', 'PUT', 'RET', 'FAIL', 'RESUME']);
 const isUpper = (s) => /^[A-Z]/.test(s);
 /** The equality opcode for a type, or null when it needs the structural core.equal. */
 const eqOp = (ty) => (ty === Str || ty === Bytes || ty.k === 'newtype' ? 'EQ_BYTES' : isRef(ty) || ty === Unit ? null : 'EQ');
@@ -68,6 +68,7 @@ class Builder {
     let def;
     switch (ty.k) {
       case 'record': def = { tag: TAG.RECORD, key: ty.key, flags: +ty.wire, fields: ty.fields.map(([name, t]) => ({ name, type: this.tid(t) })) }; break;
+      case 'object': def = { tag: TAG.OBJECT, key: ty.key, fields: ty.fields.map(([name, t, mut]) => ({ name, type: this.tid(t), mut })) }; break;
       case 'enum': def = {
         tag: TAG.ENUM, key: ty.key, flags: +ty.wire,
         cases: ty.cases.map((c) => ({ name: c.name, wireTag: c.tag, fields: c.fields.map((f) => this.tid(f)) })),
@@ -185,20 +186,20 @@ export class Compiler {
   whenSettled(check) { if (this.later) this.later.push(check); else check(); }
 
   /**
-   * A record or enum must have a value that can be built: every value of
+   * A record, object or enum must have a value that can be built: every value of
    * `record Node { next: Node }` would need another one first.
    */
   checkBuildable() {
     const own = new Set(this.userTypes.values()), ok = new Set();
     const has = (ty) => {
       switch (ty.k) {
-        case 'record': case 'enum': return !own.has(ty) || ok.has(ty);
+        case 'record': case 'object': case 'enum': return !own.has(ty) || ok.has(ty);
         case 'Tuple': return ty.items.every(has);
         case 'Result': return has(ty.a) || has(ty.b);
         default: return true; // an Option can be None, and a list or a collection empty
       }
     };
-    const built = (ty) => (ty.k === 'record' ? ty.fields.every((f) => has(f[1])) : ty.k !== 'enum' || ty.cases.some((c) => c.fields.every(has)));
+    const built = (ty) => (ty.fields ? ty.fields.every((f) => has(f[1])) : ty.k !== 'enum' || ty.cases.some((c) => c.fields.every(has)));
     for (let grew = true; grew;) {
       grew = false;
       for (const ty of own) if (!ok.has(ty) && built(ty)) { ok.add(ty); grew = true; }
@@ -218,11 +219,11 @@ export class Compiler {
     // they can refer to it. It is `open` until `settle`.
     const begin = (ty) => { ty.open = !!this.later; this.userTypes.set(name, ty); return ty; };
     let ty;
-    if (d.k === 'record') {
+    if (d.k === 'record' || d.k === 'object') {
       const seen = new Set();
       for (const f of d.fields) { if (seen.has(f.name)) fail(`duplicate field ${f.name}`, f); seen.add(f.name); }
-      ty = begin(T.record(key, d.wire, []));
-      ty.fields = d.fields.map((f) => [f.name, inner(f.type)]);
+      ty = begin(d.k === 'record' ? T.record(key, d.wire, []) : T.object(key, []));
+      ty.fields = d.fields.map((f) => [f.name, inner(f.type), f.mut]);
     } else if (d.k === 'enum') {
       if (d.variants.length === 0) fail(`enum ${name} needs at least one case`, d);
       const seen = new Set(), tags = new Set();
@@ -669,6 +670,7 @@ export class FnGen {
         break;
       }
       case 'put': {
+        if (n.target.k === 'member') { this.replace(n.target, n); break; }
         const { ty, item } = this.indexed(n.target);
         if (ty.k !== 'Array') fail(`only the items of an Array can be replaced, not those of ${T.show(ty)}`, n);
         this.must(this.value(n.value, item), item, n.value);
@@ -1267,10 +1269,24 @@ export class FnGen {
     const ty = n.obj.k === 'name' && !this.lookup(n.obj.name) ? this.c.typeOfName(n.obj) : null;
     if (ty) return this.construct(n.name, ty, [], exp, n);
     const rec = this.value(n.obj);
-    const at = rec.k === 'record' ? rec.fields.findIndex((f) => f[0] === n.name) : -1;
-    if (at < 0) fail(`${T.show(rec)} has no field ${n.name}`, n);
+    const at = this.fieldAt(rec, n);
     this.op(['FIELD', this.b.tid(rec), at], 0, rec.fields[at][1]);
     return rec.fields[at][1];
+  }
+
+  fieldAt(ty, n) {
+    const at = ty.fields?.findIndex((f) => f[0] === n.name) ?? -1;
+    return at < 0 ? fail(`${T.show(ty)} has no field ${n.name}`, n) : at;
+  }
+
+  /** `obj.name = value`: give a field of an object another value. */
+  replace(target, n) {
+    const ty = this.value(target.obj), at = this.fieldAt(ty, target);
+    const [name, item, mut] = ty.fields[at];
+    if (ty.k !== 'object') fail(`the fields of a record do not change: declare ${T.show(ty)} as an object with \`mut ${name}\``, target);
+    if (!mut) fail(`${name} is not declared \`mut\` in ${T.show(ty)}`, target);
+    this.must(this.value(n.value, item), item, n.value);
+    this.op(['PUT', this.b.tid(ty), at], -2);
   }
 
   /** Build an enum, Option or Result case. `ty` is the qualifying type, if written. */
@@ -1305,7 +1321,7 @@ export class FnGen {
   args(call, params) {
     if (call.args.length !== params.length) fail(`expected ${params.length} argument(s), found ${call.args.length}`, call);
     call.args.forEach((a, i) => {
-      if (a.name) fail('named arguments are only for record construction', call);
+      if (a.name) fail('named arguments are only for making a record or an object', call);
       this.must(this.value(a.value, params[i]), params[i], a.value, 'argument');
     });
   }
@@ -1345,7 +1361,7 @@ export class FnGen {
       if (BUILTIN_FNS[callee.name]) return this.importCall(BUILTIN_FNS[callee.name], n.args, exp, n, null, defer);
       noDefer('a constructor');
       const ty = this.c.typeOfName(callee);
-      if (ty?.k === 'record') return this.record(ty, n);
+      if (ty?.fields) return this.record(ty, n);
       if (isUpper(callee.name) && !callee.targs) return this.construct(callee.name, null, n.args, exp, n);
       fail(`unknown function ${callee.name}`, n);
     }
@@ -1372,10 +1388,11 @@ export class FnGen {
   }
 
   record(ty, n) {
+    if (ty.k === 'object') this.impure(n, 'making an object');
     if (n.args.length !== ty.fields.length) fail(`${T.show(ty)} has ${ty.fields.length} field(s), found ${n.args.length}`, n);
     n.args.forEach((a, i) => {
       const [fname, fty] = ty.fields[i];
-      if (a.name !== fname) fail(`record fields are written in declaration order as name = value; expected ${fname}`, n);
+      if (a.name !== fname) fail(`fields are written in declaration order as name = value; expected ${fname}`, n);
       this.must(this.value(a.value, fty), fty, a.value, `field ${fname}`);
     });
     this.op(['RECORD', this.b.tid(ty)], 1 - ty.fields.length, ty);
@@ -1462,7 +1479,7 @@ export class FnGen {
       let ty = recv;
       if (i > 0 || !recv) {
         const a = argNodes[i - (recv ? 1 : 0)];
-        if (!a.k && a.name) fail('named arguments are only for record construction', node);
+        if (!a.k && a.name) fail('named arguments are only for making a record or an object', node);
         const wants = cands.map((c) => T.subst(c.params[i], c.binds));
         ty = this.value(a.k ? a : a.value, wants.every((w) => w && w === wants[0]) ? wants[0] : undefined);
       }

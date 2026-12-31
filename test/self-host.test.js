@@ -89,7 +89,8 @@ function treeLines(decls) {
       case 'let': return node(pos, `let ${e.mut ? 'mut ' : ''}${e.binding}`, type(e.type), expr(e.value));
       case 'assign': return node(pos, `assign ${e.name}`, expr(e.value));
       case 'index': return node(pos, 'index', expr(e.obj), expr(e.at));
-      case 'put': return node(pos, 'put', expr(e.target.obj), expr(e.target.at), expr(e.value));
+      case 'put': if (e.target.k === 'member') return node(pos, `replace ${e.target.name}`, expr(e.target.obj), expr(e.value));
+        return node(pos, 'put', expr(e.target.obj), expr(e.target.at), expr(e.value));
       case 'defer': case 'spawn': return node(pos, e.k, expr(e.call));
       case 'if': return node(pos, 'if', expr(e.cond), expr(e.then), expr(e.otherwise));
       case 'loop': return node(pos, 'loop', expr(e.body));
@@ -105,6 +106,7 @@ function treeLines(decls) {
     const head = `${d.k === 'routine' ? (d.task ? 'task' : 'fn') : d.k} ${d.name}${d.wire ? ' wire' : ''}`;
     if (d.k === 'enum') show(0, d.pos, head, d.variants.map((v) => node(v.pos, `case ${v.name}${v.tag === null ? '' : ` = ${v.tag}`}`, v.fields.map(type))));
     else if (d.k === 'record') show(0, d.pos, head, d.fields.map(field));
+    else if (d.k === 'object') show(0, d.pos, head, d.fields.map((f) => node(f.pos, `${f.mut ? 'mut ' : ''}field ${f.name}`, type(f.type))));
     else if (d.k === 'newtype') show(0, d.pos, `${head} where ${d.pred}`, type(d.base));
     else show(0, d.pos, head, d.params.map(field), type(d.ret), expr(d.body));
   }
@@ -135,6 +137,7 @@ function typeLines(decls) {
 function tableLines(c) {
   const line = (d) => {
     const head = `${d.key} ${!!d.flags}`;
+    if (d.tag === 0x1d) return ['object', d.key, ...d.fields.map((f) => `${f.mut ? 'mut ' : ''}${f.name}:${f.type}`)].join(' ');
     if (d.fields) return `record ${[head, ...d.fields.map((f) => `${f.name}:${f.type}`)].join(' ')}`;
     if (d.cases) return `enum ${[head, ...d.cases.map((v) => `${v.name}=${v.wireTag}(${v.fields})`)].join(' ')}`;
     if (d.args) return `${d.tag} ${d.args}`;
@@ -223,7 +226,9 @@ test('both parsers read the odd corners alike', () => {
   const declarations = [
     '', ';\n;', 'enum A {}', 'enum A { ; B ; C(Int) = 1\n\nD(Int, (A, B)) = 0x1f\n}\n', '@wire\nenum A { B = 1 }', 'record R {}',
     'record R { a: Int; b: List<Map<Int,\n ()>,>\n c: () }', '@wire newtype N(String) where ok', 'fn f() -> Unit {}; task g(a: Int, b: B,) -> (A, B) { a }',
+    'object O { mut a: Int; b: O\n mut c: Int }', 'object O {}',
     // errors
+    'object', 'object O { mut }', 'object O { mut mut a: Int }', 'object O { let a: Int }', 'record R { a: Int; mut b: Int }', '@wire object O { a: Int }',
     'x', '5', '"s"', 'b"s"', '@', '@x enum A {}', '@wire fn f() -> Unit {}', 'enum {}', 'enum A', 'enum A { 1 }', 'enum A { B = x }', 'enum A { B C }',
     'enum A { B(Int }', 'record R { a }', 'record R { a: 1 }', 'record R { a: (Int) }', 'record R { a: Int, b: Int }', 'newtype N(String)',
     'newtype N String where a', 'newtype N(String) where 1', 'fn', 'fn f', 'fn f()', 'fn f() -> {}', 'fn f(a) -> A {}', 'fn f(a: A b: B) -> A {}',
@@ -233,6 +238,7 @@ test('both parsers read the odd corners alike', () => {
     '1 + 2 * 3 - 4 % 5 / 6', 'a || b && c == d < e + f', '!a.b(-c)?.d', '- - 1', '!-x()', 'a +\n\nb', 'a\n+ b', '(1, 2)', '((1))', '()', '[]', '[1,\n2,\n]',
     'f(a = 1, b, c = d == e,)', 'f(\n)', 'process.spawn("x").if', 'Map<Int, String>.new()', 'A < B', 'A < B > (c)', 'A<B>(c)', 'A<B, C', 'A<1>.x', 'a<B>.c', 'A<B>', 'f(A<B>)', 'A<B> + c', 'A<B>\n.c()',
     '"a\\(b)c\\("d\\(e)")"', '"\\(a b)"', '"\\()"', '"\\(1 +)"', 'b"x"', '0x10', 'true; false', 'a;', 'a;;', 'a\n;\n', '{ a; }', '{}',
+    'a.b = c', 'a.b.c = d.e = f', 'a().b = c', 'a[1].b = c', 'a.b[1] = c', '(a.b) = c', 'a.b() = c', 'a?.b =\nc', 'a.b = ', 'f(a.b = c)', 'match a { x => a.b = c }',
     'let a = 1', 'let mut a: Int = 1', 'let (a, b) = c', 'let (a, b): (A, B) = c', 'a = b', 'a = b = c', 'a == b', 'defer a.close()', 'spawn f(1)?',
     'if a { b }', 'if a { b } else { c }', 'if a { b }\n\nelse if c { d }\nelse { e }', 'if a { b }\n\nc', 'loop { break; continue }', 'for x in xs { x }',
     'return', 'return 1', 'return; 1', 'f(return, [return])', '{ return }', '(return)', 'match a { }', 'match a { A => 1; B.C(x, _,) =>\n 2\n _ => 3 }',
@@ -271,6 +277,12 @@ test('both compilers resolve and refuse the same declarations', () => {
     main + 'record R { a: Int; a: Int }', main + 'record R { a: B }\nrecord B { c: C; d: D }\nenum C { X }\nrecord D { c: C }', main + 'enum E {}', main + 'enum E { a }', main + 'enum E { A; A }', main + 'enum E { A = 1 }',
     main + 'enum E { A(Nope) = 1 }', main + 'enum E { A(Nope); B; B }', main + 'enum E { A((Int, Bytes), List<E>); B }',
     main + 'record A { b: Option<B> }\nrecord B { a: List<A>; c: C }\nenum C { X(Map<Int, B>); Y(D) }\nrecord D { a: Int }\nfn f(x: List<C>, y: D) -> Option<A> { None }', main + pairs,
+    // objects
+    main + 'object O { mut a: Int; b: String }\nfn f(o: O) -> Option<O> { None }', main + 'object O { a: Int; mut a: Int }', main + 'object O { a: Nope }',
+    main + 'object O { mut next: Option<O>; all: List<O> }\nfn f(o: O) -> Unit {}', main + 'object O { mut next: O }', main + 'object O { r: R }\nrecord R { o: O }',
+    main + 'object O { mut r: Option<R> }\nrecord R { o: O }\nfn f(r: R) -> Unit {}', main + 'object O {}\nfn f(a: Set<O>) -> Unit {}', main + 'object O { mut o: Option<O> }\nfn f(a: Map<O, Int>) -> Unit {}',
+    main + 'object O {}\nfn f(a: Set<(Int, Option<O>)>) -> Unit {}', main + 'object O {}\n@wire record W { o: O }', main + 'object O {}\nfn f(a: Source<O>) -> Unit {}',
+    main + 'newtype N(String) where f\nobject O {}\nfn f(s: String) -> Bool { g(None) }\nfn g(o: Option<O>) -> Bool { true }', main + 'object List {}', main + 'object O {}\nrecord O {}',
     // wire
     main + '@wire enum E { A }', main + '@wire enum E { A = 1; B }', main + '@wire enum E { A = 1; B = 0x1 }', main + '@wire enum E { A = 4294967295; B = 0xffff_fffe }', main + '@wire enum E { A = 4294967296 }',
     main + '@wire enum E { A = 9223372036854775808 }', main + '@wire enum E { A = 0x7fffffffffffffff }', main + '@wire enum E { A = 0x8000000000000000 }', main + '@wire enum E { A = 0x1_0000_0000_0000_0000 }', main + '@wire enum E { A = 007; B = 7 }',
@@ -294,6 +306,8 @@ test('both compilers generate and refuse the same code', () => {
   const decls = `
 record P { x: Int; y: String }
 record Empty {}
+object Ob { mut n: Int; name: String; mut s: String; mut next: Option<Ob>; mut e: E2; mut p: Shade; mut w: Map<Int, Int> }
+enum Shade { Lit; Dark }
 @wire record W { a: Int }
 @wire enum M { A = 1; B(Int, String) = 2 }
 enum E { A; B(Int); C(E2, Bool, Byte) }
@@ -401,6 +415,16 @@ task main() -> Unit {}
       'match e { Y(1, 2) => 1; Y(a, 2) => a; X => 3; Y(_, b) => b }', 'match e { Y(1, _) => 1; Y(_, 2) => 2; _ => 3 }', 'match (e, (k, o)) { (X, (On, Some(3))) => 1; (Y(a, _), (_, Some(b))) => a + b; (_, (Off, _)) => 3; _ => 4 }', 'match (1, 2) { (1, _) => 1; (_, 2) => 2; (a, b) => a - b }', 'match (k, 1) { (On, 1) => 1 }', 'match k { On => 1; On => 2; Off => 3 }']
       .map((what) => `${decls}enum K { On; Off }\nfn f(k: K, e: E2, o: Option<Int>) -> Int { ${what} }`),
     task('let t = timer.start(0, 1); match t { x => x.close() }'), task('let t = timer.start(0, 1); match t { x => {} }; t.close()'), task('let t = timer.start(0, 1); match t { _ => {} }'),
+    // objects
+    ...['q.n = 1', 'q.n = q.n + 1; q.n = q.n - 1', 'q.n = "s"', 'q.n = None', 'q.name = "s"', 'q.nope = 1', 'q.nope', 'q.s = "\\(q.name)\\(q.n)"', 'q.next = Some(q)', 'q.next = None', 'q.next = q', 'q.e = X', 'q.e = Y(1, 2)', 'q.e = Nope', 'q.p = Lit; if q.p == Dark { q.p = Shade.Dark }',
+      'q.w.set(1, 2); q.w = Map<Int, Int>.new()', 'p.x = 1', '(p.x, 1).x = 1', 'nope.x = 1', 'P.x = 1', 'q = q', 'q.n = return', 'q.n = stop()', 'stop().n = 1', 'let v = { q.n = 1 }', 'let v = { q.n = 1; q.n }', '{ q.n = 1 }; ()',
+      'match q.next { Some(r) => { r.n = 1; q.next = r.next; r.next = None }; None => {} }', 'match q { r => { r.n = 1 } }', 'match q.p { Lit => 1; Dark => 2 };', 'let v = q == q; let w = q != q; let x = q.next == Some(q); let y = [q] == [q]', 'let v = q < q', 'let r = q; r.n = 2',
+      'for i in 3 { q.n = q.n + i }', 'loop { if q.n > 3 { break }; q.n = q.n + 1 }', 'if q.n = 1 {}', 'unit(q.n = 1)', 'q.w.set(q.n, { q.n = 2; q.n })', 'q.n()', 'Ob()', 'Ob(n = 1)', 'Ob(1, 2, 3, 4, 5, 6, 7)', 'q.next?', 'let v = Set<Ob>.new()', 'let v = Array<Ob>.new(); v.push(q); v[0].n = v[0].n + 1',
+      'let r = Ob(n = 1, name = "a", s = "b", next = None, e = X, p = Lit, w = Map<Int, Int>.new()); r.next = Some(r)', 'let r = Ob(n = 1, name = "a", s = "b", next = None, e = X, p = 5, w = Map<Int, Int>.new())', 'let r = Ob(n = 1, s = "a", name = "b", next = None, e = X, p = Lit, w = Map<Int, Int>.new())',
+    ].map((what) => fn(what, '(a: Int, q: Ob, p: P) -> Unit')),
+    task('let q: Option<Ob> = None; match q { Some(r) => { r.n = work(r.n); r.s = "\\(work(1))" }; None => {} }'), task('defer Ob(n = 1)'), task('let q: Option<Ob> = None; match q { Some(r) => { defer r.w.set(1, r.n); r.n = 2; quiet() }; None => {} }'),
+    `${decls}object H { mut t: Timer }\ntask f(h: H) -> Unit { h.t = timer.start(0, 1); let t = h.t; wait { t.Tick => {} }; h.t.close() }`, `${decls}object H { t: Timer }\ntask f() -> Unit { let t = timer.start(0, 1); let h = H(t = t) }`,
+    ...['let o = Ob0(n = 1); true', 'Ob0(n = 1).n == 1', 'Ob0(n = 1) == Ob0(n = 1)', 'Ob0(n = 1).n = 2; true', 'Ob0(m = 1).n == 1'].map((what) => pure(what).replace('record Empty {}', 'record Empty {}\nobject Ob0 { mut n: Int }')),
     // declared types that a body is first to use
     `${decls}record A1 { b: Option<A2> }\nrecord A2 { a: List<A1> }\nfn f() -> Unit { let v = [A2(a = [])]; let w = (A1(b = None), v) }`, `${decls}enum Q { A }\nfn f() -> Unit { let v = A }`,
   ];

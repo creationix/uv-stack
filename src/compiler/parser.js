@@ -75,7 +75,7 @@ class Parser {
     }
     if (this.eat('record', 'kw')) {
       const name = this.ident();
-      return { k: 'record', name, wire, fields: this.braced(() => this.field()), pos };
+      return { k: 'record', name, wire, fields: this.braced(() => this.kw('mut') ? this.err('the fields of a record do not change: declare it as an object to have `mut` ones') : this.field()), pos };
     }
     if (this.eat('newtype', 'kw')) {
       const name = this.ident();
@@ -86,6 +86,10 @@ class Parser {
       return { k: 'newtype', name, wire, base, pred: this.ident('a predicate function'), pos };
     }
     if (wire) this.err('@wire applies to enum, record and newtype declarations');
+    if (this.eat('object', 'kw')) {
+      const name = this.ident();
+      return { k: 'object', name, wire, pos, fields: this.braced(() => { const mut = this.eat('mut', 'kw'); return { ...this.field(), mut }; }) };
+    }
     if (this.kw('fn') || this.kw('task')) {
       const task = this.toks[this.i++].v === 'task';
       const name = this.ident();
@@ -189,7 +193,7 @@ class Parser {
       return { k: 'assign', name, value: this.expr(), pos };
     }
     const e = this.expr();
-    if (e.k === 'index' && this.eat('=')) return { k: 'put', target: e, value: this.expr(), pos: e.pos };
+    if ((e.k === 'index' || e.k === 'member') && this.eat('=')) return { k: 'put', target: e, value: this.expr(), pos: e.pos };
     return e;
   }
 
