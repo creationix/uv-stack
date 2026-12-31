@@ -34,7 +34,7 @@ const PUSHES = {
   EQ: Bool, EQ_BYTES: Bool, IS: Bool, ENCODE: Bytes, ENCODE_JSON: Bytes, BASE: Str,
 };
 const PUSHES_NOTHING = new Set(['SET', 'DROP', 'PUT', 'RET', 'FAIL', 'RESUME']);
-const isUpper = (s) => /^[A-Z]/.test(s);
+const isUpper = (s) => s >= 'A' && s < '[';
 /** The equality opcode for a type, or null when it needs the structural core.equal. */
 const eqOp = (ty) => (ty === Str || ty === Bytes || ty.k === 'newtype' ? 'EQ_BYTES' : isRef(ty) || ty === Unit ? null : 'EQ');
 const ORDER = { '<': 'LT', '>': 'GT', '<=': 'LE', '>=': 'GE' };
@@ -104,7 +104,8 @@ export class Compiler {
   constructor(decls, prefix, catalog) {
     this.decls = decls;
     this.prefix = prefix;
-    this.catalog = catalog;
+    this.catalog = new Map(); // the entries of each key, which may be overloaded
+    for (const entry of catalog) { const same = this.catalog.get(entry.key); if (same) same.push(entry); else this.catalog.set(entry.key, [entry]); }
     this.b = new Builder();
     this.typeDecls = new Map();
     this.userTypes = new Map();
@@ -282,8 +283,14 @@ export class Compiler {
   }
   /** Every sum type that declares a case with this name. */
   enumsWithCase(name) {
-    const all = [...this.typeDecls.keys()].map((n) => this.userType(n)).concat([...SOURCE_NAMES.values()]);
-    return all.filter((ty) => ty.k === 'enum' && ty.cases.some((c) => c.name === name));
+    if (!this.caseOwners) {
+      this.caseOwners = new Map();
+      for (const ty of [...[...this.typeDecls.keys()].map((n) => this.userType(n)), ...SOURCE_NAMES.values()]) {
+        if (ty.k !== 'enum') continue;
+        for (const c of ty.cases) { const owners = this.caseOwners.get(c.name); if (owners) owners.push(ty); else this.caseOwners.set(c.name, [ty]); }
+      }
+    }
+    return this.caseOwners.get(name) ?? [];
   }
 }
 
@@ -821,7 +828,7 @@ export class FnGen {
 
   /** Emit a call to a monomorphic catalog import whose arguments are already on the stack. */
   native(key, params, result) {
-    const entry = this.c.catalog.find((e) => e.key === key);
+    const entry = this.c.catalog.get(key)[0];
     const binds = {};
     paramsOf(entry, params.length).forEach((p, i) => T.unify(p, params[i], binds));
     if (this.r.mode === 2 && !purityOf(entry, binds)) fail(`${key} is not allowed in validator code`);
@@ -1374,7 +1381,7 @@ export class FnGen {
       }
       const ty = this.c.typeOfName(obj);
       if (ty) { noDefer('a type operation'); return this.staticCall(ty, name, n, exp); }
-      const ns = NAMESPACES[obj.name] ?? (this.c.catalog.some((e) => e.key === `${obj.name}.${name}`) ? obj.name : fail(`unknown name ${obj.name}`, obj));
+      const ns = NAMESPACES[obj.name] ?? (this.c.catalog.has(`${obj.name}.${name}`) ? obj.name : fail(`unknown name ${obj.name}`, obj));
       let args = n.args;
       if (ns === 'tcp' && name === 'listen' && args.length === 2) args = [...args, { name: null, value: { k: 'int', v: 128n, pos: n.pos } }];
       if (ns === 'udp' && name === 'bind' && args.length === 2) {
@@ -1425,7 +1432,7 @@ export class FnGen {
     // Type operations on built-in scalars and text, e.g. String.join(parts, sep), Int.parse(s).
     const key = VALUE_METHODS[ty.k] && `${VALUE_METHODS[ty.k]}.${name}`;
     const typeKey = ty === Int ? `core.int.${name}` : key;
-    if (typeKey && this.c.catalog.some((e) => e.key === typeKey)) return this.importCall(typeKey, n.args, exp, n);
+    if (typeKey && this.c.catalog.has(typeKey)) return this.importCall(typeKey, n.args, exp, n);
     return fail(`${T.show(ty)} has no operation ${name}`, n);
   }
 
@@ -1456,7 +1463,7 @@ export class FnGen {
     if (recv.k === 'opaque') key = name === 'close' || name === 'released' ? `handle.${name}` : `${HANDLE_FAMILY[recv.key] ?? 'handle'}.${name}`;
     else if (recv.k === 'Source' && name === 'dispose') key = 'source.dispose';
     else if (VALUE_METHODS[recv.k]) key = `${VALUE_METHODS[recv.k]}.${name}`;
-    if (!key || !this.c.catalog.some((e) => e.key === key)) fail(`${T.show(recv)} has no method ${name}`, n);
+    if (!key || !this.c.catalog.has(key)) fail(`${T.show(recv)} has no method ${name}`, n);
     return this.importCall(key, n.args, exp, n, recv, defer);
   }
 
@@ -1466,7 +1473,7 @@ export class FnGen {
    */
   importCall(key, argNodes, exp, node, recv = null, defer = false) {
     const total = argNodes.length + (recv ? 1 : 0);
-    let cands = this.c.catalog.filter((e) => e.key === key).map((entry) => ({ entry, params: paramsOf(entry, total), binds: {} }));
+    let cands = (this.c.catalog.get(key) ?? []).map((entry) => ({ entry, params: paramsOf(entry, total), binds: {} }));
     if (cands.length === 0) fail(`unknown operation ${key}`, node);
     cands = cands.filter((c) => c.params.length === total);
     if (cands.length === 0) fail(`${key} does not take ${total} argument(s)`, node);

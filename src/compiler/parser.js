@@ -1,9 +1,9 @@
 // Recursive-descent parser for the source grammar. Every node carries `pos`.
 import { lex, CompileError } from './lexer.js';
 
-const COMPARE = new Set(['<', '<=', '>', '>=']);
-const EQUALITY = new Set(['==', '!=']);
-const isUpper = (s) => /^[A-Z]/.test(s);
+/** How tightly each binary operator binds. */
+const BINDS = new Map([['||', 1], ['&&', 2], ['==', 3], ['!=', 3], ['<', 4], ['<=', 4], ['>', 4], ['>=', 4], ['+', 5], ['-', 5], ['*', 6], ['/', 6], ['%', 6]]);
+const isUpper = (s) => s >= 'A' && s < '[';
 
 export function parse(source) {
   return new Parser(lex(source)).module();
@@ -199,22 +199,21 @@ class Parser {
 
   // ------------------------------------------------------------- expressions
 
-  expr() { return this.binary(0); }
+  expr() { return this.binary(1); }
 
-  binary(level) {
-    const LEVELS = [['||'], ['&&'], EQUALITY, COMPARE, ['+', '-'], ['*', '/', '%']];
-    if (level === LEVELS.length) return this.unary();
-    const ops = LEVELS[level], has = (v) => (ops.has ? ops.has(v) : ops.includes(v));
-    let left = this.binary(level + 1);
-    while (this.tok.t === 'op' && has(this.tok.v)) {
-      const pos = this.tok, op = this.toks[this.i++].v;
+  /** An expression of operators that bind at least as tightly as `least`. */
+  binary(least) {
+    let left = this.unary();
+    for (;;) {
+      const pos = this.tok, binds = pos.t === 'op' ? BINDS.get(pos.v) : undefined;
+      if (binds === undefined || binds < least) return left;
+      this.i++;
       this.nl();
-      left = { k: 'binary', op, left, right: this.binary(level + 1), pos };
-      if ((ops === EQUALITY || ops === COMPARE) && this.tok.t === 'op' && has(this.tok.v)) {
+      left = { k: 'binary', op: pos.v, left, right: this.binary(binds + 1), pos };
+      if ((binds === 3 || binds === 4) && this.tok.t === 'op' && BINDS.get(this.tok.v) === binds) {
         this.err('comparisons cannot be chained without parentheses');
       }
     }
-    return left;
   }
 
   unary() {

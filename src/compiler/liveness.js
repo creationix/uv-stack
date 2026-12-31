@@ -4,77 +4,118 @@
 // cleanup handler counts, as it does in the verifier, so the arguments a
 // defer captured stay live wherever unwinding could need them.
 //
+// It is found first for whole blocks, runs of instructions that control enters
+// only at the start and that unwind to one place, and then for the
+// instructions of each. A set of locals is a row of bits.
+//
 // The peephole pass uses it to remove stores nothing reads, and the compiler
 // to let locals of one type share a slot when they are never live together.
 
 /** Instructions after which control never falls through. */
 export const ENDS = new Set(['JMP', 'RET', 'RETR', 'RET_UNIT', 'FAIL', 'SWITCH', 'SELECT', 'AWAIT', 'WAIT_EVENT', 'RESUME']);
-const JUMPS = new Set(['JMP', 'JTRUE', 'JFALSE', 'JILT', 'JIGE', 'JIGT', 'JILE', 'JEQ', 'JNE']);
 
-export const targetsOf = (ins) => {
-  if (JUMPS.has(ins[0])) return [ins[1]];
-  if (ins[0] === 'SWITCH' || ins[0] === 'AWAIT') return ins[2];
-  if (ins[0] === 'SELECT') return [ins[2], ...ins[3].map((arm) => arm[1])];
-  if (ins[0] === 'WAIT_EVENT') return ins[1].map((arm) => arm[2]);
-  return [];
-};
-
-const STORES = new Set(['SET', 'SETR', 'TEE', 'TEER']);
-
-/** The locals an instruction reads, and the one it writes. */
-function access(ins) {
+/** Call `fn` with each place an instruction can jump to. */
+export function eachTarget(ins, fn) {
   switch (ins[0]) {
-    case 'GET': case 'GETR': return { use: [ins[1]] };
-    case 'SET': case 'SETR': case 'TEE': case 'TEER': return { use: [], def: ins[1] };
-    case 'INC': return { use: [ins[1]], def: ins[1] }; // can trap on overflow, so it is never removed
-    case 'WAIT_EVENT': return { use: ins[1].map((arm) => arm[0]) };
-    default: return null;
+    case 'JMP': case 'JTRUE': case 'JFALSE': case 'JILT': case 'JIGE': case 'JIGT': case 'JILE': case 'JEQ': case 'JNE': fn(ins[1]); break;
+    case 'SWITCH': case 'AWAIT': for (const to of ins[2]) fn(to); break;
+    case 'SELECT': fn(ins[2]); for (const arm of ins[3]) fn(arm[1]); break;
+    case 'WAIT_EVENT': for (const arm of ins[1]) fn(arm[2]); break;
   }
 }
 
-/** Every local an instruction names, rewritten through `fn`. */
-function renamed(ins, fn) {
-  if (ins[0] === 'WAIT_EVENT') return ['WAIT_EVENT', ins[1].map(([slot, kind, target]) => [fn(slot), kind, target])];
-  if (access(ins)) return [ins[0], fn(ins[1]), ...ins.slice(2)];
-  return ins;
+/** The local an instruction reads, or -1. A WAIT_EVENT reads the one of each arm instead. */
+function readBy(ins) {
+  switch (ins[0]) {
+    case 'GET': case 'GETR': case 'INC': return ins[1]; // INC can trap on overflow, so it is never removed
+    default: return -1;
+  }
 }
+/** The local an instruction writes, or -1. */
+function writtenBy(ins) {
+  switch (ins[0]) {
+    case 'SET': case 'SETR': case 'TEE': case 'TEER': case 'INC': return ins[1];
+    default: return -1;
+  }
+}
+
+const has = (bits, x) => (bits[x >> 5] >>> (x & 31)) & 1;
+const add = (bits, x) => { bits[x >> 5] |= 1 << (x & 31); };
 
 /**
- * Live locals before each instruction, as sets of local indices, and the
- * locals live after each one: on its normal successors (`after`), and also
- * at its cleanup handler (`afterAny`).
+ * Call `visit(i, local, live, dead)` for each instruction that writes a local. `live` has a
+ * bit for each local that is live after it, on its normal successors and at its cleanup
+ * handler, and is good for the length of the call. `dead` says that nothing reads the
+ * local it wrote.
  */
-export function liveness(code, cleanups) {
+function eachWrite(code, cleanups, visit) {
   const n = code.length;
-  const succ = code.map((ins, i) => {
-    const out = [...targetsOf(ins)];
-    if (!ENDS.has(ins[0]) && i + 1 < n) out.push(i + 1);
-    return out;
-  });
-  const handler = code.map((_, i) => cleanups.find(([a, b]) => a <= i && i < b)?.[2]);
-  const live = code.map(() => new Set());
-  const after = (i) => {
-    const out = new Set();
-    for (const s of succ[i]) for (const x of live[s]) out.add(x);
-    return out;
-  };
+  let locals = 0;
+  const starts = new Uint8Array(n + 1);
+  starts[0] = 1;
+  const start = (at) => { starts[at] = 1; };
+  for (const [from, to, handler] of cleanups) { start(from); start(to); start(handler); }
+  for (let i = 0; i < n; i++) {
+    const ins = code[i];
+    locals = Math.max(locals, readBy(ins) + 1, writtenBy(ins) + 1);
+    if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) locals = Math.max(locals, arm[0] + 1);
+    eachTarget(ins, start);
+    if (ENDS.has(ins[0]) || ins[0][0] === 'J') start(i + 1);
+  }
+  const words = (locals + 31) >> 5;
+  if (words === 0) return;
+
+  const first = [], block = new Int32Array(n);
+  for (let i = 0; i < n; i++) { if (starts[i]) first.push(i); block[i] = first.length - 1; }
+  const blocks = first.length;
+  first.push(n);
+  // What is live where each block starts begins as what it reads before writing.
+  const rows = (count) => Array.from({ length: count }, () => new Uint32Array(words));
+  const live = rows(blocks), written = rows(blocks), next = [], unwinds = new Int32Array(blocks).fill(-1);
+  for (let b = 0; b < blocks; b++) {
+    const reads = live[b], writes = written[b];
+    for (let i = first[b]; i < first[b + 1]; i++) {
+      const ins = code[i], read = readBy(ins), write = writtenBy(ins);
+      if (read >= 0 && !has(writes, read)) add(reads, read);
+      if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) if (!has(writes, arm[0])) add(reads, arm[0]);
+      if (write >= 0) add(writes, write);
+    }
+    const last = code[first[b + 1] - 1], to = [];
+    eachTarget(last, (at) => to.push(block[at]));
+    if (!ENDS.has(last[0]) && b + 1 < blocks) to.push(b + 1);
+    next.push(to);
+    for (const [from, end, handler] of cleanups) if (from <= first[b] && first[b] < end) { unwinds[b] = block[handler]; break; }
+  }
   for (let changed = true; changed;) {
     changed = false;
-    for (let i = n - 1; i >= 0; i--) {
-      const a = access(code[i]);
-      const set = after(i);
-      if (a?.def !== undefined) set.delete(a.def);
-      if (handler[i] !== undefined) for (const x of live[handler[i]]) set.add(x);
-      for (const x of a?.use ?? []) set.add(x);
-      if (set.size !== live[i].size) { live[i] = set; changed = true; }
+    for (let b = blocks - 1; b >= 0; b--) {
+      const mine = live[b], writes = written[b];
+      for (let w = 0; w < words; w++) {
+        let after = 0;
+        for (const to of next[b]) after |= live[to][w];
+        const now = mine[w] | (after & ~writes[w]) | (unwinds[b] < 0 ? 0 : live[unwinds[b]][w]);
+        if (now >>> 0 !== mine[w]) { mine[w] = now; changed = true; }
+      }
     }
   }
-  const afterAny = (i) => {
-    const out = after(i);
-    if (handler[i] !== undefined) for (const x of live[handler[i]]) out.add(x);
-    return out;
-  };
-  return { live, after, afterAny };
+
+  const now = new Uint32Array(words);
+  for (let b = 0; b < blocks; b++) {
+    const held = unwinds[b] < 0 ? null : live[unwinds[b]]; // live all through, for the handler
+    now.fill(0);
+    for (const to of next[b]) for (let w = 0; w < words; w++) now[w] |= live[to][w];
+    for (let i = first[b + 1] - 1; i >= first[b]; i--) {
+      const ins = code[i], read = readBy(ins), write = writtenBy(ins);
+      const dead = write >= 0 && read < 0 && !has(now, write);
+      if (held && i === first[b + 1] - 1) for (let w = 0; w < words; w++) now[w] |= held[w];
+      if (write >= 0) {
+        visit(i, write, now, dead);
+        if (!held || !has(held, write)) now[write >> 5] &= ~(1 << (write & 31));
+      }
+      if (read >= 0) add(now, read);
+      if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) add(now, arm[0]);
+    }
+  }
 }
 
 /**
@@ -83,12 +124,12 @@ export function liveness(code, cleanups) {
  * set to null, or null when every store is read.
  */
 export function deadStores(code, cleanups) {
-  const { after } = liveness(code, cleanups);
   let out = null;
-  code.forEach((ins, i) => {
-    if (!STORES.has(ins[0]) || after(i).has(ins[1])) return;
+  eachWrite(code, cleanups, (i, _local, _live, dead) => {
+    if (!dead) return;
     out ??= [...code];
-    out[i] = ins[0] === 'SET' ? ['DROP'] : ins[0] === 'SETR' ? ['DROPR'] : null;
+    const op = code[i][0];
+    out[i] = op === 'SET' ? ['DROP'] : op === 'SETR' ? ['DROPR'] : null;
   });
   return out;
 }
@@ -101,27 +142,35 @@ export function deadStores(code, cleanups) {
  * code and the type of each slot.
  */
 export function shareSlots(code, cleanups, types, nparams) {
-  const { afterAny } = liveness(code, cleanups);
   // Two locals interfere if one is written while the other is live.
-  const clash = types.map(() => new Set());
-  const named = new Set();
-  code.forEach((ins, i) => {
-    const a = access(ins);
-    if (!a) return;
-    for (const x of a.use) named.add(x);
-    if (a.def === undefined) return;
-    named.add(a.def);
-    for (const y of afterAny(i)) if (y !== a.def) { clash[a.def].add(y); clash[y].add(a.def); }
+  const words = (types.length + 31) >> 5;
+  const clash = types.map(() => new Uint32Array(words));
+  const named = new Uint8Array(types.length);
+  for (const ins of code) {
+    if (ins[0] === 'WAIT_EVENT') for (const arm of ins[1]) named[arm[0]] = 1;
+    else { const local = Math.max(readBy(ins), writtenBy(ins)); if (local >= 0) named[local] = 1; }
+  }
+  eachWrite(code, cleanups, (_i, local, live) => {
+    const mine = clash[local];
+    for (let w = 0; w < live.length; w++) {
+      mine[w] |= live[w];
+      for (let bits = live[w]; bits; bits &= bits - 1) add(clash[(w << 5) + 31 - Math.clz32(bits & -bits)], local);
+    }
   });
   const slot = new Array(types.length);
   const members = [];
   for (let p = 0; p < nparams; p++) { slot[p] = p; members.push([p]); }
   for (let x = nparams; x < types.length; x++) {
-    if (!named.has(x)) continue;
-    let s = members.findIndex((m) => types[m[0]] === types[x] && m.every((y) => !clash[x].has(y)));
+    if (!named[x]) continue;
+    let s = members.findIndex((m) => types[m[0]] === types[x] && m.every((y) => !has(clash[x], y)));
     if (s < 0) { s = members.length; members.push([]); }
     members[s].push(x);
     slot[x] = s;
   }
-  return { code: code.map((ins) => renamed(ins, (x) => slot[x])), types: members.map((m) => types[m[0]]) };
+  const renamed = (ins) => {
+    if (ins[0] === 'WAIT_EVENT') return ['WAIT_EVENT', ins[1].map(([local, kind, target]) => [slot[local], kind, target])];
+    if (readBy(ins) < 0 && writtenBy(ins) < 0) return ins;
+    return ins.length === 2 ? [ins[0], slot[ins[1]]] : [ins[0], slot[ins[1]], ins[2]];
+  };
+  return { code: code.map(renamed), types: members.map((m) => types[m[0]]) };
 }

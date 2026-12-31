@@ -10,7 +10,7 @@
 // rewrite merges instructions that unwind differently, and a handler, which
 // only unwinding reaches, counts as reached.
 
-import { ENDS, targetsOf, deadStores } from './liveness.js';
+import { ENDS, eachTarget, deadStores } from './liveness.js';
 
 const INVERT = { JTRUE: 'JFALSE', JFALSE: 'JTRUE', JILT: 'JIGE', JIGE: 'JILT', JIGT: 'JILE', JILE: 'JIGT', JEQ: 'JNE', JNE: 'JEQ' };
 const JUMPS = new Set(['JMP', ...Object.keys(INVERT)]);
@@ -57,16 +57,17 @@ function round(input, tables) {
   }
 
   // Instructions nothing reaches are removed (threading leaves some behind).
-  const reached = new Array(code.length).fill(false);
+  const reached = new Uint8Array(code.length);
   const todo = [0, ...tables.cleanups.map((c) => c[2])];
+  const visit = (to) => { if (!reached[to]) todo.push(to); };
   while (todo.length) {
-    const i = todo.pop();
-    if (i >= code.length || reached[i]) continue;
-    reached[i] = true;
-    todo.push(...targetsOf(code[i]));
-    if (!ENDS.has(code[i][0])) todo.push(i + 1);
+    for (let i = todo.pop(); i < code.length && !reached[i]; i++) {
+      reached[i] = 1;
+      eachTarget(code[i], visit);
+      if (ENDS.has(code[i][0])) break;
+    }
   }
-  if (reached.includes(false)) {
+  if (reached.includes(0)) {
     code = compact(code.map((ins, i) => (reached[i] ? ins : null)), tables);
     changed = true;
   }
@@ -78,10 +79,12 @@ function round(input, tables) {
     changed = true;
   }
 
-  const targeted = new Set(code.flatMap(targetsOf));
-  for (const [a, b, h] of tables.cleanups) targeted.add(a).add(b).add(h);
-  for (const [a, b] of tables.masked) targeted.add(a).add(b);
-  const free = (i) => i < code.length && code[i] && !targeted.has(i); // only reached by falling through
+  const targeted = new Uint8Array(code.length + 1);
+  const target = (at) => { targeted[at] = 1; };
+  for (const ins of code) eachTarget(ins, target);
+  for (const [a, b, h] of tables.cleanups) { target(a); target(b); target(h); }
+  for (const [a, b] of tables.masked) { target(a); target(b); }
+  const free = (i) => i < code.length && code[i] && !targeted[i]; // only reached by falling through
   for (let i = 0; i < code.length; i++) {
     const a = code[i], b = code[i + 1], c = code[i + 2];
     if (!a) continue;
@@ -94,10 +97,10 @@ function round(input, tables) {
     if (PURE[a[0]] && b) {
       // A pure push that is dropped at once, or dropped right after a jump, is no code at all.
       if (b[0] === PURE[a[0]]) {
-        if (free(i + 1)) { code[i] = code[i + 1] = null; } else { code[i] = ['JMP', i + 2]; targeted.add(i + 2); }
+        if (free(i + 1)) { code[i] = code[i + 1] = null; } else { code[i] = ['JMP', i + 2]; target(i + 2); }
         hit(); continue;
       }
-      if (b[0] === 'JMP' && free(i + 1) && code[b[1]]?.[0] === PURE[a[0]]) { code[i] = null; code[i + 1] = ['JMP', b[1] + 1]; targeted.add(b[1] + 1); hit(); continue; }
+      if (b[0] === 'JMP' && free(i + 1) && code[b[1]]?.[0] === PURE[a[0]]) { code[i] = null; code[i + 1] = ['JMP', b[1] + 1]; target(b[1] + 1); hit(); continue; }
     }
 
     // ---- fused instructions

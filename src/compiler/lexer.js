@@ -11,7 +11,9 @@ export class CompileError extends Error {
 
 export const KEYWORDS = new Set(('fn task enum record object newtype where let mut if else loop for in match wait spawn defer ' +
   'return break continue true false').split(' '));
-const PUNCT = ['->', '=>', '==', '!=', '<=', '>=', '&&', '||', ...'+-*/%<>=!.,:;(){}[]?@'];
+const PUNCT2 = new Set(['->', '=>', '==', '!=', '<=', '>=', '&&', '||']);
+const PUNCT1 = new Set('+-*/%<>=!.,:;(){}[]?@');
+const NUMBER = /0x[0-9a-fA-F]+(?:_[0-9a-fA-F]+)*|[0-9]+(?:_[0-9]+)*/y, WORD = /[A-Za-z_][A-Za-z0-9_]*/y, COMMENT = /[^\n]*/y;
 // A newline directly after one of these continues the current construct.
 // `>` is not among them: it also closes type arguments, as in a record's
 // `items: List<Item>`, where the line ends. The parser skips a newline after
@@ -22,10 +24,14 @@ const SIMPLE_ESC = { '\\': 92, '"': 34, n: 10, r: 13, t: 9, 0: 0 };
 export function lex(src, line0 = 1, col0 = 1) {
   const toks = [];
   const open = []; // delimiter stack; newlines are whitespace inside ( and [
-  let p = 0, line = line0, col = col0;
-  const pos = () => ({ line, col });
+  // Only a newline starts a line, so a column is the distance from where its line began.
+  let p = 0, line = line0, base = 1 - col0;
+  const pos = () => ({ line, col: p - base + 1 });
   const err = (msg, at = pos()) => { throw new CompileError(msg, at); };
-  const adv = (n = 1) => { for (let i = 0; i < n; i++) { if (src[p++] === '\n') { line++; col = 1; } else col++; } };
+  const adv = (n = 1) => { p += n; };
+  /** The match of a sticky expression here, stepped over. */
+  const take = (re) => { re.lastIndex = p; const text = re.exec(src)[0]; p += text.length; return text; };
+  const skip = () => { if (src[p++] === '\n') { line++; base = p; } };
   const char = () => (p < src.length ? String.fromCodePoint(src.codePointAt(p)) : ''); // whole, for a message
   const push = (t, v, at) => toks.push({ t, v, line: at.line, col: at.col });
 
@@ -52,9 +58,11 @@ export function lex(src, line0 = 1, col0 = 1) {
   while (p < src.length) {
     const c = src[p], at = pos();
     if (c === ' ' || c === '\t' || c === '\r') { adv(); continue; }
-    if (c === '/' && src[p + 1] === '/') { while (p < src.length && src[p] !== '\n') adv(); continue; }
+    if (c === '/' && src[p + 1] === '/') { take(COMMENT); continue; }
     if (c === '\n') {
       adv();
+      line++;
+      base = p;
       const top = open[open.length - 1], prev = toks[toks.length - 1];
       if (top === '(' || top === '[' || !prev || prev.t === 'nl') continue;
       if (prev.t === 'op' && CONTINUES.has(prev.v)) continue;
@@ -84,7 +92,12 @@ export function lex(src, line0 = 1, col0 = 1) {
         if (p >= src.length || src[p] === '\n') err('unterminated string literal', at);
         const ch = src[p];
         if (ch === '"') { adv(); break; }
-        if (ch !== '\\') { const cp = src.codePointAt(p); cur += String.fromCodePoint(cp); adv(cp > 0xffff ? 2 : 1); continue; }
+        if (ch !== '\\') {
+          const from = p;
+          while (p < src.length && src[p] !== '"' && src[p] !== '\\' && src[p] !== '\n') p++;
+          cur += src.slice(from, p);
+          continue;
+        }
         adv();
         if (src[p] === '(') {
           // interpolation: find the matching parenthesis, skipping nested strings
@@ -92,7 +105,10 @@ export function lex(src, line0 = 1, col0 = 1) {
           let depth = 1;
           while (depth > 0) {
             if (p >= src.length || src[p] === '\n') err('unterminated interpolation', at);
-            if (src[p] === '"') { adv(); while (p < src.length && src[p] !== '"') { if (src[p] === '\\') adv(); adv(); } }
+            if (src[p] === '"') { // only here can the scan step over a newline: the inner source is refused below
+              adv();
+              while (p < src.length && src[p] !== '"') { if (src[p] === '\\') skip(); skip(); }
+            }
             else if (src[p] === '(') depth++;
             else if (src[p] === ')') depth--;
             adv();
@@ -106,21 +122,19 @@ export function lex(src, line0 = 1, col0 = 1) {
       push('str', parts, at);
       continue;
     }
-    if (/[0-9]/.test(c)) {
-      const m = /^(?:0x[0-9a-fA-F]+(?:_[0-9a-fA-F]+)*|[0-9]+(?:_[0-9]+)*)/.exec(src.slice(p));
-      adv(m[0].length);
+    if (c >= '0' && c <= '9') {
+      const digits = take(NUMBER);
       if (/[A-Za-z0-9_]/.test(src[p] ?? '')) err('malformed integer literal', at);
-      push('int', BigInt(m[0].replaceAll('_', '')), at);
+      push('int', BigInt(digits.replaceAll('_', '')), at);
       continue;
     }
-    if (/[A-Za-z_]/.test(c)) {
-      const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(src.slice(p));
-      adv(m[0].length);
-      push(KEYWORDS.has(m[0]) ? 'kw' : 'id', m[0], at);
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_') {
+      const word = take(WORD);
+      push(KEYWORDS.has(word) ? 'kw' : 'id', word, at);
       continue;
     }
-    const op = PUNCT.find((s) => src.startsWith(s, p));
-    if (!op) err(`unexpected character ${JSON.stringify(char())}`);
+    const two = src.slice(p, p + 2), op = PUNCT2.has(two) ? two : c;
+    if (op === c && !PUNCT1.has(c)) err(`unexpected character ${JSON.stringify(char())}`);
     adv(op.length);
     if ('([{'.includes(op)) open.push(op);
     else if (')]}'.includes(op)) open.pop();
