@@ -85,38 +85,47 @@ function round(input, tables) {
   for (const [a, b, h] of tables.cleanups) { target(a); target(b); target(h); }
   for (const [a, b] of tables.masked) { target(a); target(b); }
   const free = (i) => i < code.length && code[i] && !targeted[i]; // only reached by falling through
+  /** Put `ins` in place of instruction `i`, or nothing, and leave out the `more` after it. */
+  const put = (i, ins, more) => { code[i] = ins; for (let k = 1; k <= more; k++) code[i + k] = null; changed = true; };
   for (let i = 0; i < code.length; i++) {
-    const a = code[i], b = code[i + 1], c = code[i + 2];
+    const a = code[i], b = code[i + 1];
     if (!a) continue;
-    const hit = () => { changed = true; };
-
-    if (a[0] === 'JMP' && a[1] === i + 1) { code[i] = null; hit(); continue; }
-    // A conditional branch over a JMP is the opposite branch.
-    if (INVERT[a[0]] && a[1] === i + 2 && b?.[0] === 'JMP' && free(i + 1)) { code[i] = [INVERT[a[0]], b[1]]; code[i + 1] = null; hit(); continue; }
-    if (a[0] === 'NOT' && INVERT[b?.[0]] && (b[0] === 'JTRUE' || b[0] === 'JFALSE') && free(i + 1)) { code[i] = [INVERT[b[0]], b[1]]; code[i + 1] = null; hit(); continue; }
-    if (PURE[a[0]] && b) {
-      // A pure push that is dropped at once, or dropped right after a jump, is no code at all.
-      if (b[0] === PURE[a[0]]) {
-        if (free(i + 1)) { code[i] = code[i + 1] = null; } else { code[i] = ['JMP', i + 2]; target(i + 2); }
-        hit(); continue;
+    const op = a[0];
+    if (op === 'JMP') { if (a[1] === i + 1) put(i, null, 0); continue; }
+    if (!b) continue;
+    const next = b[0], fuses = !targeted[i + 1]; // the two can be one: `b` is only reached by falling through
+    switch (op) {
+      case 'JTRUE': case 'JFALSE': case 'JILT': case 'JIGE': case 'JIGT': case 'JILE': case 'JEQ': case 'JNE':
+        // A conditional branch over a JMP is the opposite branch.
+        if (next === 'JMP' && a[1] === i + 2 && fuses) put(i, [INVERT[op], b[1]], 1);
+        continue;
+      case 'NOT':
+        if ((next === 'JTRUE' || next === 'JFALSE') && fuses) put(i, [INVERT[next], b[1]], 1);
+        continue;
+      case 'ILT': case 'IGT': case 'ILE': case 'IGE': case 'EQ':
+        if ((next === 'JTRUE' || next === 'JFALSE') && fuses) put(i, [FUSED[op][next === 'JTRUE' ? 0 : 1], b[1]], 1);
+        continue;
+      case 'SET': case 'SETR':
+        if (next === (op === 'SET' ? 'GET' : 'GETR') && a[1] === b[1] && fuses) put(i, [op === 'SET' ? 'TEE' : 'TEER', a[1]], 1);
+        continue;
+      case 'UNIT': case 'BOOL': case 'BYTE': case 'INT': case 'GET': case 'STRING': case 'BYTES': case 'GETR': {
+        // A pure push that is dropped at once, or dropped right after a jump, is no code at all.
+        const drop = PURE[op];
+        if (next === drop) {
+          if (fuses) put(i, null, 1); else { put(i, ['JMP', i + 2], 0); target(i + 2); }
+        } else if (next === 'JMP' && fuses && code[b[1]]?.[0] === drop) {
+          put(i, null, 0);
+          code[i + 1] = ['JMP', b[1] + 1];
+          target(b[1] + 1);
+        } else if (!fuses) continue;
+        else if (op === 'INT') {
+          if (next === 'IADD') put(i, ['IADDI', a[1]], 1);
+          else if (next === 'ISUB' && a[1] !== I64_MIN) put(i, ['IADDI', -a[1]], 1);
+        } else if (op === 'GET') {
+          const c = code[i + 2];
+          if (next === 'IADDI' && c?.[0] === 'SET' && c[1] === a[1] && free(i + 2)) put(i, ['INC', a[1], b[1]], 2);
+        } else if (op === 'UNIT' && next === 'RET') put(i, ['RET_UNIT'], 1);
       }
-      if (b[0] === 'JMP' && free(i + 1) && code[b[1]]?.[0] === PURE[a[0]]) { code[i] = null; code[i + 1] = ['JMP', b[1] + 1]; target(b[1] + 1); hit(); continue; }
-    }
-
-    // ---- fused instructions
-    if (!b || !free(i + 1)) continue;
-    if ((a[0] === 'SET' && b[0] === 'GET' || a[0] === 'SETR' && b[0] === 'GETR') && a[1] === b[1]) {
-      code[i] = [a[0] === 'SET' ? 'TEE' : 'TEER', a[1]]; code[i + 1] = null; hit();
-    } else if (a[0] === 'INT' && b[0] === 'IADD') {
-      code[i] = ['IADDI', a[1]]; code[i + 1] = null; hit();
-    } else if (a[0] === 'INT' && b[0] === 'ISUB' && a[1] !== I64_MIN) {
-      code[i] = ['IADDI', -a[1]]; code[i + 1] = null; hit();
-    } else if (a[0] === 'GET' && b[0] === 'IADDI' && c?.[0] === 'SET' && c[1] === a[1] && free(i + 2)) {
-      code[i] = ['INC', a[1], b[1]]; code[i + 1] = code[i + 2] = null; hit();
-    } else if (FUSED[a[0]] && (b[0] === 'JTRUE' || b[0] === 'JFALSE')) {
-      code[i] = [FUSED[a[0]][b[0] === 'JTRUE' ? 0 : 1], b[1]]; code[i + 1] = null; hit();
-    } else if (a[0] === 'UNIT' && b[0] === 'RET') {
-      code[i] = ['RET_UNIT']; code[i + 1] = null; hit();
     }
   }
   return changed ? compact(code, tables) : null;
