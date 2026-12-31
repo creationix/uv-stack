@@ -327,8 +327,8 @@ pub const Runtime = struct {
     handles_new: usize = 0,
     handle_threshold: usize = handle_step,
     gc_stress: bool = false,
-    /// 1 or 2: make machine code, in one of the two ways of jit.zig.
-    jit: u8 = 0,
+    /// Machine code, if this runtime makes it.
+    jit: ?*jit.Machine = null,
     gc_trace: bool = false,
     /// The large objects the last collection left to sweep: the marked ones survive.
     sweeping: util.Vec(*Obj) = .{},
@@ -830,498 +830,541 @@ pub const Runtime = struct {
     /// wait, is where a task can be interrupted.
     fn run(rt: *Runtime, st: *Stack, running: ?*Task, fuel: *u64) Trap!Status {
         @setRuntimeSafety(false);
-        const heap = &rt.heap;
-        const tys = rt.prog.tys;
 
         var frame = st.top();
-        var s: [*]Value = st.s.ptr + frame.sbase;
-        var r: [*]Value = st.r.ptr + frame.rbase;
-        var ip: [*]const Ins = frame.code.ins.ptr + frame.pc;
+        var s: [*]Value = undefined;
+        var r: [*]Value = undefined;
+        var ip: [*]const Ins = undefined;
         // A trap leaves the innermost frame at the instruction that raised it.
         errdefer frame.pc = frame.at(ip);
 
-        sw: switch (ip[0].op) {
-            .ext => unreachable,
-            .mov => {
-                s[ip[0].a] = s[ip[0].b];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .movr => {
-                r[ip[0].a] = r[ip[0].b];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .loadi => {
-                s[ip[0].a] = .{ .int = ip[0].int() };
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .loadr => {
-                r[ip[0].a] = frame.code.consts[ip[0].b];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
+        // Machine code first, where there is some, for as long as it can go on.
+        hop: while (true) {
+            const went: Runtime.Went = if (frame.code.native != null) rt.machineCode(st, fuel) else .go;
+            if (went == .done) return .{ .done = went.done };
+            frame = st.top();
+            s = st.s.ptr + frame.sbase;
+            r = st.r.ptr + frame.rbase;
+            ip = frame.code.ins.ptr + frame.pc;
+            switch (went) {
+                .trap => return error.Trap,
+                .yield => return st.leave(frame, ip),
+                else => {},
+            }
+            sw: switch (ip[0].op) {
+                .ext => unreachable,
+                .mov => {
+                    s[ip[0].a] = s[ip[0].b];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .movr => {
+                    r[ip[0].a] = r[ip[0].b];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .loadi => {
+                    s[ip[0].a] = .{ .int = ip[0].int() };
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .loadr => {
+                    r[ip[0].a] = frame.code.consts[ip[0].b];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
 
-            // ---- Int arithmetic and Bool negation
-            .add => {
-                const x = @addWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
-                if (x[1] != 0) return rt.overflow();
-                s[ip[0].a].int = x[0];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .addi => {
-                const x = @addWithOverflow(s[ip[0].b].int, Ins.small(ip[0].c));
-                if (x[1] != 0) return rt.overflow();
-                s[ip[0].a].int = x[0];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .sub => {
-                const x = @subWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
-                if (x[1] != 0) return rt.overflow();
-                s[ip[0].a].int = x[0];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .mul => {
-                const x = @mulWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
-                if (x[1] != 0) return rt.overflow();
-                s[ip[0].a].int = x[0];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
+                // ---- Int arithmetic and Bool negation
+                .add => {
+                    const x = @addWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
+                    if (x[1] != 0) return rt.overflow();
+                    s[ip[0].a].int = x[0];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .addi => {
+                    const x = @addWithOverflow(s[ip[0].b].int, Ins.small(ip[0].c));
+                    if (x[1] != 0) return rt.overflow();
+                    s[ip[0].a].int = x[0];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .sub => {
+                    const x = @subWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
+                    if (x[1] != 0) return rt.overflow();
+                    s[ip[0].a].int = x[0];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .mul => {
+                    const x = @mulWithOverflow(s[ip[0].b].int, s[ip[0].c].int);
+                    if (x[1] != 0) return rt.overflow();
+                    s[ip[0].a].int = x[0];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .lowb => {
+                    s[ip[0].a].int = s[ip[0].b].int & 0xff;
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .not => {
+                    s[ip[0].a].int = s[ip[0].b].int ^ 1;
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+
+                // ---- comparison
+                .lt => {
+                    s[ip[0].a] = Value.of(s[ip[0].b].int < s[ip[0].c].int);
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .le => {
+                    s[ip[0].a] = Value.of(s[ip[0].b].int <= s[ip[0].c].int);
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .eq => {
+                    s[ip[0].a] = Value.of(s[ip[0].b].int == s[ip[0].c].int);
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .is => {
+                    s[ip[0].a] = Value.of(r[ip[0].b].variant().tag == ip[0].c);
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+
+                // ---- control
+                .jmp => {
+                    ip = frame.code.ins.ptr + ip[0].a;
+                    continue :sw ip[0].op;
+                },
+                inline .loop_lt, .loop_len, .loop_gt => |op| {
+                    const x = @addWithOverflow(s[ip[0].a].int, Ins.small(ip[0].c));
+                    if (x[1] != 0) return rt.overflow();
+                    s[ip[0].a].int = x[0];
+                    const more = switch (op) {
+                        .loop_lt => x[0] < s[ip[0].b].int,
+                        .loop_len => x[0] < r[ip[0].b].array().len,
+                        else => x[0] > Ins.small(ip[0].b),
+                    };
+                    if (!more) {
+                        ip = frame.code.ins.ptr + ip[1].c;
+                        continue :sw ip[0].op;
+                    }
+                    const cost = ip[1].b;
+                    const head = frame.code.ins.ptr + ip[1].a;
+                    if (fuel.* <= cost) return st.leave(frame, head);
+                    fuel.* -= cost;
+                    ip = head + 1; // the test there has been done
+                    continue :sw ip[0].op;
+                },
+                .loop => {
+                    const cost = ip[0].b;
+                    ip = frame.code.ins.ptr + ip[0].a;
+                    if (fuel.* <= cost) return st.leave(frame, ip);
+                    fuel.* -= cost;
+                    continue :sw ip[0].op;
+                },
+                inline .jlt, .jle, .jeq, .jne => |op| {
+                    const a = s[ip[0].a].int;
+                    const b = s[ip[0].b].int;
+                    ip = if (switch (op) {
+                        .jlt => a < b,
+                        .jle => a <= b,
+                        .jeq => a == b,
+                        else => a != b,
+                    }) frame.code.ins.ptr + ip[0].c else ip + 1;
+                    continue :sw ip[0].op;
+                },
+                inline .jlti, .jlei, .jgti, .jgei, .jeqi, .jnei => |op| {
+                    const a = s[ip[0].a].int;
+                    const b = Ins.small(ip[0].b);
+                    ip = if (switch (op) {
+                        .jlti => a < b,
+                        .jlei => a <= b,
+                        .jgti => a > b,
+                        .jgei => a >= b,
+                        .jeqi => a == b,
+                        else => a != b,
+                    }) frame.code.ins.ptr + ip[0].c else ip + 1;
+                    continue :sw ip[0].op;
+                },
+                .jgelen => {
+                    ip = if (s[ip[0].a].int >= r[ip[0].b].array().len) frame.code.ins.ptr + ip[0].c else ip + 1;
+                    continue :sw ip[0].op;
+                },
+                inline .jis, .jisnt => |op| {
+                    ip = if ((r[ip[0].a].variant().tag == ip[0].b) == (op == .jis)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                    continue :sw ip[0].op;
+                },
+                inline .jempty, .jfull => |op| {
+                    ip = if ((r[ip[0].a].blob().len == 0) == (op == .jempty)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                    continue :sw ip[0].op;
+                },
+                .@"switch" => {
+                    ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + r[ip[0].a].variant().tag];
+                    continue :sw ip[0].op;
+                },
+                .switchi => {
+                    ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + @as(usize, @intCast(s[ip[0].a].int))];
+                    continue :sw ip[0].op;
+                },
+                .search => {
+                    const case: u32 = if (ip[0].d != 0) @intCast(s[ip[0].a].int) else r[ip[0].a].variant().tag;
+                    const listed = frame.code.args[ip[0].c + 1 ..][0..frame.code.args[ip[0].c]];
+                    ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + lower.search(listed, case)];
+                    continue :sw ip[0].op;
+                },
+                .part => {
+                    s[ip[0].a] = r[ip[0].b].variant().fields()[ip[0].c];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .partr => {
+                    r[ip[0].a] = r[ip[0].b].variant().fields()[ip[0].c];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+
+                // ---- aggregates
+                .field => {
+                    s[ip[0].a] = r[ip[0].b].array()[ip[0].c];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .fieldr => {
+                    r[ip[0].a] = r[ip[0].b].array()[ip[0].c];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .put => {
+                    r[ip[0].a].array()[ip[0].c] = s[ip[0].b];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .list_len => {
+                    s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].array().len) };
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .list_at => {
+                    const items = r[ip[0].b].array();
+                    const i: u64 = @bitCast(s[ip[0].c].int);
+                    if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                    s[ip[0].a] = items[i];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .list_atr => {
+                    const items = r[ip[0].b].array();
+                    const i: u64 = @bitCast(s[ip[0].c].int);
+                    if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                    r[ip[0].a] = items[i];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+
+                // ---- refinements and codecs
+
+                // ---- calls, tasks and waits
+                .call => {
+                    if (fuel.* <= call_cost) return st.leave(frame, ip);
+                    fuel.* -= call_cost;
+                    if (st.frames.len() >= call_depth) return rt.trap("StackOverflow", "call depth limit exceeded", .{});
+                    frame.pc = frame.at(ip); // a caller stands at its call
+                    const callee = rt.codeOf(ip[0].a);
+                    // Its arguments are in place: they are its first locals.
+                    st.enter(callee, frame.sbase + ip[0].c, frame.rbase + ip[1].a);
+                    frame = st.top();
+                    s = st.s.ptr + frame.sbase;
+                    r = st.r.ptr + frame.rbase;
+                    ip = callee.ins.ptr;
+                    if (callee.native != null) continue :hop;
+                    continue :sw ip[0].op;
+                },
+                inline .ret, .retr, .reti => |op| {
+                    const result: Value = switch (op) {
+                        .ret => s[ip[0].a],
+                        .retr => r[ip[0].a],
+                        else => .{ .int = Ins.small(ip[0].a) },
+                    };
+                    _ = st.frames.pop();
+                    if (st.frames.len() == 0) return .{ .done = result };
+                    frame = st.top();
+                    s = st.s.ptr + frame.sbase;
+                    r = st.r.ptr + frame.rbase;
+                    ip = frame.code.ins.ptr + frame.pc;
+                    (if (op == .retr) r else s)[ip[0].b] = result;
+                    ip += 2;
+                    if (frame.code.native != null) {
+                        frame.pc = frame.at(ip);
+                        continue :hop;
+                    }
+                    continue :sw ip[0].op;
+                },
+                .fail => return rt.trap("Fail", "{s}", .{r[ip[0].a].blob()}),
+                .@"resume" => {
+                    frame.pc = frame.at(ip);
+                    return .unwind;
+                },
+                .wait => {
+                    const task = running.?;
+                    const specs = frame.code.waits[ip[0].a];
+                    const arms = util.alloc(Arm, specs.len);
+                    errdefer util.gpa.free(arms);
+                    // Validate every arm before touching any queue or registration.
+                    for (specs, 0..) |spec, i| {
+                        const src = Source.of(r[spec.local]);
+                        if (src.disposed) return rt.trap("ClosedSource", "wait on a disposed source", .{});
+                        const q = &src.kinds[spec.kind];
+                        for (arms[0..i]) |prev| if (prev.q == q) return rt.trap("DuplicateArm", "two arms name the same source and kind", .{});
+                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
+                        arms[i] = .{ .q = q, .target = spec.target };
+                    }
+                    st.settle(frame);
+                    frame.pc = frame.at(ip); // parked at the wait itself, for unwinding
+                    return rt.waitOn(st, task, arms);
+                },
+                .await => {
+                    // Submit a UV operation and wait for whichever event its request publishes.
+                    const task = running.?;
+                    const imp = &rt.prog.imports[ip[0].a];
+                    const slots = frame.code.args[ip[0].c..];
+                    var few: [8]Value = undefined;
+                    const args = if (slots[0] <= few.len) few[0..slots[0]] else util.alloc(Value, slots[0]);
+                    defer if (args.len > few.len) util.gpa.free(args);
+                    gather(args, slots[1..], s, r);
+                    const src = Source.of(try corelib.call(rt, imp, args));
+                    const targets = frame.code.targets[ip[0].b..][0..src.kinds.len];
+                    const arms = util.alloc(Arm, targets.len);
+                    errdefer util.gpa.free(arms);
+                    for (targets, arms, src.kinds) |target, *arm, *q| {
+                        if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
+                        arm.* = .{ .q = q, .target = target };
+                    }
+                    st.settle(frame);
+                    task.awaiting = src; // no local holds the request, so the task keeps it alive
+                    frame.pc = frame.at(ip); // parked at the wait itself, for unwinding
+                    return rt.waitOn(st, task, arms);
+                },
+
+                // ---- the library's most frequent operations
+                .bytes_len => {
+                    s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].blob().len) };
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .map_len => {
+                    s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].map().len) };
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .array_at => {
+                    const items = r[ip[0].b].map().items().?;
+                    const i: u64 = @bitCast(s[ip[0].c].int);
+                    if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                    s[ip[0].a] = items[i];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .array_atr => {
+                    const items = r[ip[0].b].map().items().?;
+                    const i: u64 = @bitCast(s[ip[0].c].int);
+                    if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                    r[ip[0].a] = items[i];
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .bytes_at => {
+                    const data = r[ip[0].b].blob();
+                    const i: u64 = @bitCast(s[ip[0].c].int);
+                    if (i >= data.len) return rt.outOfRange(@bitCast(i), data.len);
+                    s[ip[0].a] = Value.of(data[i]);
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .bytes_get_to => {
+                    const data = r[ip[0].b].blob();
+                    const i: u64 = @bitCast(s[ip[0].c].int);
+                    if (i < data.len) {
+                        s[ip[0].a] = Value.of(data[i]);
+                        ip = frame.code.ins.ptr + ip[1].a;
+                    } else ip = frame.code.ins.ptr + ip[1].b;
+                    continue :sw ip[0].op;
+                },
+                .list_get_to => {
+                    const how: lower.Keyed = @bitCast(ip[0].d);
+                    const items = r[ip[0].b].array();
+                    const i: u64 = @bitCast(s[ip[0].c].int);
+                    if (i < items.len) {
+                        if (how.ref) r[ip[0].a] = items[i] else s[ip[0].a] = items[i];
+                        ip = frame.code.ins.ptr + ip[1].a;
+                    } else ip = frame.code.ins.ptr + ip[1].b;
+                    continue :sw ip[0].op;
+                },
+                // ---- what `perform` does
+                inline .div, .rem, .eqs, .record, .case, .empty, .putr, .list_new, .refine, .encode, .encode_json, .decode, .decode_json, .cancel, .native, .map_get, .map_set, .set_has, .set_add, .array_set, .array_push, .bytes_get, .list_get => |op| {
+                    _ = try rt.perform(op, frame.code, s, r, ip);
+                    ip += 1;
+                    continue :sw ip[0].op;
+                },
+                .spawn => {
+                    _ = try rt.perform(.spawn, frame.code, s, r, ip);
+                    ip += 2;
+                    continue :sw ip[0].op;
+                },
+                inline .jeqs, .jnes, .jeqk, .jnek => |op| {
+                    ip = if (try rt.perform(op, frame.code, s, r, ip)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                    continue :sw ip[0].op;
+                },
+                .map_get_to => {
+                    ip = frame.code.ins.ptr + if (try rt.perform(.map_get_to, frame.code, s, r, ip)) ip[1].a else ip[1].b;
+                    continue :sw ip[0].op;
+                },
+            }
+        }
+    }
+    const Went = union(enum) { go, trap, yield, done: Value };
+    /// Run machine code from where the innermost frame is, through every return to a frame that has
+    /// some. It ends with the innermost frame at an instruction for the interpreter.
+    fn machineCode(rt: *Runtime, st: *Stack, fuel: *u64) Went {
+        const m = rt.jit.?;
+        while (true) {
+            const frame = st.top();
+            const code = frame.code;
+            const native = if (code.native) |*n| n else return .go;
+            const at = native.entries[frame.pc];
+            if (at == 0) return .go;
+            var cx: jit.Context = .{
+                .limit = 0 -% (call_depth - st.frames.len() + 1) * jit.Machine.step,
+                .s_end = @intFromPtr(st.s.ptr + st.s.len),
+                .r_end = @intFromPtr(st.r.ptr + st.r.len),
+                .rt = rt,
+                .st = st,
+            };
+            const why = m.trampoline(&cx, st.s.ptr + frame.sbase, st.r.ptr + frame.rbase, fuel, @intFromPtr(m.memory.ptr) + native.base + at, m.table.ptr, @intFromBool(native.framed));
+            switch (@as(jit.Status, @fromBackingInt(@intCast(why)))) {
+                .returned => {
+                    _ = st.frames.pop();
+                    if (st.frames.len() == 0) return .{ .done = cx.result };
+                    const caller = st.top();
+                    const to = caller.code.ins[caller.pc].b;
+                    if (code.func.result.isRef()) st.r[caller.rbase + to] = cx.result else st.s[caller.sbase + to] = cx.result;
+                    caller.pc += 2;
+                },
+                .go => return .go,
+                .trap => return .trap,
+                .yield => return .yield,
+                .enter => {
+                    const callee = st.top();
+                    if (callee.code.ins.len == 0) rt.prepare((callee.code - rt.codes.ptr));
+                    if (callee.sbase + callee.code.scalars > st.s.len or callee.rbase + callee.code.refs > st.r.len) {
+                        st.sp = callee.sbase + callee.code.func.scalar_params;
+                        st.rp = callee.rbase + callee.code.func.ref_params;
+                        st.ensure(callee.sbase + callee.code.scalars, callee.rbase + callee.code.refs);
+                    }
+                },
+            }
+        }
+    }
+    /// Machine code has left off: make frames of the calls it is in, from the return addresses
+    /// on the machine's stack.
+    fn rebuild(cx: *jit.Context, why: u64) callconv(.c) u64 {
+        const rt: *Runtime = @ptrCast(@alignCast(cx.rt));
+        const st: *Stack = @ptrCast(@alignCast(cx.st));
+        var frame = st.top().*;
+        // The first is the trampoline's.
+        var at = cx.sp0 - jit.Machine.step;
+        while (at > cx.sp) {
+            at -= jit.Machine.step;
+            const back = @as(*const usize, @ptrFromInt(at)).*;
+            const native = &frame.code.native.?;
+            const pc = native.callAt(back - @intFromPtr(rt.jit.?.memory.ptr) - native.base);
+            st.top().pc = pc;
+            const ip = frame.code.ins.ptr + pc;
+            frame = .{ .code = &rt.codes[ip[0].a], .sbase = frame.sbase + ip[0].c, .rbase = frame.rbase + ip[1].a };
+            st.frames.push(frame);
+        }
+        st.top().pc = @intCast(why & 0xfff_ffff);
+        return why >> 28;
+    }
+    /// What an operation does that has nothing to do with frames, for the interpreter and for machine
+    /// code. True if it is a branch and is taken, or what it looked for was there.
+    inline fn perform(rt: *Runtime, comptime op: lower.Op, code: *const lower.Code, s: [*]Value, r: [*]Value, ip: [*]const Ins) Trap!bool {
+        @setRuntimeSafety(false);
+        const heap = &rt.heap;
+        const tys = rt.prog.tys;
+        switch (op) {
             .div => {
                 const a = s[ip[0].b].int;
                 const b = s[ip[0].c].int;
                 if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
                 if (b == -1 and a == std.math.minInt(i64)) return rt.overflow();
                 s[ip[0].a].int = @divTrunc(a, b);
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .rem => {
                 const a = s[ip[0].b].int;
                 const b = s[ip[0].c].int;
                 if (b == 0) return rt.trap("DivideByZero", "division by zero", .{});
                 s[ip[0].a].int = if (b == -1) 0 else @rem(a, b);
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .lowb => {
-                s[ip[0].a].int = s[ip[0].b].int & 0xff;
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .not => {
-                s[ip[0].a].int = s[ip[0].b].int ^ 1;
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-
-            // ---- comparison
-            .lt => {
-                s[ip[0].a] = Value.of(s[ip[0].b].int < s[ip[0].c].int);
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .le => {
-                s[ip[0].a] = Value.of(s[ip[0].b].int <= s[ip[0].c].int);
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .eq => {
-                s[ip[0].a] = Value.of(s[ip[0].b].int == s[ip[0].c].int);
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .eqs => {
                 s[ip[0].a] = Value.of(sameBytes(r[ip[0].b], r[ip[0].c]));
-                ip += 1;
-                continue :sw ip[0].op;
             },
-            .is => {
-                s[ip[0].a] = Value.of(r[ip[0].b].variant().tag == ip[0].c);
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-
-            // ---- control
-            .jmp => {
-                ip = frame.code.ins.ptr + ip[0].a;
-                continue :sw ip[0].op;
-            },
-            inline .loop_lt, .loop_len, .loop_gt => |op| {
-                const x = @addWithOverflow(s[ip[0].a].int, Ins.small(ip[0].c));
-                if (x[1] != 0) return rt.overflow();
-                s[ip[0].a].int = x[0];
-                const more = switch (op) {
-                    .loop_lt => x[0] < s[ip[0].b].int,
-                    .loop_len => x[0] < r[ip[0].b].array().len,
-                    else => x[0] > Ins.small(ip[0].b),
-                };
-                if (!more) {
-                    ip = frame.code.ins.ptr + ip[1].c;
-                    continue :sw ip[0].op;
-                }
-                const cost = ip[1].b;
-                const head = frame.code.ins.ptr + ip[1].a;
-                if (fuel.* <= cost) return st.leave(frame, head);
-                fuel.* -= cost;
-                ip = head + 1; // the test there has been done
-                continue :sw ip[0].op;
-            },
-            .loop => {
-                const cost = ip[0].b;
-                ip = frame.code.ins.ptr + ip[0].a;
-                if (fuel.* <= cost) return st.leave(frame, ip);
-                fuel.* -= cost;
-                continue :sw ip[0].op;
-            },
-            inline .jlt, .jle, .jeq, .jne => |op| {
-                const a = s[ip[0].a].int;
-                const b = s[ip[0].b].int;
-                ip = if (switch (op) {
-                    .jlt => a < b,
-                    .jle => a <= b,
-                    .jeq => a == b,
-                    else => a != b,
-                }) frame.code.ins.ptr + ip[0].c else ip + 1;
-                continue :sw ip[0].op;
-            },
-            inline .jlti, .jlei, .jgti, .jgei, .jeqi, .jnei => |op| {
-                const a = s[ip[0].a].int;
-                const b = Ins.small(ip[0].b);
-                ip = if (switch (op) {
-                    .jlti => a < b,
-                    .jlei => a <= b,
-                    .jgti => a > b,
-                    .jgei => a >= b,
-                    .jeqi => a == b,
-                    else => a != b,
-                }) frame.code.ins.ptr + ip[0].c else ip + 1;
-                continue :sw ip[0].op;
-            },
-            inline .jeqs, .jnes => |op| {
-                ip = if (sameBytes(r[ip[0].a], r[ip[0].b]) == (op == .jeqs)) frame.code.ins.ptr + ip[0].c else ip + 1;
-                continue :sw ip[0].op;
-            },
-            inline .jeqk, .jnek => |op| {
-                ip = if (sameBytes(r[ip[0].a], frame.code.consts[ip[0].b]) == (op == .jeqk)) frame.code.ins.ptr + ip[0].c else ip + 1;
-                continue :sw ip[0].op;
-            },
-            .jgelen => {
-                ip = if (s[ip[0].a].int >= r[ip[0].b].array().len) frame.code.ins.ptr + ip[0].c else ip + 1;
-                continue :sw ip[0].op;
-            },
-            inline .jis, .jisnt => |op| {
-                ip = if ((r[ip[0].a].variant().tag == ip[0].b) == (op == .jis)) frame.code.ins.ptr + ip[0].c else ip + 1;
-                continue :sw ip[0].op;
-            },
-            inline .jempty, .jfull => |op| {
-                ip = if ((r[ip[0].a].blob().len == 0) == (op == .jempty)) frame.code.ins.ptr + ip[0].c else ip + 1;
-                continue :sw ip[0].op;
-            },
-            .@"switch" => {
-                ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + r[ip[0].a].variant().tag];
-                continue :sw ip[0].op;
-            },
-            .switchi => {
-                ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + @as(usize, @intCast(s[ip[0].a].int))];
-                continue :sw ip[0].op;
-            },
-            .search => {
-                const case: u32 = if (ip[0].d != 0) @intCast(s[ip[0].a].int) else r[ip[0].a].variant().tag;
-                const listed = frame.code.args[ip[0].c + 1 ..][0..frame.code.args[ip[0].c]];
-                ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + lower.search(listed, case)];
-                continue :sw ip[0].op;
-            },
-            .part => {
-                s[ip[0].a] = r[ip[0].b].variant().fields()[ip[0].c];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .partr => {
-                r[ip[0].a] = r[ip[0].b].variant().fields()[ip[0].c];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-
-            // ---- aggregates
             .record => {
                 const mask = tys[ip[0].b].mask;
-                const args = frame.code.args[ip[0].c..];
+                const args = code.args[ip[0].c..];
                 const made = heap.newArray(args[0], mask);
                 gather(made.items(), args[1..], s, r);
                 r[ip[0].a] = .{ .obj = &made.obj };
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .case => {
-                const args = frame.code.args[ip[0].c..];
+                const args = code.args[ip[0].c..];
                 const tag = args[args[0] + 1];
                 const made = heap.newVariant(tag, args[0]);
                 made.mask = tys[ip[0].b].cases[tag].mask;
                 gather(made.fields(), args[1..], s, r);
                 r[ip[0].a] = .{ .obj = &made.obj };
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .empty => {
                 r[ip[0].a] = heap.variant(ip[0].c, &.{}, 0);
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .field => {
-                s[ip[0].a] = r[ip[0].b].array()[ip[0].c];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .fieldr => {
-                r[ip[0].a] = r[ip[0].b].array()[ip[0].c];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .put => {
-                r[ip[0].a].array()[ip[0].c] = s[ip[0].b];
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .putr => {
                 const into = r[ip[0].a];
                 const v = r[ip[0].b];
                 into.array()[ip[0].c] = v;
                 heap.shade(into.obj, v.obj);
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .list_len => {
-                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].array().len) };
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .list_at => {
-                const items = r[ip[0].b].array();
-                const i: u64 = @bitCast(s[ip[0].c].int);
-                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
-                s[ip[0].a] = items[i];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .list_atr => {
-                const items = r[ip[0].b].array();
-                const i: u64 = @bitCast(s[ip[0].c].int);
-                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
-                r[ip[0].a] = items[i];
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .list_new => {
-                const args = frame.code.args[ip[0].c..];
+                const args = code.args[ip[0].c..];
                 const made = heap.newArray(args[0], if (ip[0].b != 0) ~@as(u64, 0) else 0);
                 gather(made.items(), args[1..], s, r);
                 r[ip[0].a] = .{ .obj = &made.obj };
-                ip += 1;
-                continue :sw ip[0].op;
             },
-
-            // ---- refinements and codecs
             .refine => {
                 const x = r[ip[0].b]; // stays in its slot while the validator runs
                 r[ip[0].a] = if (try rt.validate(tys[ip[0].c], x)) heap.some(x, true) else heap.none();
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .encode, .encode_json => |op| {
-                const x = if (ip[0].d == 1) s[ip[0].b] else r[ip[0].b];
-                const t = tys[ip[0].c];
-                r[ip[0].a] = if (op == .encode) try wire.encode(rt, t, x) else try json.encode(rt, t, x);
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .decode, .decode_json => |op| {
-                const data = r[ip[0].b].blob();
-                const t = tys[ip[0].c];
-                r[ip[0].a] = if (op == .decode) try wire.decode(rt, t, data) else try json.decode(rt, t, data);
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-
-            // ---- calls, tasks and waits
-            .call => {
-                if (fuel.* <= call_cost) return st.leave(frame, ip);
-                fuel.* -= call_cost;
-                if (st.frames.len() >= call_depth) return rt.trap("StackOverflow", "call depth limit exceeded", .{});
-                frame.pc = frame.at(ip); // a caller stands at its call
-                const callee = rt.codeOf(ip[0].a);
-                // Its arguments are in place: they are its first locals.
-                st.enter(callee, frame.sbase + ip[0].c, frame.rbase + ip[1].a);
-                frame = st.top();
-                s = st.s.ptr + frame.sbase;
-                r = st.r.ptr + frame.rbase;
-                ip = callee.ins.ptr;
-                if (callee.native) |native| {
-                    const out = native.entry(s, r, fuel);
-                    if (out.pc == jit.done) {
-                        _ = st.frames.pop();
-                        frame = st.top();
-                        s = st.s.ptr + frame.sbase;
-                        r = st.r.ptr + frame.rbase;
-                        ip = frame.code.ins.ptr + frame.pc;
-                        s[ip[0].b].int = @bitCast(out.value);
-                        ip += 2;
-                    } else ip += out.pc;
-                }
-                continue :sw ip[0].op;
-            },
-            inline .ret, .retr, .reti => |op| {
-                const result: Value = switch (op) {
-                    .ret => s[ip[0].a],
-                    .retr => r[ip[0].a],
-                    else => .{ .int = Ins.small(ip[0].a) },
-                };
-                _ = st.frames.pop();
-                if (st.frames.len() == 0) return .{ .done = result };
-                frame = st.top();
-                s = st.s.ptr + frame.sbase;
-                r = st.r.ptr + frame.rbase;
-                ip = frame.code.ins.ptr + frame.pc;
-                (if (op == .retr) r else s)[ip[0].b] = result;
-                ip += 2;
-                continue :sw ip[0].op;
-            },
-            .spawn => {
-                const callee = &rt.prog.functions[ip[0].a];
-                const task = rt.spawn(ip[0].a, (s + ip[0].c)[0..callee.scalar_params], (r + ip[1].a)[0..callee.ref_params]);
-                r[ip[0].b] = task.src.val();
-                ip += 2;
-                continue :sw ip[0].op;
-            },
-            .fail => return rt.trap("Fail", "{s}", .{r[ip[0].a].blob()}),
-            .@"resume" => {
-                frame.pc = frame.at(ip);
-                return .unwind;
-            },
-            .cancel => {
-                rt.cancel(Task.of(r[ip[0].a]));
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .native => {
-                const imp = &rt.prog.imports[ip[0].b];
-                const slots = frame.code.args[ip[0].c..];
-                var few: [8]Value = undefined;
-                const args = if (slots[0] <= few.len) few[0..slots[0]] else util.alloc(Value, slots[0]);
-                defer if (args.len > few.len) util.gpa.free(args);
-                gather(args, slots[1..], s, r);
-                const result = try corelib.call(rt, imp, args);
-                if (ip[0].d == 1) s[ip[0].a] = result;
-                if (ip[0].d == 2) r[ip[0].a] = result;
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .wait => {
-                const task = running.?;
-                const specs = frame.code.waits[ip[0].a];
-                const arms = util.alloc(Arm, specs.len);
-                errdefer util.gpa.free(arms);
-                // Validate every arm before touching any queue or registration.
-                for (specs, 0..) |spec, i| {
-                    const src = Source.of(r[spec.local]);
-                    if (src.disposed) return rt.trap("ClosedSource", "wait on a disposed source", .{});
-                    const q = &src.kinds[spec.kind];
-                    for (arms[0..i]) |prev| if (prev.q == q) return rt.trap("DuplicateArm", "two arms name the same source and kind", .{});
-                    if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
-                    arms[i] = .{ .q = q, .target = spec.target };
-                }
-                st.settle(frame);
-                frame.pc = frame.at(ip); // parked at the wait itself, for unwinding
-                return rt.waitOn(st, task, arms);
-            },
-            .await => {
-                // Submit a UV operation and wait for whichever event its request publishes.
-                const task = running.?;
-                const imp = &rt.prog.imports[ip[0].a];
-                const slots = frame.code.args[ip[0].c..];
-                var few: [8]Value = undefined;
-                const args = if (slots[0] <= few.len) few[0..slots[0]] else util.alloc(Value, slots[0]);
-                defer if (args.len > few.len) util.gpa.free(args);
-                gather(args, slots[1..], s, r);
-                const src = Source.of(try corelib.call(rt, imp, args));
-                const targets = frame.code.targets[ip[0].b..][0..src.kinds.len];
-                const arms = util.alloc(Arm, targets.len);
-                errdefer util.gpa.free(arms);
-                for (targets, arms, src.kinds) |target, *arm, *q| {
-                    if (q.waiter != null) return rt.trap("WaitConflict", "another task already waits for this kind on the same source", .{});
-                    arm.* = .{ .q = q, .target = target };
-                }
-                st.settle(frame);
-                task.awaiting = src; // no local holds the request, so the task keeps it alive
-                frame.pc = frame.at(ip); // parked at the wait itself, for unwinding
-                return rt.waitOn(st, task, arms);
-            },
-
-            // ---- the library's most frequent operations
-            .bytes_len => {
-                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].blob().len) };
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .map_len => {
-                s[ip[0].a] = .{ .int = @intCast(r[ip[0].b].map().len) };
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .map_get => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
                 r[ip[0].a] = if (find(how, r[ip[0].b], s, r, ip[0].c)) |v| heap.some(v, how.ref) else heap.none();
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .map_get_to => {
-                const how: lower.Keyed = @bitCast(ip[0].d);
-                if (find(how, r[ip[0].b], s, r, ip[0].c)) |v| {
-                    if (how.ref) r[ip[0].a] = v else s[ip[0].a] = v;
-                    ip = frame.code.ins.ptr + ip[1].a;
-                } else ip = frame.code.ins.ptr + ip[1].b;
-                continue :sw ip[0].op;
             },
             .map_set => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
                 const m = r[ip[0].a].map();
                 const v = if (how.ref) r[ip[0].c] else s[ip[0].c];
                 if (how.string) m.put(heap, map.Bytes, .{}, r[ip[0].b], v) else m.put(heap, map.Int, .{}, s[ip[0].b], v);
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .set_has => {
                 s[ip[0].a] = Value.of(find(@bitCast(ip[0].d), r[ip[0].b], s, r, ip[0].c) != null);
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .set_add => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
                 const m = r[ip[0].a].map();
                 if (how.string) m.put(heap, map.Bytes, .{}, r[ip[0].b], .unit) else m.put(heap, map.Int, .{}, s[ip[0].b], .unit);
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .array_at => {
-                const items = r[ip[0].b].map().items().?;
-                const i: u64 = @bitCast(s[ip[0].c].int);
-                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
-                s[ip[0].a] = items[i];
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .array_atr => {
-                const items = r[ip[0].b].map().items().?;
-                const i: u64 = @bitCast(s[ip[0].c].int);
-                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
-                r[ip[0].a] = items[i];
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .array_set => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
@@ -1329,58 +1372,62 @@ pub const Runtime = struct {
                 const at = s[ip[0].b];
                 if (@as(u64, @bitCast(at.int)) >= m.len) return rt.outOfRange(at.int, m.len);
                 m.put(heap, map.Int, .{}, at, if (how.ref) r[ip[0].c] else s[ip[0].c]);
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .array_push => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
                 r[ip[0].a].map().push(heap, if (how.ref) r[ip[0].b] else s[ip[0].b]);
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .bytes_at => {
-                const data = r[ip[0].b].blob();
-                const i: u64 = @bitCast(s[ip[0].c].int);
-                if (i >= data.len) return rt.outOfRange(@bitCast(i), data.len);
-                s[ip[0].a] = Value.of(data[i]);
-                ip += 1;
-                continue :sw ip[0].op;
             },
             .bytes_get => {
                 const data = r[ip[0].b].blob();
                 const i: u64 = @bitCast(s[ip[0].c].int);
                 r[ip[0].a] = if (i < data.len) heap.some(Value.of(data[i]), false) else heap.none();
-                ip += 1;
-                continue :sw ip[0].op;
-            },
-            .bytes_get_to => {
-                const data = r[ip[0].b].blob();
-                const i: u64 = @bitCast(s[ip[0].c].int);
-                if (i < data.len) {
-                    s[ip[0].a] = Value.of(data[i]);
-                    ip = frame.code.ins.ptr + ip[1].a;
-                } else ip = frame.code.ins.ptr + ip[1].b;
-                continue :sw ip[0].op;
             },
             .list_get => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
                 const items = r[ip[0].b].array();
                 const i: u64 = @bitCast(s[ip[0].c].int);
                 r[ip[0].a] = if (i < items.len) heap.some(items[i], how.ref) else heap.none();
-                ip += 1;
-                continue :sw ip[0].op;
             },
-            .list_get_to => {
+            .cancel => {
+                rt.cancel(Task.of(r[ip[0].a]));
+            },
+            .native => {
+                const imp = &rt.prog.imports[ip[0].b];
+                const slots = code.args[ip[0].c..];
+                var few: [8]Value = undefined;
+                const args = if (slots[0] <= few.len) few[0..slots[0]] else util.alloc(Value, slots[0]);
+                defer if (args.len > few.len) util.gpa.free(args);
+                gather(args, slots[1..], s, r);
+                const result = try corelib.call(rt, imp, args);
+                if (ip[0].d == 1) s[ip[0].a] = result;
+                if (ip[0].d == 2) r[ip[0].a] = result;
+            },
+            .encode, .encode_json => {
+                const x = if (ip[0].d == 1) s[ip[0].b] else r[ip[0].b];
+                const t = tys[ip[0].c];
+                r[ip[0].a] = if (op == .encode) try wire.encode(rt, t, x) else try json.encode(rt, t, x);
+            },
+            .decode, .decode_json => {
+                const data = r[ip[0].b].blob();
+                const t = tys[ip[0].c];
+                r[ip[0].a] = if (op == .decode) try wire.decode(rt, t, data) else try json.decode(rt, t, data);
+            },
+            .spawn => {
+                const callee = &rt.prog.functions[ip[0].a];
+                const task = rt.spawn(ip[0].a, (s + ip[0].c)[0..callee.scalar_params], (r + ip[1].a)[0..callee.ref_params]);
+                r[ip[0].b] = task.src.val();
+            },
+            .jeqs, .jnes => return sameBytes(r[ip[0].a], r[ip[0].b]) == (op == .jeqs),
+            .jeqk, .jnek => return sameBytes(r[ip[0].a], code.consts[ip[0].b]) == (op == .jeqk),
+            .map_get_to => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
-                const items = r[ip[0].b].array();
-                const i: u64 = @bitCast(s[ip[0].c].int);
-                if (i < items.len) {
-                    if (how.ref) r[ip[0].a] = items[i] else s[ip[0].a] = items[i];
-                    ip = frame.code.ins.ptr + ip[1].a;
-                } else ip = frame.code.ins.ptr + ip[1].b;
-                continue :sw ip[0].op;
+                const v = find(how, r[ip[0].b], s, r, ip[0].c) orelse return false;
+                if (how.ref) r[ip[0].a] = v else s[ip[0].a] = v;
+                return true;
             },
+            else => comptime unreachable,
         }
+        return false;
     }
     fn overflow(rt: *Runtime) Trap {
         @branchHint(.cold);
@@ -1398,20 +1445,25 @@ pub const Runtime = struct {
         const y = b.blob();
         return x.len == y.len and std.mem.eql(u8, x, y);
     }
-    fn prepare(rt: *Runtime, code: *lower.Code) void {
+    fn prepare(rt: *Runtime, index: usize) void {
         @branchHint(.cold);
+        const code = &rt.codes[index];
         lower.lower(rt.prog, rt.codes, code);
-        if (rt.jit == 0) return;
-        for (code.ins) |ins| if (ins.op == .call and rt.codes[ins.a].ins.len == 0) rt.prepare(&rt.codes[ins.a]);
+        const m = rt.jit orelse return;
         const from = uv.uv_hrtime();
-        code.native = jit.compile(rt.codes, code, rt.jit == 2);
-        if (rt.gc_trace) std.debug.print("jit: {s} {d} instructions {s} {d} ns\n", .{ code.func.name, code.ins.len, if (code.native != null) "compiled" else "left", uv.uv_hrtime() - from });
+        jit.compile(m, rt.prog, code, index);
+        if (rt.gc_trace) std.debug.print("jit: {s} {d} instructions {s} {d} ns {d} bytes\n", .{ code.func.name, code.ins.len, if (code.native != null) "compiled" else "left", uv.uv_hrtime() - from, m.x.out.len() });
     }
     /// The register code of a function, made when it first runs.
     inline fn codeOf(rt: *Runtime, index: usize) *const lower.Code {
         const code = &rt.codes[index];
-        if (code.ins.len == 0) rt.prepare(code);
+        if (code.ins.len == 0) rt.prepare(index);
         return code;
+    }
+
+    /// Make machine code from now on, where that is possible.
+    pub fn compile(rt: *Runtime) void {
+        rt.jit = jit.Machine.create(rt.codes.len, rebuild);
     }
 
     // ------------------------------------------------------------- GC
@@ -1878,3 +1930,16 @@ pub const Runtime = struct {
         }
     }
 };
+
+/// What machine code calls for an instruction that it has no code of its own for.
+pub fn helper(op: lower.Op) ?jit.Helper {
+    return switch (op) {
+        inline .div, .rem, .eqs, .record, .case, .empty, .putr, .list_new, .refine, .encode, .encode_json, .decode, .decode_json, .cancel, .native, .map_get, .map_get_to, .map_set, .set_has, .set_add, .array_set, .array_push, .bytes_get, .list_get, .spawn, .jeqs, .jnes, .jeqk, .jnek => |o| &struct {
+            fn call(cx: *jit.Context, s: [*]Value, r: [*]Value, ip: [*]const Ins, code: *const lower.Code) callconv(.c) u64 {
+                const rt: *Runtime = @ptrCast(@alignCast(cx.rt));
+                return @intFromBool(rt.perform(o, code, s, r, ip) catch return 2);
+            }
+        }.call,
+        else => null,
+    };
+}

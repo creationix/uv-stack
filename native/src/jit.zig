@@ -1,425 +1,1088 @@
-//! A prototype: machine code for functions made only of the few operations below, on x86-64 and
-//! ARM64, to find out what it is worth. UVSTACK_JIT=1 keeps every scalar in its slot in memory, and
-//! 2 keeps each in a machine register for the whole function.
+//! Machine code for a function's register code (see lower.zig), on x86-64 and ARM64.
 //!
-//! Machine code uses the frame that the interpreter would. Where it can't go on (the slice is over,
-//! or an addition overflows) it puts every slot back and returns the index of the instruction to
-//! resume at, and the interpreter goes on from there. So only the interpreter traps or suspends.
+//! It works in the frame that the interpreter would. Every write goes to its slot at once, so the
+//! interpreter can take over at any instruction, and the collector finds what it expects; registers
+//! only remember what slots hold (`Known`), so that most reads need no load.
+//!
+//! A call between two compiled functions is a machine call, and the machine's stack then holds only
+//! return addresses. Machine code comes back to the VM when a slice is over, at a wait, for a trap,
+//! and for a callee that has no code yet: `rebuild` then makes the VM's frames of the return
+//! addresses. What an instruction does beyond simple loads, sums and branches is a call to the same
+//! function that the interpreter uses (`perform` in vm.zig).
 const std = @import("std");
 const builtin = @import("builtin");
 const lower = @import("lower.zig");
 const util = @import("util.zig");
-const Value = @import("value.zig").Value;
+const value = @import("value.zig");
+const verify = @import("verify.zig");
+const map = @import("map.zig");
+const vm = @import("vm.zig");
+const Value = value.Value;
 const Ins = lower.Ins;
 
-/// The result, with `pc` the instruction to resume at, or `done`.
-pub const Out = extern struct { value: u64, pc: u64 };
-pub const Entry = *const fn (s: [*]Value, r: [*]Value, fuel: *u64) callconv(.c) Out;
-pub const done: u32 = 0x7fff_ffff;
-/// How much fuel a call takes, as in the interpreter.
-const call_cost = 8;
-
-/// What the interpreter calls, and where another function's machine code calls it.
-pub const Native = struct { entry: Entry, body: usize };
-
-const Cond = enum { eq, ne, lt, ge, le, gt, below_or_same, above_or_same, overflow };
 const arch = builtin.cpu.arch;
-pub const supported = arch == .x86_64 or arch == .aarch64;
+pub const supported = (arch == .x86_64 or arch == .aarch64) and (builtin.os.tag == .linux or builtin.os.tag == .macos);
 const Asm = if (arch == .aarch64) Arm64 else X64;
 
-/// A place in the code that waits to be told where a branch goes.
-const Fix = struct { at: usize, to: u32, exit: bool };
+/// What a call takes of the fuel.
+pub const call_cost = 8;
 
-const Compiler = struct {
-    x: Asm = .{},
-    /// Where each instruction begins.
-    starts: []usize,
-    fixes: util.Vec(Fix) = .{},
-    /// Whether scalars are in registers, and which.
-    cached: bool,
-    slots: []const u5,
+/// Why machine code came back. All but `returned` leave the innermost frame at an instruction.
+pub const Status = enum(u4) {
+    returned,
+    /// For the interpreter to run that instruction.
+    go,
+    trap,
+    /// The slice is over.
+    yield,
+    /// The function has no machine code yet, or no room for its frame.
+    enter,
+};
 
-    /// The register that holds a scalar, which is `scratch` when it had to be loaded.
-    fn use(c: *Compiler, slot: u32, scratch: u5) u5 {
-        if (c.cached) return c.slots[slot];
-        c.x.load(scratch, Asm.s, slot * 8);
-        return scratch;
-    }
-    /// The register to put a scalar's new value in, before `keep`.
-    fn def(c: *Compiler, slot: u32) u5 {
-        return if (c.cached) c.slots[slot] else Asm.t0;
-    }
-    fn keep(c: *Compiler, slot: u32) void {
-        if (!c.cached) c.x.store(Asm.t0, Asm.s, slot * 8);
-    }
-    fn branch(c: *Compiler, cond: ?Cond, to: u32, exit: bool) void {
-        c.fixes.push(.{ .at = c.x.branch(cond), .to = to, .exit = exit });
-    }
-    fn compare(c: *Compiler, ins: Ins, cond: Cond) void {
-        c.x.compareImm(c.use(ins.a, Asm.t0), @intCast(Ins.small(ins.b)));
-        c.branch(cond, ins.c, false);
-    }
-    fn set(c: *Compiler, ins: Ins, cond: Cond) void {
-        c.x.compare(c.use(ins.b, Asm.t0), c.use(ins.c, Asm.t1));
-        c.x.set(c.def(ins.a), cond);
-        c.keep(ins.a);
+/// An instruction and a status, as `Rebuild` takes them.
+fn whyOf(pc: u32, status: Status) u32 {
+    return pc | @as(u32, @intFromEnum(status)) << 28;
+}
+
+/// What machine code and the VM share while it runs.
+pub const Context = extern struct {
+    /// The machine's stack where machine code began, and where it left off.
+    sp0: usize = 0,
+    sp: usize = 0,
+    /// Below which there may be no more calls; set as a distance from `sp0`.
+    limit: usize,
+    s_end: usize,
+    r_end: usize,
+    result: Value = .unit,
+    rt: *anyopaque,
+    st: *anyopaque,
+};
+/// Does what one instruction does. 0 or 1, for a branch whether it is taken, or 2 for a trap.
+pub const Helper = *const fn (cx: *Context, s: [*]Value, r: [*]Value, ip: [*]const Ins, code: *const lower.Code) callconv(.c) u64;
+const Rebuild = *const fn (cx: *Context, why: u64) callconv(.c) u64;
+const Trampoline = *const fn (cx: *Context, s: [*]Value, r: [*]Value, fuel: *u64, to: usize, table: [*]const usize, framed: u64) callconv(.c) u64;
+
+/// A function's machine code.
+pub const Native = struct {
+    /// Where it is in the region.
+    base: u32,
+    /// Where each instruction's code starts, after `base`.
+    starts: []const u32,
+    /// Where to come in at an instruction with everything in its slot; 0 where that can't be.
+    entries: []const u32,
+    /// Whether it keeps its return address on the stack, which on x86-64 all do.
+    framed: bool,
+
+    /// The call that a return address comes after.
+    pub fn callAt(n: *const Native, offset: usize) u32 {
+        var from: usize = 0;
+        var to = n.starts.len;
+        while (from < to) {
+            const mid = from + (to - from) / 2;
+            if (n.starts[mid] < offset) from = mid + 1 else to = mid;
+        }
+        return @intCast(from - 1);
     }
 };
 
-/// Neither calls, loops nor traps, so that once begun it always ends.
-fn isLeaf(code: *const lower.Code) bool {
-    for (code.ins) |ins| switch (ins.op) {
-        .jmp, .loadi, .mov, .jeqi, .jnei, .jlti, .le, .eq, .ret => {},
-        else => return false,
-    };
-    return true;
-}
+/// All the machine code of a runtime, in one region of memory.
+pub const Machine = struct {
+    memory: []align(std.heap.page_size_min) u8,
+    used: usize = 0,
+    /// Where each function begins: `enter_stub` until it has code.
+    table: []usize,
+    x: Asm = .{},
+    trampoline: Trampoline = undefined,
+    exit: usize = 0,
 
-/// Machine code for `code`, if it has only operations that this knows. `codes` are all lowered that it calls.
-pub fn compile(codes: []lower.Code, code: *lower.Code, cached: bool) ?Native {
-    if (!supported) return null;
-    const leaf = isLeaf(code);
-    for (code.ins, 0..) |ins, i| switch (ins.op) {
-        .ext, .jmp, .loadi, .mov, .jeqi, .jnei, .jlti, .le, .eq, .ret, .addi, .loop, .bytes_get_to => {},
-        .call => {
-            const to = &codes[ins.a];
-            if (to.native == null or !isLeaf(to)) return null;
-            code.scalars = @max(code.scalars, ins.c + to.scalars);
-            code.refs = @max(code.refs, code.ins[i + 1].a + to.refs);
-        },
-        else => return null,
-    };
-    const slots: []const u5 = if (leaf) &Asm.leaf_slots else &Asm.slots;
-    var used: u32 = 0;
-    for (code.ins) |ins| used = @max(used, switch (ins.op) {
-        .ret, .jeqi, .jnei, .jlti, .loadi => ins.a + 1,
-        .mov, .addi => @max(ins.a, ins.b) + 1,
-        .le, .eq => @max(ins.a, ins.b, ins.c) + 1,
-        .bytes_get_to => @max(ins.a, ins.c) + 1,
-        .call => @max(ins.b, ins.c + codes[ins.a].func.scalar_params) + 1,
-        else => 0,
-    });
-    if (cached and used > slots.len) return null;
+    const region = 64 << 20;
+    /// How many bytes a return address takes on the machine's stack.
+    pub const step = Asm.step;
 
-    var c: Compiler = .{ .starts = util.alloc(usize, code.ins.len), .cached = cached, .slots = slots };
-    defer util.gpa.free(c.starts);
-    defer c.fixes.deinit();
-    defer c.x.out.deinit();
-    const x = &c.x;
-
-    // The entry from the interpreter. A leaf's body takes its arguments in their registers.
-    const params = code.func.scalar_params;
-    x.enter();
-    if (cached) for (0..params) |i| x.load(slots[i], Asm.s, @intCast(i * 8));
-    var body: usize = 0;
-    if (leaf) {
-        const at = x.call();
-        x.exit(done);
-        body = x.here();
-        x.patch(at, body);
+    pub fn create(functions: usize, rebuild: Rebuild) ?*Machine {
+        if (!supported) return null;
+        const at = mmap(null, region, read_write, private_anonymous, -1, 0);
+        if (@intFromPtr(at) == std.math.maxInt(usize)) return null;
+        const m = util.create(Machine);
+        m.* = .{ .memory = @as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(at)))[0..region], .table = util.alloc(usize, functions) };
+        m.exit = m.x.trampoline(@intFromPtr(rebuild));
+        const stub = m.x.here();
+        m.x.enter(true);
+        m.x.leaveFor(whyOf(0, .enter));
+        m.x.jumpBy(@as(i64, @intCast(m.exit)) - @as(i64, @intCast(m.x.here())));
+        const base = m.add() orelse {
+            m.destroy();
+            return null;
+        };
+        m.trampoline = @ptrFromInt(@intFromPtr(m.memory.ptr) + base);
+        @memset(m.table, @intFromPtr(m.memory.ptr) + base + stub);
+        return m;
     }
-
-    var i: usize = 0;
-    while (i < code.ins.len) : (i += 1) {
-        const ins = code.ins[i];
-        c.starts[i] = x.here();
-        switch (ins.op) {
-            .jmp => c.branch(null, ins.a, false),
-            .loadi => {
-                x.number(c.def(ins.a), ins.int());
-                c.keep(ins.a);
-            },
-            .mov => {
-                const from = c.use(ins.b, Asm.t0);
-                x.move(c.def(ins.a), from);
-                c.keep(ins.a);
-            },
-            .jeqi => c.compare(ins, .eq),
-            .jnei => c.compare(ins, .ne),
-            .jlti => c.compare(ins, .lt),
-            .le => c.set(ins, .le),
-            .eq => c.set(ins, .eq),
-            .addi => {
-                // Into a register of its own: if it overflows, the interpreter does it again.
-                x.add(Asm.t0, c.use(ins.b, Asm.t0), @intCast(Ins.small(ins.c)));
-                c.branch(.overflow, @intCast(i), true);
-                if (cached) x.move(slots[ins.a], Asm.t0);
-                c.keep(ins.a);
-            },
-            .loop => {
-                x.compareFuel(ins.b);
-                c.branch(.below_or_same, ins.a, true);
-                x.spend(ins.b);
-                c.branch(null, ins.a, false);
-            },
-            .bytes_get_to => {
-                const to = code.ins[i + 1];
-                const at = c.use(ins.c, Asm.t1);
-                x.load(Asm.t0, Asm.r, ins.b * 8);
-                x.compareLength(at);
-                c.branch(.above_or_same, to.b, false);
-                x.byteAt(c.def(ins.a), at);
-                c.keep(ins.a);
-                c.branch(null, to.a, false);
-                i += 1;
-                c.starts[i] = x.here();
-            },
-            .call => {
-                const to = &codes[ins.a];
-                const refs = code.ins[i + 1].a * 8;
-                x.compareFuel(call_cost);
-                c.branch(.below_or_same, @intCast(i), true);
-                x.spend(call_cost);
-                if (cached) for (0..to.func.scalar_params) |k| x.move(Asm.leaf_slots[k], slots[ins.c + k]);
-                x.shift(Asm.s, ins.c * 8, true);
-                x.shift(Asm.r, refs, true);
-                x.callFar(to.native.?.body);
-                x.shift(Asm.s, ins.c * 8, false);
-                x.shift(Asm.r, refs, false);
-                if (cached) x.move(slots[ins.b], Asm.result);
-                if (!cached) x.store(Asm.result, Asm.s, ins.b * 8);
-                i += 1;
-                c.starts[i] = x.here();
-            },
-            .ret => {
-                x.move(Asm.result, c.use(ins.a, Asm.t0));
-                if (leaf) x.back() else x.exit(done);
-            },
-            else => unreachable,
-        }
+    pub fn destroy(m: *Machine) void {
+        _ = munmap(m.memory.ptr, m.memory.len);
+        m.x.out.deinit();
+        util.gpa.free(m.table);
+        util.gpa.destroy(m);
     }
-    for (c.fixes.slice()) |fix| {
-        if (fix.exit) {
-            x.patch(fix.at, x.here());
-            if (cached) for (0..used) |k| x.store(slots[k], Asm.s, @intCast(k * 8));
-            x.exit(fix.to);
-        } else x.patch(fix.at, c.starts[fix.to]);
+    /// Put what `x` has made into the region: written first, and only then executable.
+    fn add(m: *Machine) ?usize {
+        const bytes = m.x.out.slice();
+        const base = m.used;
+        if (base + bytes.len > m.memory.len) return null;
+        const page = std.heap.pageSize();
+        const from = base & ~(page - 1);
+        const pages: *anyopaque = m.memory.ptr + from;
+        const len = std.mem.alignForward(usize, base + bytes.len, page) - from;
+        if (mprotect(pages, len, read_write) != 0) return null;
+        @memcpy(m.memory[base..][0..bytes.len], bytes);
+        if (mprotect(pages, len, read_execute) != 0) @panic("machine code could not be made executable");
+        flush(@intFromPtr(m.memory.ptr) + base, bytes.len);
+        m.used = std.mem.alignForward(usize, base + bytes.len, 16);
+        return base;
     }
+};
 
-    const memory = executable(x.out.slice()) orelse return null;
-    return .{ .entry = @ptrFromInt(memory), .body = memory + body };
-}
-
+const read_write = 3;
+const read_execute = 5;
+const private_anonymous: c_int = if (builtin.os.tag == .macos) 0x1002 else 0x22;
 extern "c" fn mmap(at: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) *anyopaque;
+extern "c" fn munmap(at: *anyopaque, len: usize) c_int;
 extern "c" fn mprotect(at: *anyopaque, len: usize, prot: c_int) c_int;
 extern "c" fn sys_icache_invalidate(at: *anyopaque, len: usize) void;
 
-/// Pages of their own for the code: written first, and only then made executable.
-fn executable(bytes: []const u8) ?usize {
-    const read_write = 3;
-    const read_execute = 5;
-    const private_anonymous: c_int = if (builtin.os.tag == .macos) 0x1002 else 0x22;
-    const memory = mmap(null, bytes.len, read_write, private_anonymous, -1, 0);
-    if (@intFromPtr(memory) == std.math.maxInt(usize)) return null;
-    @memcpy(@as([*]u8, @ptrCast(memory)), bytes);
-    if (mprotect(memory, bytes.len, read_execute) != 0) return null;
-    if (builtin.os.tag == .macos) {
-        sys_icache_invalidate(memory, bytes.len);
-    } else if (arch == .aarch64) {
-        var line = @intFromPtr(memory) & ~@as(usize, 15);
-        const end = @intFromPtr(memory) + bytes.len;
-        while (line < end) : (line += 16) asm volatile ("dc cvau, %[a]\ndsb ish\nic ivau, %[a]\ndsb ish"
-            :
-            : [a] "r" (line),
-            : .{ .memory = true });
-        asm volatile ("isb");
+/// Make instruction fetches see what was written.
+fn flush(at: usize, len: usize) void {
+    if (arch != .aarch64) return;
+    if (builtin.os.tag == .macos) return sys_icache_invalidate(@ptrFromInt(at), len);
+    // 16 bytes is the shortest that a cache line may be.
+    var line = at & ~@as(usize, 15);
+    while (line < at + len) : (line += 16) asm volatile ("dc cvau, %[a]"
+        :
+        : [a] "r" (line),
+        : .{ .memory = true });
+    asm volatile ("dsb ish" ::: .{ .memory = true });
+    line = at & ~@as(usize, 15);
+    while (line < at + len) : (line += 16) asm volatile ("ic ivau, %[a]"
+        :
+        : [a] "r" (line),
+        : .{ .memory = true });
+    asm volatile ("dsb ish\nisb" ::: .{ .memory = true });
+}
+
+const Cond = enum { eq, ne, lt, ge, le, gt, below_or_same, above_or_same, above, overflow };
+
+/// A slot: twice its index, and one more for a reference.
+const Key = u32;
+const nothing = std.math.maxInt(u32);
+fn scalar(slot: u32) Key {
+    return slot * 2;
+}
+fn ref(slot: u32) Key {
+    return slot * 2 + 1;
+}
+
+/// Which slots each register of the pool has the value of: up to two, since a move copies.
+const Known = struct {
+    keys: [Asm.pool.len][2]Key = @splat(.{ nothing, nothing }),
+    /// When each was last used.
+    stamps: [Asm.pool.len]u32 = @splat(0),
+    clock: u32 = 0,
+
+    fn find(k: *Known, key: Key) ?usize {
+        for (&k.keys, 0..) |*pair, i| if (pair[0] == key or pair[1] == key) {
+            k.touch(i);
+            return i;
+        };
+        return null;
     }
-    return @intFromPtr(memory);
+    fn touch(k: *Known, i: usize) void {
+        k.clock += 1;
+        k.stamps[i] = k.clock;
+    }
+    /// The slot is about to change.
+    fn forget(k: *Known, key: Key) void {
+        for (&k.keys) |*pair| for (pair) |*x| {
+            if (x.* == key) x.* = nothing;
+        };
+    }
+    /// A register to use for `key`: the one used longest ago, so never an operand of the same instruction.
+    fn take(k: *Known, key: Key) usize {
+        var best: usize = 0;
+        for (0..k.keys.len) |i| {
+            if (k.keys[i][0] == nothing and k.keys[i][1] == nothing) {
+                // Empty, but an operand of this instruction may just have been forgotten.
+                if (k.stamps[i] + 4 < k.clock or k.stamps[i] == 0) {
+                    best = i;
+                    break;
+                }
+            }
+            if (k.stamps[i] < k.stamps[best]) best = i;
+        }
+        k.keys[best] = .{ key, nothing };
+        k.touch(best);
+        return best;
+    }
+    /// Register `i` now also has the value of `key`.
+    fn also(k: *Known, i: usize, key: Key) void {
+        k.forget(key);
+        k.keys[i][if (k.keys[i][0] == nothing) 0 else 1] = key;
+    }
+    /// Keep only what both know.
+    fn meet(k: *Known, other: *const Known) void {
+        for (&k.keys, other.keys) |*pair, o| for (pair) |*x| {
+            if (x.* != o[0] and x.* != o[1]) x.* = nothing;
+        };
+    }
+    fn empty(k: *const Known) bool {
+        for (k.keys) |pair| if (pair[0] != nothing or pair[1] != nothing) return false;
+        return true;
+    }
+};
+
+const Label = struct {
+    /// Control comes back to it from further on, so nothing is known there.
+    back: bool = false,
+    /// The interpreter may hand over here.
+    entry: bool = false,
+    /// What the branches seen so far agree on: an index into `states`.
+    state: u32 = nothing,
+};
+/// A branch to instruction `to`, or out to the VM.
+const Fix = struct { at: usize, to: u32 };
+const Way = struct { at: usize, pc: u32, status: Status };
+/// Values from `from` up go to `to`.
+const Range = struct { from: u32, to: u32 };
+
+const Compiler = struct {
+    x: *Asm,
+    m: *Machine,
+    code: *const lower.Code,
+    /// What the registers know; meaningless when control can't arrive.
+    now: Known = .{},
+    reached: bool = true,
+    labels: []Label,
+    starts: []u32,
+    entries: []u32,
+    states: util.Vec(Known) = .{},
+    fixes: util.Vec(Fix) = .{},
+    ways: util.Vec(Way) = .{},
+    /// Entries that have to load what the code there expects in registers.
+    loads: util.Vec(struct { pc: u32, state: Known }) = .{},
+    ranges: util.Vec(Range) = .{},
+
+    fn base(key: Key) u5 {
+        return if (key & 1 != 0) Asm.r else Asm.s;
+    }
+    /// A register with the slot's value.
+    fn get(c: *Compiler, key: Key) u5 {
+        if (c.now.find(key)) |i| return Asm.pool[i];
+        const reg = Asm.pool[c.now.take(key)];
+        c.x.load(reg, base(key), key / 2 * 8);
+        return reg;
+    }
+    /// A register for the slot's new value; `put` stores it. Every operand has been read by then.
+    fn def(c: *Compiler, key: Key) u5 {
+        c.now.forget(key);
+        return Asm.pool[c.now.take(key)];
+    }
+    fn put(c: *Compiler, key: Key, reg: u5) void {
+        c.x.store(reg, base(key), key / 2 * 8);
+    }
+    fn copy(c: *Compiler, to: Key, from: Key) void {
+        const reg = c.get(from);
+        c.put(to, reg);
+        c.now.also(c.now.find(from).?, to);
+    }
+    fn constant(c: *Compiler, to: Key, n: i64) void {
+        const reg = c.def(to);
+        c.x.number(reg, n);
+        c.put(to, reg);
+    }
+
+    /// Control goes to `to` with what is known now.
+    fn edge(c: *Compiler, to: u32) void {
+        const label = &c.labels[to];
+        if (label.back) return;
+        if (label.state == nothing) {
+            label.state = @intCast(c.states.len());
+            c.states.push(c.now);
+        } else c.states.slice()[label.state].meet(&c.now);
+    }
+    fn branch(c: *Compiler, cond: ?Cond, to: u32) void {
+        c.edge(to);
+        c.fixes.push(.{ .at = c.x.branch(cond), .to = to });
+        if (cond == null) c.reached = false;
+    }
+    /// Go to `to`, which may be what comes next.
+    fn jump(c: *Compiler, to: u32, next: usize) void {
+        if (to != next) c.branch(null, to);
+    }
+    fn leave(c: *Compiler, cond: ?Cond, pc: usize, status: Status) void {
+        c.ways.push(.{ .at = c.x.branch(cond), .pc = @intCast(pc), .status = status });
+        if (cond == null) c.reached = false;
+    }
+    fn spend(c: *Compiler, cost: u32, pc: usize) void {
+        c.x.compareFuel(cost);
+        c.leave(.below_or_same, pc, .yield);
+        c.x.spend(cost);
+    }
+    fn set(c: *Compiler, ins: Ins, cond: Cond) void {
+        c.x.compare(c.get(scalar(ins.b)), c.get(scalar(ins.c)));
+        const to = c.def(scalar(ins.a));
+        c.x.set(to, cond);
+        c.put(scalar(ins.a), to);
+    }
+    /// A 32-bit field of the object in a reference slot, in `t0`.
+    fn half(c: *Compiler, slot: u32, offset: u32) void {
+        c.x.load32(Asm.t0, c.get(ref(slot)), offset);
+    }
+    fn word(c: *Compiler, slot: u32, offset: u32) void {
+        c.x.load(Asm.t0, c.get(ref(slot)), offset);
+    }
+    fn read(c: *Compiler, to: Key, slot: u32, offset: u32) void {
+        const from = c.get(ref(slot));
+        const reg = c.def(to);
+        c.x.load(reg, from, offset);
+        c.put(to, reg);
+    }
+    /// What `perform` does in the VM.
+    fn help(c: *Compiler, i: usize) void {
+        const ip = c.code.ins.ptr + i;
+        c.x.helper(@intFromPtr(vm.helper(ip[0].op).?), @intFromPtr(ip), @intFromPtr(c.code));
+        c.now = .{};
+        if (traps(ip[0].op)) {
+            c.x.compareImm(Asm.result, 2);
+            c.leave(.eq, i, .trap);
+        }
+    }
+    /// Branch on which of the ranges `reg` is in.
+    fn choose(c: *Compiler, reg: u5, ranges: []const Range) void {
+        if (ranges.len == 1) return c.branch(null, ranges[0].to);
+        const mid = ranges.len / 2;
+        c.x.compareImm(reg, @intCast(ranges[mid].from));
+        const at = c.x.branch(.above_or_same);
+        c.choose(reg, ranges[0..mid]);
+        c.x.patch(at, c.x.here());
+        c.choose(reg, ranges[mid..]);
+    }
+    fn range(c: *Compiler, from: u32, to: u32) void {
+        const all = c.ranges.slice();
+        if (all.len == 0 or all[all.len - 1].to != to) c.ranges.push(.{ .from = from, .to = to });
+    }
+    /// Where the list of targets that starts at `from` must have ended.
+    fn listEnd(c: *Compiler, from: u32) usize {
+        var end = c.code.targets.len;
+        for (c.code.ins) |ins| switch (ins.op) {
+            .@"switch", .switchi, .search, .await => if (ins.b > from) {
+                end = @min(end, ins.b);
+            },
+            else => {},
+        };
+        return end;
+    }
+    fn mark(c: *Compiler, at: usize, to: u32) void {
+        if (to <= at) c.labels[to].back = true;
+    }
+};
+
+fn traps(op: lower.Op) bool {
+    return switch (op) {
+        .div, .rem, .refine, .encode, .encode_json, .decode, .decode_json, .native, .array_set => true,
+        else => false,
+    };
+}
+
+/// Make machine code for function `index`, which has been lowered.
+pub fn compile(m: *Machine, prog: *const verify.Program, code: *lower.Code, index: usize) void {
+    // What every offset below fits in.
+    if (code.scalars > 4000 or code.refs > 4000 or code.ins.len > 50_000) return;
+    var framed = arch == .x86_64;
+    for (code.ins) |ins| switch (ins.op) {
+        .field, .fieldr, .part, .partr => if (ins.c > 4000) return,
+        .put => if (ins.c > 4000) return,
+        .call => framed = true,
+        else => if (vm.helper(ins.op) != null) {
+            framed = true;
+        },
+    };
+
+    const x = &m.x;
+    x.out.clear();
+    const n = code.ins.len;
+    var c: Compiler = .{ .x = x, .m = m, .code = code, .labels = util.alloc(Label, n + 1), .starts = util.alloc(u32, n), .entries = util.alloc(u32, n) };
+    defer {
+        util.gpa.free(c.labels);
+        c.states.deinit();
+        c.fixes.deinit();
+        c.ways.deinit();
+        c.loads.deinit();
+        c.ranges.deinit();
+    }
+    @memset(c.labels, .{});
+    @memset(c.entries, 0);
+
+    c.labels[0].entry = true;
+    for (code.handlers) |h| c.labels[h].entry = true;
+    for (code.waits) |arms| for (arms) |arm| {
+        c.labels[arm.target].entry = true;
+    };
+    for (code.ins, 0..) |ins, i| switch (ins.op) {
+        .jmp => c.mark(i, ins.a),
+        .loop => {
+            c.labels[ins.a] = .{ .back = true, .entry = true };
+        },
+        .loop_lt, .loop_len, .loop_gt => {
+            const ext = code.ins[i + 1];
+            c.labels[ext.a].entry = true;
+            c.labels[ext.a + 1].back = true;
+            c.mark(i, ext.c);
+        },
+        .jlt, .jle, .jeq, .jne, .jlti, .jlei, .jgti, .jgei, .jeqi, .jnei, .jeqs, .jnes, .jeqk, .jnek, .jgelen, .jis, .jisnt, .jempty, .jfull => c.mark(i, ins.c),
+        .map_get_to, .bytes_get_to, .list_get_to => {
+            c.mark(i, code.ins[i + 1].a);
+            c.mark(i, code.ins[i + 1].b);
+        },
+        .@"switch", .switchi, .search => for (code.targets[ins.b..c.listEnd(ins.b)]) |to| c.mark(i, to),
+        .await => for (code.targets[ins.b..c.listEnd(ins.b)]) |to| {
+            c.labels[to].entry = true;
+        },
+        .call => c.labels[i + 2].entry = true,
+        else => {},
+    };
+
+    x.enter(framed);
+    inline for (.{ .{ Asm.s, code.scalars, "s_end" }, .{ Asm.r, code.refs, "r_end" } }) |room| if (room[1] > 0) {
+        x.offset(Asm.t0, room[0], room[1] * 8);
+        x.load(Asm.t1, Asm.cx, @offsetOf(Context, room[2]));
+        x.compare(Asm.t0, Asm.t1);
+        c.leave(.above, 0, .enter);
+    };
+
+    const Array = value.Array;
+    const Variant = value.Variant;
+    const Blob = value.Blob;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const ins = code.ins[i];
+        const label = &c.labels[i];
+        if (label.back) {
+            c.now = .{};
+        } else if (label.state != nothing) {
+            const known = &c.states.slice()[label.state];
+            if (c.reached) c.now.meet(known) else c.now = known.*;
+        } else if (!c.reached) c.now = .{};
+        c.reached = true;
+        c.starts[i] = @intCast(x.here());
+        if (label.entry) {
+            // Slots that were equal on the way here may not be when the interpreter hands over.
+            for (&c.now.keys) |*pair| {
+                if (pair[0] == nothing) pair[0] = pair[1];
+                pair[1] = nothing;
+            }
+            if (c.now.empty()) c.entries[i] = c.starts[i] else c.loads.push(.{ .pc = @intCast(i), .state = c.now });
+        }
+        switch (ins.op) {
+            .ext => {},
+            .mov => c.copy(scalar(ins.a), scalar(ins.b)),
+            .movr => c.copy(ref(ins.a), ref(ins.b)),
+            .loadi => c.constant(scalar(ins.a), ins.int()),
+            .loadr => c.constant(ref(ins.a), code.consts[ins.b].int),
+            .add, .sub, .mul => {
+                const a = c.get(scalar(ins.b));
+                const b = c.get(scalar(ins.c));
+                const to = c.def(scalar(ins.a));
+                c.leave(switch (ins.op) {
+                    .add => x.add(to, a, b),
+                    .sub => x.sub(to, a, b),
+                    else => x.mul(to, a, b),
+                }, i, .go);
+                c.put(scalar(ins.a), to);
+            },
+            .addi => {
+                const a = c.get(scalar(ins.b));
+                const to = c.def(scalar(ins.a));
+                x.addImm(to, a, @intCast(Ins.small(ins.c)));
+                c.leave(.overflow, i, .go);
+                c.put(scalar(ins.a), to);
+            },
+            .lowb, .not => {
+                const a = c.get(scalar(ins.b));
+                const to = c.def(scalar(ins.a));
+                if (ins.op == .not) x.flip(to, a) else x.lowByte(to, a);
+                c.put(scalar(ins.a), to);
+            },
+            .lt => c.set(ins, .lt),
+            .le => c.set(ins, .le),
+            .eq => c.set(ins, .eq),
+            .is => {
+                c.half(ins.b, @offsetOf(Variant, "tag"));
+                x.compareImm(Asm.t0, @intCast(ins.c));
+                const to = c.def(scalar(ins.a));
+                x.set(to, .eq);
+                c.put(scalar(ins.a), to);
+            },
+            .jmp => c.jump(ins.a, i + 1),
+            .loop => {
+                c.spend(ins.b, ins.a);
+                c.branch(null, ins.a);
+            },
+            .loop_lt, .loop_len, .loop_gt => {
+                const ext = code.ins[i + 1];
+                const from = c.get(scalar(ins.a));
+                const limit: u5 = switch (ins.op) {
+                    .loop_lt => c.get(scalar(ins.b)),
+                    .loop_len => c.get(ref(ins.b)),
+                    else => 0,
+                };
+                const to = c.def(scalar(ins.a));
+                x.addImm(to, from, @intCast(Ins.small(ins.c)));
+                c.leave(.overflow, i, .go);
+                c.put(scalar(ins.a), to);
+                switch (ins.op) {
+                    // The limit may be what was counted.
+                    .loop_lt => x.compare(to, if (ins.a == ins.b) to else limit),
+                    .loop_len => {
+                        x.load(Asm.t0, limit, @offsetOf(Array, "len"));
+                        x.compare(to, Asm.t0);
+                    },
+                    else => x.compareImm(to, @intCast(Ins.small(ins.b))),
+                }
+                c.branch(if (ins.op == .loop_gt) .le else .ge, ext.c);
+                c.spend(ext.b, ext.a);
+                c.branch(null, ext.a + 1);
+            },
+            .jlt, .jle, .jeq, .jne => {
+                x.compare(c.get(scalar(ins.a)), c.get(scalar(ins.b)));
+                c.branch(switch (ins.op) {
+                    .jlt => .lt,
+                    .jle => .le,
+                    .jeq => .eq,
+                    else => .ne,
+                }, ins.c);
+            },
+            .jlti, .jlei, .jgti, .jgei, .jeqi, .jnei => {
+                x.compareImm(c.get(scalar(ins.a)), @intCast(Ins.small(ins.b)));
+                c.branch(switch (ins.op) {
+                    .jlti => .lt,
+                    .jlei => .le,
+                    .jgti => .gt,
+                    .jgei => .ge,
+                    .jeqi => .eq,
+                    else => .ne,
+                }, ins.c);
+            },
+            .jeqs, .jnes, .jeqk, .jnek => {
+                c.help(i);
+                x.compareImm(Asm.result, 0);
+                c.branch(.ne, ins.c);
+            },
+            .jgelen => {
+                c.word(ins.b, @offsetOf(Array, "len"));
+                x.compare(c.get(scalar(ins.a)), Asm.t0);
+                c.branch(.ge, ins.c);
+            },
+            .jis, .jisnt => {
+                c.half(ins.a, @offsetOf(Variant, "tag"));
+                x.compareImm(Asm.t0, @intCast(ins.b));
+                c.branch(if (ins.op == .jis) .eq else .ne, ins.c);
+            },
+            .jempty, .jfull => {
+                c.word(ins.a, @offsetOf(Blob, "len"));
+                x.compareImm(Asm.t0, 0);
+                c.branch(if (ins.op == .jempty) .eq else .ne, ins.c);
+            },
+            .@"switch", .switchi, .search => {
+                c.ranges.clear();
+                if (ins.op == .search) {
+                    const listed = code.args[ins.c + 1 ..][0..code.args[ins.c]];
+                    const other = code.targets[ins.b + listed.len];
+                    var next: u32 = 0;
+                    for (listed, 0..) |case, k| {
+                        if (case > next) c.range(next, other);
+                        c.range(case, code.targets[ins.b + k]);
+                        next = case + 1;
+                    }
+                    c.range(next, other);
+                } else for (code.targets[ins.b..c.listEnd(ins.b)], 0..) |to, k| c.range(@intCast(k), to);
+                const by_value = ins.op == .switchi or (ins.op == .search and ins.d != 0);
+                const reg = if (by_value) c.get(scalar(ins.a)) else blk: {
+                    c.half(ins.a, @offsetOf(Variant, "tag"));
+                    break :blk Asm.t0;
+                };
+                c.choose(reg, c.ranges.slice());
+            },
+            .part => c.read(scalar(ins.a), ins.b, @sizeOf(Variant) + ins.c * 8),
+            .partr => c.read(ref(ins.a), ins.b, @sizeOf(Variant) + ins.c * 8),
+            .field => c.read(scalar(ins.a), ins.b, @sizeOf(Array) + ins.c * 8),
+            .fieldr => c.read(ref(ins.a), ins.b, @sizeOf(Array) + ins.c * 8),
+            .put => x.store(c.get(scalar(ins.b)), c.get(ref(ins.a)), @sizeOf(Array) + ins.c * 8),
+            .list_len => c.read(scalar(ins.a), ins.b, @offsetOf(Array, "len")),
+            .bytes_len => c.read(scalar(ins.a), ins.b, @offsetOf(Blob, "len")),
+            .map_len => {
+                const from = c.get(ref(ins.b));
+                const to = c.def(scalar(ins.a));
+                x.load32(to, from, @offsetOf(map.Map, "len"));
+                c.put(scalar(ins.a), to);
+            },
+            .list_at, .list_atr, .bytes_at => {
+                const items = c.get(ref(ins.b));
+                const at = c.get(scalar(ins.c));
+                x.load(Asm.t0, items, @offsetOf(Array, "len"));
+                x.compare(at, Asm.t0);
+                c.leave(.above_or_same, i, .go);
+                const key = if (ins.op == .list_atr) ref(ins.a) else scalar(ins.a);
+                const to = c.def(key);
+                if (ins.op == .bytes_at) x.loadByteAt(to, items, at, @sizeOf(Blob)) else x.loadAt(to, items, at, @sizeOf(Array));
+                c.put(key, to);
+            },
+            .array_at, .array_atr => {
+                const m_ = c.get(ref(ins.b));
+                const at = c.get(scalar(ins.c));
+                x.load32(Asm.t0, m_, @offsetOf(map.Map, "len"));
+                x.compare(at, Asm.t0);
+                c.leave(.above_or_same, i, .go);
+                x.load(Asm.t0, m_, @offsetOf(map.Map, "store"));
+                const key = if (ins.op == .array_atr) ref(ins.a) else scalar(ins.a);
+                const to = c.def(key);
+                x.loadAt(to, Asm.t0, at, @sizeOf(map.Store));
+                c.put(key, to);
+            },
+            .bytes_get_to, .list_get_to => {
+                const ext = code.ins[i + 1];
+                const items = c.get(ref(ins.b));
+                const at = c.get(scalar(ins.c));
+                x.load(Asm.t0, items, @offsetOf(Array, "len"));
+                x.compare(at, Asm.t0);
+                c.branch(.above_or_same, ext.b);
+                const how: lower.Keyed = @bitCast(ins.d);
+                const key = if (ins.op == .list_get_to and how.ref) ref(ins.a) else scalar(ins.a);
+                const to = c.def(key);
+                if (ins.op == .bytes_get_to) x.loadByteAt(to, items, at, @sizeOf(Blob)) else x.loadAt(to, items, at, @sizeOf(Array));
+                c.put(key, to);
+                c.jump(ext.a, i + 2);
+            },
+            .map_get_to => {
+                const ext = code.ins[i + 1];
+                c.help(i);
+                x.compareImm(Asm.result, 0);
+                c.branch(.eq, ext.b);
+                c.jump(ext.a, i + 2);
+            },
+            .call => {
+                const refs = code.ins[i + 1].a;
+                x.compareFuel(call_cost);
+                c.leave(.below_or_same, i, .yield);
+                x.compareStack();
+                c.leave(.below_or_same, i, .go);
+                x.spend(call_cost);
+                x.offset(Asm.s, Asm.s, ins.c * 8);
+                x.offset(Asm.r, Asm.r, refs * 8);
+                x.callEntry(ins.a);
+                x.offsetBack(Asm.s, ins.c * 8);
+                x.offsetBack(Asm.r, refs * 8);
+                c.now = .{};
+                const key = if (prog.functions[ins.a].result.isRef()) ref(ins.b) else scalar(ins.b);
+                const to = c.def(key);
+                x.move(to, Asm.result);
+                c.put(key, to);
+            },
+            .ret, .retr, .reti => {
+                if (ins.op == .reti) x.number(Asm.result, Ins.small(ins.a)) else x.move(Asm.result, c.get(if (ins.op == .retr) ref(ins.a) else scalar(ins.a)));
+                x.back(framed);
+                c.reached = false;
+            },
+            .wait, .await, .fail, .@"resume" => c.leave(null, i, .go),
+            .div, .rem, .eqs, .record, .case, .empty, .putr, .list_new, .refine, .encode, .encode_json, .decode, .decode_json, .cancel, .native, .map_get, .map_set, .set_has, .set_add, .array_set, .array_push, .bytes_get, .list_get, .spawn => c.help(i),
+        }
+        // Its operands' `ext` has no code, and nothing branches to it.
+        switch (ins.op) {
+            .loop_lt, .loop_len, .loop_gt, .bytes_get_to, .list_get_to, .map_get_to, .call, .spawn => {
+                i += 1;
+                c.starts[i] = @intCast(x.here());
+            },
+            else => {},
+        }
+    }
+
+    for (c.loads.slice()) |entry| {
+        c.entries[entry.pc] = @intCast(x.here());
+        for (entry.state.keys, Asm.pool) |pair, reg| {
+            if (pair[0] != nothing) x.load(reg, Compiler.base(pair[0]), pair[0] / 2 * 8);
+        }
+        x.patch(x.branch(null), c.starts[entry.pc]);
+    }
+    for (c.fixes.slice()) |fix| x.patch(fix.at, c.starts[fix.to]);
+    const start = m.used;
+    for (c.ways.slice(), 0..) |way, k| {
+        x.patch(way.at, x.here());
+        // The two checks of a function's room share a way out, and so do others that follow each other.
+        const all = c.ways.slice();
+        if (k + 1 < all.len and all[k + 1].pc == way.pc and all[k + 1].status == way.status) continue;
+        if (!framed) x.enter(true);
+        x.leaveFor(whyOf(way.pc, way.status));
+        x.jumpBy(@as(i64, @intCast(m.exit)) - @as(i64, @intCast(start + x.here())));
+    }
+
+    // An ARM64 conditional branch reaches a megabyte.
+    const made = if (x.here() < 1 << 20) m.add() else null;
+    const at = made orelse {
+        util.gpa.free(c.starts);
+        util.gpa.free(c.entries);
+        return;
+    };
+    code.native = .{ .base = @intCast(at), .starts = c.starts, .entries = c.entries, .framed = framed };
+    m.table[index] = @intFromPtr(m.memory.ptr) + at;
 }
 
 const X64 = struct {
     out: util.Vec(u8) = .{},
 
     const rax = 0;
-    const s = 7; // rdi
-    const r = 6; // rsi
-    const fuel = 2; // rdx
+    const rcx = 1;
+    const rdx = 2;
+    const rsp = 4;
+    const rsi = 6;
+    const rdi = 7;
+    // These outlive a call: a function keeps none for itself.
+    const s = 3; // rbx
+    const table = 5; // rbp
+    const saved_sp = 12;
+    const fuel = 13;
+    const r = 14;
+    const cx = 15;
     const t0 = rax;
-    const t1 = 1; // rcx, which has a slot only where scalars are never loaded
+    const t1 = rcx;
     const result = rax;
-    /// Of a function that calls: rbx, rbp and r12 to r15, which a leaf leaves alone.
-    const slots = [_]u5{ 3, 5, 12, 13, 14, 15 };
-    const leaf_slots = [_]u5{ 8, 9, 10, 11, 1 };
+    const pool = [_]u5{ rdx, rsi, rdi, 8, 9, 10, 11 };
+    const step = 8;
 
     fn here(x: *X64) usize {
         return x.out.len();
     }
-    fn put(x: *X64, bytes: []const u8) void {
-        x.out.pushSlice(bytes);
+    fn bytes(x: *X64, b: []const u8) void {
+        x.out.pushSlice(b);
     }
-    fn word(x: *X64, n: i32) void {
-        x.put(std.mem.asBytes(&n));
+    fn imm(x: *X64, n: i32) void {
+        x.bytes(std.mem.asBytes(&n));
     }
-    /// REX.W, an opcode and two registers, with `mode` 3 for the register `rm` and 2 for memory at it plus an offset.
-    fn op(x: *X64, code: []const u8, reg: u5, rm: u5, mode: u8) void {
-        x.put(&.{0x48 | @as(u8, reg >> 3) << 2 | @as(u8, rm >> 3)});
-        x.put(code);
-        x.put(&.{mode << 6 | @as(u8, reg & 7) << 3 | @as(u8, rm & 7)});
+    fn rex(x: *X64, wide: bool, reg: u5, index: u5, rm: u5) void {
+        x.out.push(0x40 | @as(u8, @intFromBool(wide)) << 3 | @as(u8, reg >> 3) << 2 | @as(u8, index >> 3) << 1 | @as(u8, rm >> 3));
     }
-    fn load(x: *X64, to: u5, base: u5, offset: u32) void {
-        x.op(&.{0x8b}, to, base, 2);
-        x.word(@intCast(offset));
+    /// An operation on two registers, of which `rm` may be written.
+    fn regs(x: *X64, code: []const u8, reg: u5, rm: u5) void {
+        x.rex(true, reg, 0, rm);
+        x.bytes(code);
+        x.out.push(0xc0 | @as(u8, reg & 7) << 3 | @as(u8, rm & 7));
     }
-    fn store(x: *X64, from: u5, base: u5, offset: u32) void {
-        x.op(&.{0x89}, from, base, 2);
-        x.word(@intCast(offset));
+    /// An operation on a register and memory.
+    fn mem(x: *X64, wide: bool, code: []const u8, reg: u5, base: u5, at: u32) void {
+        x.rex(wide, reg, 0, base);
+        x.bytes(code);
+        x.place(reg, base & 7, null, at);
+    }
+    fn place(x: *X64, reg: u5, rm: u5, sib: ?u8, at: u32) void {
+        const short = at < 128;
+        x.out.push(@as(u8, if (short) 0x40 else 0x80) | @as(u8, reg & 7) << 3 | rm);
+        if (sib) |b| x.out.push(b);
+        if (short) x.out.push(@intCast(at)) else x.imm(@intCast(at));
+    }
+    fn load(x: *X64, to: u5, base: u5, at: u32) void {
+        x.mem(true, &.{0x8b}, to, base, at);
+    }
+    fn load32(x: *X64, to: u5, base: u5, at: u32) void {
+        x.mem(false, &.{0x8b}, to, base, at);
+    }
+    fn store(x: *X64, from: u5, base: u5, at: u32) void {
+        x.mem(true, &.{0x89}, from, base, at);
+    }
+    fn loadAt(x: *X64, to: u5, base: u5, index: u5, at: u32) void {
+        x.rex(true, to, index, base);
+        x.out.push(0x8b);
+        x.place(to, 4, 0xc0 | @as(u8, index & 7) << 3 | @as(u8, base & 7), at);
+    }
+    fn loadByteAt(x: *X64, to: u5, base: u5, index: u5, at: u32) void {
+        x.rex(true, to, index, base);
+        x.bytes(&.{ 0x0f, 0xb6 });
+        x.place(to, 4, @as(u8, index & 7) << 3 | @as(u8, base & 7), at);
     }
     fn move(x: *X64, to: u5, from: u5) void {
-        if (to != from) x.op(&.{0x89}, from, to, 3);
+        if (to != from) x.regs(&.{0x89}, from, to);
     }
     fn number(x: *X64, to: u5, n: i64) void {
-        if (std.math.cast(i32, n)) |small| {
-            x.op(&.{0xc7}, 0, to, 3);
-            return x.word(small);
+        if (n == 0) return x.regs(&.{0x31}, to, to);
+        if (std.math.cast(u32, n)) |small| {
+            x.rex(false, 0, 0, to);
+            x.out.push(0xb8 | @as(u8, to & 7));
+            return x.imm(@bitCast(small));
         }
-        x.put(&.{ 0x48 | @as(u8, to >> 3), 0xb8 | @as(u8, to & 7) });
-        x.put(std.mem.asBytes(&n));
+        if (std.math.cast(i32, n)) |small| {
+            x.regs(&.{0xc7}, 0, to);
+            return x.imm(small);
+        }
+        x.rex(true, 0, 0, to);
+        x.out.push(0xb8 | @as(u8, to & 7));
+        x.bytes(std.mem.asBytes(&n));
     }
-    fn add(x: *X64, to: u5, from: u5, n: i32) void {
+    /// One of the operations that take a small number: `which` is its place among them.
+    fn withImm(x: *X64, which: u5, reg: u5, n: i32) void {
+        if (std.math.cast(i8, n)) |short| {
+            x.regs(&.{0x83}, which, reg);
+            x.out.push(@bitCast(short));
+        } else {
+            x.regs(&.{0x81}, which, reg);
+            x.imm(n);
+        }
+    }
+    fn add(x: *X64, to: u5, a: u5, b: u5) Cond {
+        x.move(to, a);
+        x.regs(&.{0x01}, b, to);
+        return .overflow;
+    }
+    fn sub(x: *X64, to: u5, a: u5, b: u5) Cond {
+        x.move(to, a);
+        x.regs(&.{0x29}, b, to);
+        return .overflow;
+    }
+    fn mul(x: *X64, to: u5, a: u5, b: u5) Cond {
+        x.move(to, a);
+        x.regs(&.{ 0x0f, 0xaf }, to, b);
+        return .overflow;
+    }
+    fn addImm(x: *X64, to: u5, from: u5, n: i32) void {
         x.move(to, from);
-        x.op(&.{0x81}, 0, to, 3);
-        x.word(n);
+        x.withImm(0, to, n);
+    }
+    fn offset(x: *X64, to: u5, from: u5, by: u32) void {
+        x.move(to, from);
+        if (by > 0) x.withImm(0, to, @intCast(by));
+    }
+    fn offsetBack(x: *X64, reg: u5, by: u32) void {
+        if (by > 0) x.withImm(5, reg, @intCast(by));
+    }
+    fn flip(x: *X64, to: u5, from: u5) void {
+        x.move(to, from);
+        x.withImm(6, to, 1);
+    }
+    fn lowByte(x: *X64, to: u5, from: u5) void {
+        x.regs(&.{ 0x0f, 0xb6 }, to, from);
     }
     fn compareImm(x: *X64, a: u5, n: i32) void {
-        x.op(&.{0x81}, 7, a, 3);
-        x.word(n);
+        if (n == 0) return x.regs(&.{0x85}, a, a);
+        x.withImm(7, a, n);
     }
     fn compare(x: *X64, a: u5, b: u5) void {
-        x.op(&.{0x39}, b, a, 3);
+        x.regs(&.{0x39}, b, a);
     }
-    fn number4(cond: Cond) u8 {
+    fn bits(cond: Cond) u8 {
         return switch (cond) {
+            .overflow => 0,
+            .above_or_same => 3,
             .eq => 4,
             .ne => 5,
+            .below_or_same => 6,
+            .above => 7,
             .lt => 12,
             .ge => 13,
             .le => 14,
             .gt => 15,
-            .below_or_same => 6,
-            .above_or_same => 3,
-            .overflow => 0,
         };
     }
     fn set(x: *X64, to: u5, cond: Cond) void {
-        x.op(&.{ 0x0f, 0x90 | number4(cond) }, 0, to, 3);
-        x.op(&.{ 0x0f, 0xb6 }, to, to, 3);
+        x.regs(&.{ 0x0f, 0x90 | bits(cond) }, 0, to);
+        x.regs(&.{ 0x0f, 0xb6 }, to, to);
     }
     fn branch(x: *X64, cond: ?Cond) usize {
-        if (cond) |c| x.put(&.{ 0x0f, 0x80 | number4(c) }) else x.put(&.{0xe9});
-        x.word(0);
-        return x.here();
-    }
-    fn call(x: *X64) usize {
-        x.put(&.{0xe8});
-        x.word(0);
+        if (cond) |k| x.bytes(&.{ 0x0f, 0x80 | bits(k) }) else x.out.push(0xe9);
+        x.imm(0);
         return x.here();
     }
     fn patch(x: *X64, at: usize, to: usize) void {
-        const distance: i32 = @intCast(@as(i64, @intCast(to)) - @as(i64, @intCast(at)));
-        @memcpy(x.out.slice()[at - 4 ..][0..4], std.mem.asBytes(&distance));
+        const by: i32 = @intCast(@as(i64, @intCast(to)) - @as(i64, @intCast(at)));
+        @memcpy(x.out.slice()[at - 4 ..][0..4], std.mem.asBytes(&by));
     }
-    fn callFar(x: *X64, to: usize) void {
-        x.number(rax, @bitCast(to));
-        x.put(&.{ 0xff, 0xd0 });
+    /// Jump this far from the start of the jump.
+    fn jumpBy(x: *X64, by: i64) void {
+        x.out.push(0xe9);
+        x.imm(@intCast(by - 5));
     }
     fn compareFuel(x: *X64, n: u32) void {
-        x.op(&.{0x81}, 7, fuel, 2);
-        x.word(0);
-        x.word(@intCast(n));
+        x.fuelBy(7, n);
     }
     fn spend(x: *X64, n: u32) void {
-        x.op(&.{0x81}, 5, fuel, 2);
-        x.word(0);
-        x.word(@intCast(n));
+        x.fuelBy(5, n);
     }
-    /// Compare an index with the length of the bytes in `t0`.
-    fn compareLength(x: *X64, at: u5) void {
-        x.op(&.{0x3b}, at, t0, 2);
-        x.word(8);
+    fn fuelBy(x: *X64, which: u5, n: u32) void {
+        if (n < 128) {
+            x.mem(true, &.{0x83}, which, fuel, 0);
+            x.out.push(@intCast(n));
+        } else {
+            x.mem(true, &.{0x81}, which, fuel, 0);
+            x.imm(@intCast(n));
+        }
     }
-    fn byteAt(x: *X64, to: u5, at: u5) void {
-        // movzx to, byte [rax + at + 16]
-        x.put(&.{ 0x48 | @as(u8, to >> 3) << 2 | @as(u8, at >> 3) << 1, 0x0f, 0xb6, 0x44 | @as(u8, to & 7) << 3, @as(u8, at & 7) << 3, 16 });
+    fn compareStack(x: *X64) void {
+        x.mem(true, &.{0x3b}, rsp, cx, @offsetOf(Context, "limit"));
     }
-    fn shift(x: *X64, base: u5, by: u32, up: bool) void {
-        if (by == 0) return;
-        x.op(&.{0x81}, if (up) 0 else 5, base, 3);
-        x.word(@intCast(by));
+    fn callEntry(x: *X64, index: u32) void {
+        x.mem(false, &.{0xff}, 2, table, index * 8);
     }
-    fn enter(x: *X64) void {
-        x.put(&.{ 0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x50 }); // the slots, and 8 bytes to align
+    /// The machine wants its stack aligned at a call to the VM; here it holds only return addresses.
+    fn callOut(x: *X64, to: usize) void {
+        x.move(saved_sp, rsp);
+        x.withImm(4, rsp, -16);
+        x.number(rax, @bitCast(to));
+        x.bytes(&.{ 0xff, 0xd0 });
+        x.move(rsp, saved_sp);
     }
-    fn exit(x: *X64, pc: u32) void {
-        x.number(fuel, pc);
-        x.put(&.{ 0x59, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3 });
+    fn helper(x: *X64, to: usize, ip: usize, code: usize) void {
+        x.move(rdi, cx);
+        x.move(rsi, s);
+        x.move(rdx, r);
+        x.number(rcx, @bitCast(ip));
+        x.number(8, @bitCast(code));
+        x.callOut(to);
     }
-    fn back(x: *X64) void {
-        x.put(&.{0xc3});
+    fn enter(_: *X64, _: bool) void {}
+    fn back(x: *X64, _: bool) void {
+        x.out.push(0xc3);
+    }
+    fn leaveFor(x: *X64, why: u32) void {
+        x.number(t0, why);
+    }
+    /// From C into machine code; then the way out, whose place this returns.
+    fn trampoline(x: *X64, rebuild: usize) usize {
+        x.bytes(&.{ 0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 }); // push what is kept
+        x.withImm(5, rsp, 8);
+        x.move(cx, rdi);
+        x.move(s, rsi);
+        x.move(r, rdx);
+        x.move(fuel, rcx);
+        x.move(table, 9);
+        x.store(rsp, cx, @offsetOf(Context, "sp0"));
+        x.mem(true, &.{0x01}, rsp, cx, @offsetOf(Context, "limit"));
+        x.bytes(&.{ 0x41, 0xff, 0xd0 }); // call r8
+        x.store(rax, cx, @offsetOf(Context, "result"));
+        x.number(rax, 0);
+        const end = x.here();
+        x.withImm(0, rsp, 8);
+        x.bytes(&.{ 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3 });
+        const exit = x.here();
+        x.store(rsp, cx, @offsetOf(Context, "sp"));
+        x.move(rdi, cx);
+        x.move(rsi, rax);
+        x.callOut(rebuild);
+        x.load(rsp, cx, @offsetOf(Context, "sp0"));
+        x.patch(x.branch(null), end);
+        return exit;
     }
 };
 
 const Arm64 = struct {
     out: util.Vec(u8) = .{},
 
-    // x0 has to be the first argument and the result, so the slots' base moves out of its way.
-    const s = 3;
-    const r = 1;
-    const fuel = 2;
+    const result = 0;
+    // These outlive a call: a function keeps none for itself.
+    const s = 19;
+    const r = 20;
+    const cx = 21;
+    const fuel = 22;
+    const table = 23;
     const t0 = 16;
     const t1 = 17;
-    const result = 0;
-    const slots = [_]u5{ 19, 20, 21, 22, 23, 24 };
-    const leaf_slots = [_]u5{ 9, 10, 11, 12, 13 };
+    /// For numbers that don't fit an instruction.
+    const t2 = 8;
+    const link = 30;
+    /// The stack pointer or zero, as the instruction has it.
     const zero = 31;
+    const pool = [_]u5{ 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15 };
+    const step = 16;
 
     fn here(x: *Arm64) usize {
         return x.out.len();
     }
-    fn put(x: *Arm64, bits: u32) void {
-        x.out.pushSlice(std.mem.asBytes(&bits));
+    fn put(x: *Arm64, word: u32) void {
+        x.out.pushSlice(std.mem.asBytes(&word));
     }
     fn regs(d: u5, n: u5, m: u5) u32 {
         return @as(u32, m) << 16 | @as(u32, n) << 5 | d;
     }
-    fn load(x: *Arm64, to: u5, base: u5, offset: u32) void {
-        x.put(0xf9400000 | (offset / 8) << 10 | regs(to, base, 0));
+    fn load(x: *Arm64, to: u5, base: u5, at: u32) void {
+        x.put(0xf9400000 | (at / 8) << 10 | regs(to, base, 0));
     }
-    fn store(x: *Arm64, from: u5, base: u5, offset: u32) void {
-        x.put(0xf9000000 | (offset / 8) << 10 | regs(from, base, 0));
+    fn load32(x: *Arm64, to: u5, base: u5, at: u32) void {
+        x.put(0xb9400000 | (at / 4) << 10 | regs(to, base, 0));
+    }
+    fn store(x: *Arm64, from: u5, base: u5, at: u32) void {
+        x.put(0xf9000000 | (at / 8) << 10 | regs(from, base, 0));
+    }
+    fn loadAt(x: *Arm64, to: u5, base: u5, index: u5, at: u32) void {
+        x.put(0x91000000 | at << 10 | regs(t0, base, 0));
+        x.put(0xf8607800 | regs(to, t0, index));
+    }
+    fn loadByteAt(x: *Arm64, to: u5, base: u5, index: u5, at: u32) void {
+        x.put(0x91000000 | at << 10 | regs(t0, base, 0));
+        x.put(0x38606800 | regs(to, t0, index));
     }
     fn move(x: *Arm64, to: u5, from: u5) void {
         if (to != from) x.put(0xaa000000 | regs(to, zero, from));
     }
     fn number(x: *Arm64, to: u5, n: i64) void {
-        const bits: u64 = @bitCast(if (n < 0) ~n else n);
-        x.put(@as(u32, if (n < 0) 0x92800000 else 0xd2800000) | @as(u32, @as(u16, @truncate(bits))) << 5 | to);
+        const whole: u64 = @bitCast(if (n < 0) ~n else n);
+        x.put(@as(u32, if (n < 0) 0x92800000 else 0xd2800000) | @as(u32, @as(u16, @truncate(whole))) << 5 | to);
         for (1..4) |k| {
-            const part: u16 = @truncate(bits >> @intCast(16 * k));
+            const part: u16 = @truncate(whole >> @intCast(16 * k));
             if (part != 0) x.put(0xf2800000 | @as(u32, @intCast(k)) << 21 | @as(u32, if (n < 0) ~part else part) << 5 | to);
         }
     }
-    /// ADDS or SUBS of a small number, or of one in `x8`.
-    fn arithmetic(x: *Arm64, to: u5, from: u5, n: i32, subtract: bool) void {
+    /// A sum or a difference that sets the flags.
+    fn sum(x: *Arm64, to: u5, from: u5, n: i32, subtract: bool) void {
         const down = subtract != (n < 0);
         if (@abs(n) < 4096) return x.put(@as(u32, if (down) 0xf1000000 else 0xb1000000) | @abs(n) << 10 | regs(to, from, 0));
-        x.number(8, n);
-        x.put(@as(u32, if (subtract) 0xeb000000 else 0xab000000) | regs(to, from, 8));
+        x.number(t2, n);
+        x.put(@as(u32, if (subtract) 0xeb000000 else 0xab000000) | regs(to, from, t2));
     }
-    fn add(x: *Arm64, to: u5, from: u5, n: i32) void {
-        x.arithmetic(to, from, n, false);
+    fn add(x: *Arm64, to: u5, a: u5, b: u5) Cond {
+        x.put(0xab000000 | regs(to, a, b));
+        return .overflow;
+    }
+    fn sub(x: *Arm64, to: u5, a: u5, b: u5) Cond {
+        x.put(0xeb000000 | regs(to, a, b));
+        return .overflow;
+    }
+    fn mul(x: *Arm64, to: u5, a: u5, b: u5) Cond {
+        x.put(0x9b407c00 | regs(t0, a, b)); // smulh: the high half
+        x.put(0x9b007c00 | regs(to, a, b));
+        x.put(0xeb80fc00 | regs(zero, t0, to)); // is it the sign of the low one?
+        return .ne;
+    }
+    fn addImm(x: *Arm64, to: u5, from: u5, n: i32) void {
+        x.sum(to, from, n, false);
+    }
+    fn offset(x: *Arm64, to: u5, from: u5, by: u32) void {
+        if (by == 0) x.move(to, from) else x.sum(to, from, @intCast(by), false);
+    }
+    fn offsetBack(x: *Arm64, reg: u5, by: u32) void {
+        if (by > 0) x.sum(reg, reg, @intCast(by), true);
+    }
+    fn flip(x: *Arm64, to: u5, from: u5) void {
+        x.put(0xd2400000 | regs(to, from, 0)); // eor #1
+    }
+    fn lowByte(x: *Arm64, to: u5, from: u5) void {
+        x.put(0x92401c00 | regs(to, from, 0)); // and #0xff
     }
     fn compareImm(x: *Arm64, a: u5, n: i32) void {
-        x.arithmetic(zero, a, n, true);
+        x.sum(zero, a, n, true);
     }
     fn compare(x: *Arm64, a: u5, b: u5) void {
         x.put(0xeb000000 | regs(zero, a, b));
     }
-    fn number4(cond: Cond) u32 {
+    fn bits(cond: Cond) u32 {
         return switch (cond) {
             .eq => 0,
             .ne => 1,
             .above_or_same => 2,
             .overflow => 6,
+            .above => 8,
             .below_or_same => 9,
             .ge => 10,
             .lt => 11,
@@ -428,65 +1091,103 @@ const Arm64 = struct {
         };
     }
     fn set(x: *Arm64, to: u5, cond: Cond) void {
-        x.put(0x9a9f07e0 | (number4(cond) ^ 1) << 12 | to);
+        x.put(0x9a9f07e0 | (bits(cond) ^ 1) << 12 | to);
     }
     fn branch(x: *Arm64, cond: ?Cond) usize {
-        x.put(if (cond) |c| 0x54000000 | number4(c) else 0x14000000);
-        return x.here();
-    }
-    fn call(x: *Arm64) usize {
-        x.put(0x94000000);
+        x.put(if (cond) |k| 0x54000000 | bits(k) else 0x14000000);
         return x.here();
     }
     fn patch(x: *Arm64, at: usize, to: usize) void {
         const bytes = x.out.slice()[at - 4 ..][0..4];
-        var bits = std.mem.readInt(u32, bytes, .little);
-        const distance: i32 = @intCast(@divExact(@as(i64, @intCast(to)) - @as(i64, @intCast(at - 4)), 4));
-        const conditional = bits >> 24 == 0x54;
-        bits |= if (conditional) (@as(u32, @bitCast(distance)) & 0x7ffff) << 5 else @as(u32, @bitCast(distance)) & 0x3ffffff;
-        std.mem.writeInt(u32, bytes, bits, .little);
+        var word = std.mem.readInt(u32, bytes, .little);
+        const by: u32 = @bitCast(@as(i32, @intCast(@divExact(@as(i64, @intCast(to)) - @as(i64, @intCast(at - 4)), 4))));
+        word |= if (word >> 24 == 0x54) (by & 0x7ffff) << 5 else by & 0x3ffffff;
+        std.mem.writeInt(u32, bytes, word, .little);
     }
-    fn callFar(x: *Arm64, to: usize) void {
-        x.number(t0, @bitCast(to));
-        x.put(0xd63f0000 | @as(u32, t0) << 5);
+    /// Jump this far from the start of the jump.
+    fn jumpBy(x: *Arm64, by: i64) void {
+        x.put(0x14000000 | (@as(u32, @bitCast(@as(i32, @intCast(@divExact(by, 4))))) & 0x3ffffff));
     }
     fn compareFuel(x: *Arm64, n: u32) void {
         x.load(t0, fuel, 0);
         x.compareImm(t0, @intCast(n));
     }
-    /// After `compareFuel`, which left what there is in `t0`.
+    /// The fuel may have been read before the stack was compared, so read it again.
     fn spend(x: *Arm64, n: u32) void {
-        x.arithmetic(t0, t0, @intCast(n), true);
+        x.load(t0, fuel, 0);
+        x.sum(t0, t0, @intCast(n), true);
         x.store(t0, fuel, 0);
     }
-    /// Compare an index with the length of the bytes in `t0`.
-    fn compareLength(x: *Arm64, at: u5) void {
-        x.load(8, t0, 8);
-        x.compare(at, 8);
+    fn compareStack(x: *Arm64) void {
+        x.load(t1, cx, @offsetOf(Context, "limit"));
+        x.put(0x91000000 | regs(t0, zero, 0)); // the stack pointer
+        x.compare(t0, t1);
     }
-    fn byteAt(x: *Arm64, to: u5, at: u5) void {
-        x.put(0x91000000 | 16 << 10 | regs(t0, t0, 0));
-        x.put(0x38606800 | regs(to, t0, at));
+    fn callEntry(x: *Arm64, index: u32) void {
+        if (index < 4096) x.load(t0, table, index * 8) else {
+            x.number(t0, index);
+            x.put(0xf8607800 | regs(t0, table, t0));
+        }
+        x.put(0xd63f0000 | @as(u32, t0) << 5);
     }
-    fn shift(x: *Arm64, base: u5, by: u32, up: bool) void {
-        if (by > 0) x.put(@as(u32, if (up) 0x91000000 else 0xd1000000) | by << 10 | regs(base, base, 0));
+    fn helper(x: *Arm64, to: usize, ip: usize, code: usize) void {
+        x.move(0, cx);
+        x.move(1, s);
+        x.move(2, r);
+        x.number(3, @bitCast(ip));
+        x.number(4, @bitCast(code));
+        x.number(t0, @bitCast(to));
+        x.put(0xd63f0000 | @as(u32, t0) << 5);
     }
-    fn enter(x: *Arm64) void {
+    fn enter(x: *Arm64, framed: bool) void {
+        if (framed) x.put(0xf81f0ffe); // str x30, [sp, #-16]!
+    }
+    fn back(x: *Arm64, framed: bool) void {
+        if (framed) x.put(0xf84107fe); // ldr x30, [sp], #16
+        x.put(0xd65f03c0);
+    }
+    fn leaveFor(x: *Arm64, why: u32) void {
+        x.number(t0, why);
+    }
+    /// From C into machine code; then the way out, whose place this returns.
+    fn trampoline(x: *Arm64, rebuild: usize) usize {
         x.put(0xa9bc7bfd); // stp x29, x30, [sp, #-64]!
         x.put(0xa90153f3); // stp x19, x20, [sp, #16]
         x.put(0xa9025bf5); // stp x21, x22, [sp, #32]
-        x.put(0xa90363f7); // stp x23, x24, [sp, #48]
-        x.move(s, 0);
-    }
-    fn exit(x: *Arm64, pc: u32) void {
-        x.number(1, pc);
+        x.put(0xf9001bf7); // str x23, [sp, #48]
+        x.move(cx, 0);
+        x.move(s, 1);
+        x.move(r, 2);
+        x.move(fuel, 3);
+        x.move(table, 5);
+        x.put(0x91000000 | regs(t0, zero, 0)); // the stack pointer
+        x.store(t0, cx, @offsetOf(Context, "sp0"));
+        x.load(t1, cx, @offsetOf(Context, "limit"));
+        x.put(0x8b000000 | regs(t1, t1, t0));
+        x.store(t1, cx, @offsetOf(Context, "limit"));
+        // As a call would, but a framed function that is entered past its start finds its return address saved.
+        x.put(0x10000000 | 4 << 5 | link); // adr x30, 4 instructions on
+        x.put(0xb4000000 | 2 << 5 | 6); // cbz x6, over the next
+        x.enter(true);
+        x.put(0xd61f0000 | @as(u32, 4) << 5); // br x4
+        x.store(0, cx, @offsetOf(Context, "result"));
+        x.number(0, 0);
+        const end = x.here();
         x.put(0xa94153f3);
         x.put(0xa9425bf5);
-        x.put(0xa94363f7);
+        x.put(0xf9401bf7);
         x.put(0xa8c47bfd); // ldp x29, x30, [sp], #64
-        x.back();
-    }
-    fn back(x: *Arm64) void {
-        x.put(0xd65f03c0);
+        x.back(false);
+        const exit = x.here();
+        x.move(0, cx);
+        x.move(1, t0);
+        x.put(0x91000000 | regs(t0, zero, 0));
+        x.store(t0, cx, @offsetOf(Context, "sp"));
+        x.number(t0, @bitCast(rebuild));
+        x.put(0xd63f0000 | @as(u32, t0) << 5);
+        x.load(t0, cx, @offsetOf(Context, "sp0"));
+        x.put(0x91000000 | regs(zero, t0, 0));
+        x.patch(x.branch(null), end);
+        return exit;
     }
 };
