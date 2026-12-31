@@ -121,7 +121,9 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 * Reads follow the credit contract directly: `uv_read_start`, one chunk, `uv_read_stop`.
 * `Datagram.truncated` reflects `UV_UDP_PARTIAL`, UDP bind failures trap synchronously, and
   `fs.stdout()` is a real `dup` of descriptor 1.
-* File operations on one handle are queued so they reach the thread pool in submission order.
+* File operations on one handle are queued so they start in submission order. One runs on libuv's thread
+  pool, unless it is all that the program waits for: then the VM does it in place, which is much faster
+  for a file in the page cache. That is for regular files and `/dev/null`, which can't block for good.
 
 ## Host notes and known gaps
 

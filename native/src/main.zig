@@ -58,7 +58,11 @@ var stop_signal: c_int = 0;
 fn onSignal(handle: [*c]uv.uv_signal_t, signum: c_int) callconv(.c) void {
     const rt: *vm.Runtime = @ptrCast(@alignCast(handle.*.data));
     if (rt.watched_signals[@intCast(signum)] > 0) return; // the program handles it
-    if (stop_signal != 0) std.process.exit(@intCast(128 + signum));
+    if (stop_signal != 0) {
+        // Not `exit`, in which libuv waits for its worker threads: one may never return from a read.
+        _ = uv.uv_tty_reset_mode();
+        std.c._exit(@intCast(128 + signum));
+    }
     stop_signal = signum;
     rt.stop();
 }

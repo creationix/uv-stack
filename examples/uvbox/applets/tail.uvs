@@ -56,7 +56,7 @@ task main() -> Unit {
       match read_some(file, path) {
         Some(chunk) => {
           offset = offset + chunk.len()
-          if first { kept = last_lines(Bytes.concat([kept, chunk]), lines) } else { write(out, chunk) }
+          if first { kept = keep(kept, chunk, lines) } else { write(out, chunk) }
         }
         None => break
       }
@@ -93,16 +93,21 @@ task main() -> Unit {
 
 /// The last `n` lines of `data`; text after the final newline counts as one.
 fn last_lines(data: Bytes, n: Int) -> Bytes {
-  let open_end = !data.is_empty() && data[data.len() - 1] != 10
-  let total = data.count(10) + if open_end { 1 } else { 0 }
-  let mut at = 0
-  for _ in total - n {
-    match data.find(b"\n", at) {
-      Some(nl) => { at = nl + 1 }
-      None => { at = data.len() }
+  if n == 0 { return b"" }
+  let mut left = n
+  for i in data.len() - 1 by -1 { // the final byte ends the last line, or is in it
+    if data[i] == 10 {
+      left = left - 1
+      if left == 0 { return data.slice(i + 1, data.len()) }
     }
   }
-  data.slice(at, data.len())
+  data
+}
+
+/// The last `n` lines of what `kept` is the end of, followed by `chunk`.
+fn keep(kept: Bytes, chunk: Bytes, n: Int) -> Bytes {
+  let end = last_lines(chunk, n)
+  if end.len() < chunk.len() { end } else { last_lines(Bytes.concat([kept, chunk]), n) }
 }
 
 /// The next chunk of `file` from its current offset, or None at its end.
@@ -121,7 +126,7 @@ task read_stream(input: ReadStream, n: Int) -> Bytes {
   loop {
     let reading = input.read()
     wait {
-      reading.Data(bytes) => { kept = last_lines(Bytes.concat([kept, bytes]), n) }
+      reading.Data(bytes) => { kept = keep(kept, bytes, n) }
       reading.Eof => return kept
       reading.Error(err) => fail("standard input", err)
     }

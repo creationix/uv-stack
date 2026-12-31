@@ -320,6 +320,9 @@ pub const Runtime = struct {
     program_name: []const u8 = "",
     /// Active host operations and external producers that may still publish.
     producers: usize = 0,
+    /// While a turn runs tasks: files with an operation to start once it has.
+    turning: bool = false,
+    files_due: util.Vec(*host.Handle) = .{},
     root: ?*Task = null,
     failure: ?TrapInfo = null,
     failed: util.Vec(*Failure) = .{},
@@ -534,12 +537,18 @@ pub const Runtime = struct {
         // copies a long list allocates the list's size on every pass.
         // While a collection marks, turns are shorter, and so are its slices.
         rt.heap.pause_at = rt.heap.recent + (if (g.phase == .marking) gc_step else rt.gc_threshold) / 4;
+        rt.turning = true;
         var budget: usize = turn_dispatches;
         while (budget > 0) : (budget -= 1) {
             const task = rt.ready.shift() orelse break;
             rt.dispatch(task);
             if (rt.heap.recent > rt.heap.pause_at) break;
         }
+        rt.turning = false;
+        // If all that the program waits for is one file operation, there's no use in doing it elsewhere.
+        const alone = rt.ready.count() == 0 and rt.producers == 1;
+        for (rt.files_due.slice()) |file| file.startDue(alone);
+        rt.files_due.clear();
         if (rt.ready.count() > 0) return; // stay scheduled
         // Stay scheduled until the collection and sweep are done.
         if ((rt.gc.phase != .idle or rt.unswept()) and rt.task_count > 0) return;

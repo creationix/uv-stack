@@ -294,6 +294,12 @@ test('tail: last lines, and -f follows growth and truncation', async () => {
   assert.equal(applet('tail', ['-n', '2'], { input: nums }).text, '49\n50\n');
   assert.equal(applet('tail', [], { input: 'a\nb' }).text, 'a\nb');
   assert.equal(applet('tail', ['-n', '0'], { input: nums }).text, '');
+  for (const [n, input, want] of [[3, '', ''], [1, '\n', '\n'], [2, 'a\n\n\n', '\n\n'], [1, 'a\nb', 'b'], [9, 'a\nb\n', 'a\nb\n']]) assert.equal(applet('tail', ['-n', `${n}`], { input }).text, want);
+  // Lines longer than a chunk, and more lines than the last chunk holds.
+  const long = `x\n${'y'.repeat(200_000)}\n${'z'.repeat(100_000)}\n`;
+  assert.equal(applet('tail', ['-n', '2'], { input: long }).text, long.slice(2));
+  const many = 'line\n'.repeat(60_000);
+  assert.equal(applet('tail', ['-n', '40000'], { input: many }).text, many.slice(0, 200_000));
   assert.equal(applet('tail', ['-f']).status, 2); // -f needs a file
   const file = path.join(dir, 'grow.log');
   fs.writeFileSync(file, 'one\ntwo\n');

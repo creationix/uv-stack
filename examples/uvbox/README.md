@@ -101,24 +101,26 @@ Static, stripped ReleaseSafe builds of the runtime with all fifteen applets:
 
 | | x86_64 | aarch64 |
 |---|---|---|
-| Runtime alone | 1,149,824 bytes | 995,776 bytes |
-| Toolbox | 1,164,337 bytes | 1,010,290 bytes |
+| Runtime alone | 1,151,488 bytes | 997,184 bytes |
+| Toolbox | 1,165,960 bytes | 1,011,657 bytes |
 
-The applets themselves are small: `true` 38 bytes, `echo` 416, `cat` 877, `nc` 1,412, `timeout` 1,571, `wc` 1,704 and `tail` 2,149. BusyBox 1.37, static for x86_64 and with about 400 applets, is 2,190,672 bytes.
+The applets themselves are small: `true` 38 bytes, `echo` 416, `cat` 877, `nc` 1,412, `timeout` 1,571, `wc` 1,704 and `tail` 2,108. BusyBox 1.37, static for x86_64 and with about 400 applets, is 2,190,672 bytes.
 
 [`bench/uvbox/run.sh`](https://github.com/creationix/uv-stack/blob/main/bench/uvbox/run.sh) times UVBox, with machine code and without, against BusyBox and Ubuntu's own tools. The input is 64 MB of text, and each figure is the median time and the peak memory:
 
 | | UVBox | UVBox, interpreted | BusyBox | System |
 |---|---|---|---|---|
-| `true`: start and exit | 1.6 ms, 1.2 MB | 2.0 ms, 1.2 MB | 1.1 ms, 1.3 MB | 1.6 ms, 1.5 MB |
-| `echo hello` | 4.4 ms, 1.4 MB | 4.0 ms, 1.4 MB | 1.3 ms, 1.1 MB | 5.0 ms, 7.7 MB |
-| `cat` a file | 521 ms, 14.3 MB | 341 ms, 14.5 MB | 8 ms, 1.3 MB | 10 ms, 7.5 MB |
-| `wc -c` | 215 ms, 14.5 MB | 164 ms, 14.4 MB | 328 ms, 1.3 MB | 10 ms, 7.7 MB |
-| `wc -l` | 318 ms, 14.5 MB | 324 ms, 14.4 MB | 303 ms, 1.3 MB | 30 ms, 7.7 MB |
-| `wc -w` | 570 ms, 14.3 MB | 1,924 ms, 14.3 MB | 432 ms, 1.3 MB | 444 ms, 7.7 MB |
-| `tail -n 10` | 525 ms, 15.3 MB | 438 ms, 15.3 MB | 5 ms, 1.3 MB | 6 ms, 8.1 MB |
-| `head -n 100000` | 130 ms, 13.4 MB | 103 ms, 13.2 MB | 64 ms, 1.3 MB | 11 ms, 7.9 MB |
+| `true`: start and exit | 0.9 ms, 1.4 MB | 0.8 ms, 1.4 MB | 0.3 ms, 1.3 MB | 0.5 ms, 1.5 MB |
+| `echo hello` | 2.1 ms, 1.5 MB | 2.0 ms, 1.5 MB | 0.4 ms, 1.3 MB | 2.7 ms, 7.7 MB |
+| `cat` a file | 51 ms, 14.4 MB | 44 ms, 14.4 MB | 3 ms, 1.3 MB | 7 ms, 7.6 MB |
+| `wc -c` | 53 ms, 14.4 MB | 48 ms, 14.6 MB | 335 ms, 1.3 MB | 6 ms, 7.7 MB |
+| `wc -l` | 57 ms, 14.4 MB | 52 ms, 14.4 MB | 305 ms, 1.3 MB | 13 ms, 7.7 MB |
+| `wc -w` | 380 ms, 14.5 MB | 1,153 ms, 14.2 MB | 353 ms, 1.3 MB | 469 ms, 7.8 MB |
+| `tail -n 10` | 44 ms, 18.8 MB | 51 ms, 19.0 MB | 3 ms, 1.3 MB | 2 ms, 8.1 MB |
+| `head -n 100000` | 21 ms, 13.5 MB | 30 ms, 13.5 MB | 51 ms, 1.3 MB | 6 ms, 7.9 MB |
 
-The machine, a Ryzen AI 9 HX 370, was busy with other work, with more programs ready to run than it has threads. That costs UVBox more than the others, because it hands each read and write of a file to a libuv worker thread and waits for it, so read small differences between its two columns as none: in shuffled pairs, `cat` and `wc -c` took the same processor time with machine code as without. `wc -w` is the applet that looks at each byte in UVStack code, and there machine code is more than three times as fast.
+The machine, a Ryzen AI 9 HX 370, was busy with other work, so read small differences as none: in shuffled pairs, `cat` and `wc -c` took the same processor time with machine code as without. `wc -w` is the applet that looks at each byte in UVStack code, and there machine code is three times as fast. BusyBox and the system's `cat` are far ahead because their bytes never leave the kernel, and both `tail`s because they skip to the end of the file, for which UVStack has no operation.
+
+A file is read and written in place when that is all the program waits for, as it is in `cat`, `wc`, `head` and `tail`. Handing each 64 KB to a worker thread and back used to be most of the time that `cat` took.
 
 Peak memory does not grow with the input. `cat` peaks at 14 MB for 64 MB and for 1 GB, because every applet keeps at most one chunk in flight per direction. Most of that is spent chunks waiting for the collector, which starts once 4 MB of them have piled up; collecting all the time, `cat` peaks at 3.4 MB. The test suite runs every applet packed and unpacked and compares their bytes and statuses, with machine code and without, and under the collector's stress modes.
