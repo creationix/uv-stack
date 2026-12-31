@@ -137,7 +137,11 @@ pub const Machine = struct {
         const len = std.mem.alignForward(usize, base + bytes.len, page) - from;
         if (mprotect(first, len, read_write) != 0) return null;
         @memcpy(m.memory[base..][0..bytes.len], bytes);
-        if (mprotect(first, len, read_execute) != 0) @panic("machine code could not be made executable");
+        if (mprotect(first, len, read_execute) != 0) {
+            // A system that doesn't allow this says so the first time, and the VM then does without.
+            if (base == 0) return null;
+            @panic("machine code could not be made executable");
+        }
         flush(@intFromPtr(m.memory.ptr) + base, bytes.len);
         m.used = std.mem.alignForward(usize, base + bytes.len, 16);
         return base;

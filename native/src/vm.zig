@@ -503,13 +503,17 @@ pub const Runtime = struct {
         // A minor one also makes way for the major one that handles call for.
         const g = &rt.gc;
         if (g.phase == .idle) {
-            const due = rt.heap.recent > rt.gc_threshold or rt.handles_new > rt.handle_threshold;
+            // Waiting longer for the first saves marking, and large blobs take next to none.
+            const due = rt.heap.recent > rt.gc_threshold or rt.heap.recent_blobs > gc_step or rt.handles_new > rt.handle_threshold;
             // A dropped handle may be old, so handles call for a major one, and
             // minor ones leave the count alone.
             // The first finds nothing marked, which is what makes one major.
             // Under stress, one in four is.
             const major = rt.cycles == 0 or rt.in_use > rt.major_at or rt.handles_new > rt.handle_threshold or (rt.gc_stress and rt.cycles % 4 == 0);
-            if (due or (rt.gc_stress and rt.ready.count() > 0)) rt.startCycle(major);
+            if (due or (rt.gc_stress and rt.ready.count() > 0)) {
+                rt.heap.recent_blobs = 0;
+                rt.startCycle(major);
+            }
         } else if (rt.heap.recent - g.recent0 > rt.gc_threshold or rt.handles_new - g.handles0 > rt.handle_threshold / 2 or
             (!g.major and rt.handles_new > rt.handle_threshold))
         {
