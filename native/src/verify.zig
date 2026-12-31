@@ -57,6 +57,8 @@ pub const Function = struct {
     depths: []const Depth = &.{},
     /// How many instructions lead to each one, or 2 for any more than one.
     preds: []const u8 = &.{},
+    /// How many instructions this is where a call to it is replaced by its body, or 0 where none is.
+    inlined: u32 = 0,
 
     pub const Depth = struct { s: u32, r: u32 };
 

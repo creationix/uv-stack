@@ -23,6 +23,7 @@ function generator(seed) {
   const oneOf = (...makers) => pick(makers)();
   const several = (n, make) => Array.from({ length: random(n) }, make).join('; ');
   let names = 0;
+  let helper = 3; // which of h0, h1 and h2 is being made, or 3 for the program itself
 
   const known = (vars, type, otherwise) => {
     const all = vars.filter((v) => v.type === type);
@@ -32,11 +33,17 @@ function generator(seed) {
     const inner = () => int(vars, depth + 1);
     const simple = [() => `${random(4)}`, () => known(vars, 'Int', '1'), () => known(vars, 'Int', '2')];
     if (depth === 3) return oneOf(...simple);
-    return oneOf(...simple,
-      () => `(${inner()} ${pick('+-*')} ${inner()})`,
+    const call = () => `h${random(helper)}(${inner()}, ${inner()}, ${bool(vars, depth + 1)})`;
+    const own = helper < 3 ? [() => `if ${bool(vars, depth + 1)} { ${inner()} } else { return ${inner()} }`] : [
       () => `if ${bool(vars, depth + 1)} { ${inner()} } else { ${pick([inner(), 'return'])} }`,
       () => `w(${inner()})`,
       () => `{ defer u(${inner()}); ${inner()} }`,
+      () => `match maybe(${inner()}) { Some(q) => (q + ${inner()}); None => ${inner()} }`,
+    ];
+    if (helper > 0) own.push(call, call);
+    if (helper < 3) return oneOf(...simple, ...own, () => `(${inner()} ${pick('+-*')} ${inner()})`);
+    return oneOf(...simple, ...own,
+      () => `(${inner()} ${pick('+-*')} ${inner()})`,
       () => `match o { Some(${random(3)}) => ${inner()}; Some(q) => q; None => ${inner()} }`);
   };
   const bool = (vars, depth = 0) => {
@@ -63,6 +70,7 @@ function generator(seed) {
       },
       () => `u(${int(vars)})`,
       () => pick(['p()', '()', 'z()', '1', 'exit(1)']),
+      () => `print(either(${bool(vars)}, "x", either(${bool(vars)}, "y\\(${int(vars, 2)})", "z")))`,
       () => `defer ${pick(['u', 'g'])}(${int(vars, 2)})`,
       () => pick(['defer z()', 'defer print("s")']),
       () => (inLoop ? pick(['break', 'continue']) : 'return'),
@@ -78,15 +86,29 @@ function generator(seed) {
     const vars = [...outer];
     return `{ ${several(depth ? 4 : 7, () => statement(vars, depth, inLoop))} }`;
   };
+  // Small enough, often, for the VM to put the body where the call is.
+  const small = (n) => {
+    helper = n;
+    const vars = [{ name: 'a', type: 'Int' }, { name: 'b', type: 'Int' }, { name: 'c', type: 'Bool' }];
+    const body = oneOf(() => int(vars, 1), () => int(vars, 2), () => {
+      const first = int(vars, 2), more = [...vars, { name: 'm', type: 'Int' }];
+      return `let mut m = ${first}; if ${bool(more, 2)} { m = ${int(more, 2)} }; ${int(more, 2)}`;
+    });
+    return `fn h${n}(a: Int, b: Int, c: Bool) -> Int { ${body} }`;
+  };
   return () => {
     names = 0;
-    return block([{ name: 'a', type: 'Int' }], 0, false);
+    const helpers = [0, 1, 2].map(small);
+    helper = 3;
+    return `${block([{ name: 'a', type: 'Int' }], 0, false)}\n${helpers.join('\n')}`;
   };
 }
 
 const around = (body) => `fn u(a: Int) -> Unit { print("u\\(a)") }
 fn z() -> Unit { print("z") }
 fn g(a: Int) -> Unit { print("g\\(a)") }
+fn either(c: Bool, s: String, t: String) -> String { if c { t } else { s } }
+fn maybe(a: Int) -> Option<Int> { if a > 1 { Some(a) } else { None } }
 task p() -> Unit { print("p") }
 task w(a: Int) -> Int { print("w\\(a)"); a }
 task main() -> Unit { f(0, None); print("-"); f(1, Some(0)); print("-"); f(2, Some(1)); print("-"); f(3, Some(2)); print("end") }

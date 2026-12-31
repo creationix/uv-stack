@@ -15,7 +15,11 @@
 //! at a call (whose arguments become the callee's first locals) and at a wait.
 //! So the collector finds a frame as the verifier described it.
 //!
-//! A function is lowered when it first runs.
+//! A function is lowered when it first runs. A call to a small one that neither
+//! loops nor waits (`plan`) is replaced by its body, in the slots the call would
+//! have used; an argument that it only reads stays where it was. Nothing can
+//! interrupt such a body, so the collector never sees a frame inside one, and a
+//! trap there is one at the call.
 const std = @import("std");
 const util = @import("util.zig");
 const types = @import("types.zig");
@@ -173,13 +177,20 @@ const Operand = union(enum) { slot: u32, int: i64, constant: u32 };
 /// slots, and `rest` describes the others.
 const Half = struct {
     ref: bool,
+    /// Where the function's locals start, and where they end.
+    base: u32 = 0,
     locals: u32,
+    /// Of an inlined function, the parameters that are not in slots of their own.
+    params: []const ?Operand = &.{},
     depth: u32 = 0,
     done: u32 = 0,
     rest: [32]Operand = undefined,
 
     fn own(h: *const Half, i: u32) u32 {
         return h.locals + i;
+    }
+    fn local(h: *const Half, x: u32) Operand {
+        return if (x < h.params.len) h.params[x] orelse .{ .slot = h.base + x } else .{ .slot = h.base + x };
     }
     fn get(h: *const Half, i: u32) Operand {
         return if (i < h.done) .{ .slot = h.own(i) } else h.rest[i - h.done];
@@ -223,24 +234,74 @@ const Branch = struct { target: u32, when: bool, next: u32 };
 /// Loading the fields of a case where its branch of a SWITCH begins.
 const Spread = struct { src: u32, fields: usize, mask: u64 };
 /// Code out of line: a case's fields, if any, and then on to `target`.
-const Stub = struct { from: u32, target: u32, spread: ?Spread };
+const Stub = struct {
+    /// The place that a trap here is at.
+    at: u32,
+    target: u32,
+    /// The fuel to go there, if that is back.
+    cost: u32,
+    spread: ?Spread,
+    /// Where the fields go.
+    s: u32 = 0,
+    r: u32 = 0,
+};
 const stub_bit: u32 = 1 << 31;
 
-const Lowering = struct {
-    p: *const verify.Program,
-    f: *const verify.Function,
-    pc: u32 = 0,
-    s: Half,
-    r: Half,
+/// What a function's code and that of the functions inlined in it have in common.
+/// A place here is an index into `starts`: an instruction of the function itself,
+/// or of one inlined, whose places follow those before.
+const Output = struct {
+    codes: []const Code,
     out: util.Vec(Ins) = .{},
     places: util.Vec(Code.Place) = .{},
     args: util.Vec(u32) = .{},
     targets: util.Vec(u32) = .{},
     stubs: util.Vec(Stub) = .{},
+    /// Where each place that control can arrive at starts.
+    starts: util.Vec(u32) = .{},
+    consts: util.Vec(Value) = .{},
+    /// Where the constants of each function inlined start.
+    const_bases: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// How many slots the frame needs.
+    scalars: u32,
+    refs: u32,
+    /// Where the last inlined function to return from more than one place ends.
+    joined: usize = none,
+
+    fn deinit(x: *Output) void {
+        x.stubs.deinit();
+        x.starts.deinit();
+        x.consts.deinit();
+        x.const_bases.deinit(util.gpa);
+    }
+};
+
+/// The call that a function is inlined for.
+const Site = struct {
+    /// The place of the call, for a trap.
+    at: u32,
+    /// Where the result goes, if anywhere.
+    to: ?u32,
+    ref: bool,
+    /// What it returned, if it has only one place to do so and `to` is null.
+    value: ?Operand = null,
+    /// Whether anything jumps to its end.
+    joins: bool = false,
+};
+
+const Lowering = struct {
+    p: *const verify.Program,
+    f: *const verify.Function,
+    x: *Output,
+    /// Where the function's places start, and its constants.
+    base: u32 = 0,
+    consts: u32 = 0,
+    site: ?*Site = null,
+    pc: u32 = 0,
+    s: Half,
+    r: Half,
     /// Whether control can arrive at each instruction other than from the one before.
     leader: []bool,
-    /// Where each leader's code starts.
-    starts: []u32,
     spreads: std.AutoHashMapUnmanaged(u32, Spread) = .empty,
     /// Leaders whose first instruction has been done where control came from.
     given: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -249,8 +310,11 @@ const Lowering = struct {
         return if (ref) &l.r else &l.s;
     }
     fn emit(l: *Lowering, ins: Ins) void {
-        l.out.push(ins);
-        l.places.push(.{ .at = l.pc, .entry = none });
+        l.x.out.push(ins);
+        l.x.places.push(.{ .at = if (l.site) |site| site.at else l.pc, .entry = none });
+    }
+    fn localSlot(l: *Lowering, ref: bool, x: u32) u32 {
+        return l.half(ref).base + x;
     }
     fn load(l: *Lowering, ref: bool, slot: u32, o: Operand) void {
         switch (o) {
@@ -317,18 +381,24 @@ const Lowering = struct {
             const tee = ins.op == if (ref) module.Op.teer else .tee;
             if (set or tee) {
                 const wanted = !ref or l.live(l.pc + 2, ins.a);
-                if (wanted) l.changing(ref, ins.a);
+                const x = l.localSlot(ref, ins.a);
+                if (wanted) l.changing(ref, x);
                 l.pc += 1;
                 if (wanted) {
-                    if (tee) l.push(ref, .{ .slot = ins.a });
-                    return ins.a;
+                    if (tee) l.push(ref, .{ .slot = x });
+                    return x;
                 }
                 if (set) return h.own(h.depth);
             }
+            // What an inlined function returns goes straight to where the call wants it.
+            if (l.site) |site| if (site.to) |to| if (ins.op == if (ref) module.Op.retr else .ret) {
+                l.push(ref, .{ .slot = to });
+                return to;
+            };
         }
-        const slot = h.own(h.depth);
-        l.push(ref, .{ .slot = slot });
-        return slot;
+        const to = h.own(h.depth);
+        l.push(ref, .{ .slot = to });
+        return to;
     }
     /// Emit an instruction whose result is in `a`.
     fn result(l: *Lowering, ref: bool, ins: Ins) void {
@@ -359,22 +429,23 @@ const Lowering = struct {
     /// Emit `yes`, which branches to its `c`, or if that is not ahead, `no` around a LOOP.
     fn jump(l: *Lowering, target: u32, yes: Ins, no: Ins) void {
         var ins = if (target > l.pc) yes else no;
-        ins.c = if (target > l.pc) target else l.pc + 1;
+        ins.c = l.base + if (target > l.pc) target else l.pc + 1;
         l.emit(ins);
         if (target <= l.pc) l.goto(target);
     }
     fn goto(l: *Lowering, target: u32) void {
-        if (target > l.pc) return l.emit(.{ .op = .jmp, .a = target });
+        if (target > l.pc) return l.emit(.{ .op = .jmp, .a = l.base + target });
         const cost = l.pc + 1 - target;
         if (!l.count(target, cost)) l.emit(.{ .op = .loop, .a = target, .b = cost });
     }
     /// End a loop that adds to a local last and tests it first with one instruction. Nothing else
     /// leads here, so the ADD just emitted can become it.
     fn count(l: *Lowering, head: u32, cost: u32) bool {
-        const n = l.out.len();
-        if (l.leader[l.pc] or l.starts[head] == n or n == 0) return false;
-        const add = &l.out.slice()[n - 1];
-        const @"test" = l.out.slice()[l.starts[head]];
+        const n = l.x.out.len();
+        const start = l.x.starts.slice()[head];
+        if (l.leader[l.pc] or start == n or n == 0 or l.x.joined == n) return false;
+        const add = &l.x.out.slice()[n - 1];
+        const @"test" = l.x.out.slice()[start];
         if (add.op != .addi or add.a != add.b) return false;
         const i = add.a;
         const op: Op, const over: u32 = switch (@"test".op) {
@@ -475,24 +546,23 @@ const Lowering = struct {
 
     /// Pop the operands of types `ts`, and list their slots. Returns where the list is.
     fn list(l: *Lowering, ts: []const *const types.Ty) u32 {
-        const at = l.args.len();
-        l.args.push(@intCast(ts.len));
-        for (ts) |_| l.args.push(0);
+        const at = l.x.args.len();
+        l.x.args.push(@intCast(ts.len));
+        for (ts) |_| l.x.args.push(0);
         var i = ts.len;
         while (i > 0) {
             i -= 1;
             const ref = ts[i].isRef();
             const slot = l.pop(ref);
-            l.args.slice()[at + 1 + i] = if (ref) slot | ref_bit else slot;
+            l.x.args.slice()[at + 1 + i] = if (ref) slot | ref_bit else slot;
         }
         return @intCast(at);
     }
 
     /// Load a case's fields where the branch for it begins: into the locals that the code at `at`
-    /// sets, when it may be looked at, and otherwise the operand slots. Returns how many
-    /// instructions there that did.
-    fn spread(l: *Lowering, sp: Spread, target: u32, at: ?u32) u32 {
-        const depth = l.f.depths[target];
+    /// sets, when it may be looked at, and otherwise the slots from `s0` and `r0` on. Returns how
+    /// many instructions there that did.
+    fn spread(l: *Lowering, sp: Spread, s0: u32, r0: u32, at: ?u32) u32 {
         var left: [2]util.Vec(u32) = .{ .{}, .{} };
         defer for (&left) |*v| v.deinit();
         for (0..sp.fields) |i| left[@intFromBool(value.refAt(sp.mask, i))].push(@intCast(i));
@@ -507,18 +577,21 @@ const Lowering = struct {
                 else => break,
             };
             // Setting the local that holds the case would lose the rest.
-            if (ins.op == .setr and ins.a == sp.src and left[0].len() + left[1].len() > 1) break;
+            if (ins.op == .setr and l.localSlot(true, ins.a) == sp.src and left[0].len() + left[1].len() > 1) break;
             const field = left[@intFromBool(ref)].pop() orelse break;
-            if (ins.op == .set or (ins.op == .setr and l.live(pc + 1, ins.a))) l.part(ref, ins.a, sp.src, field);
+            if (ins.op == .set or (ins.op == .setr and l.live(pc + 1, ins.a))) l.part(ref, l.localSlot(ref, ins.a), sp.src, field);
             done += 1;
         };
-        const s0 = l.s.own(depth.s - @as(u32, @intCast(fieldsOf(sp, false))));
         for (left[0].slice(), 0..) |field, i| l.part(false, s0 + @as(u32, @intCast(i)), sp.src, field);
-        const r0 = l.r.own(depth.r - @as(u32, @intCast(fieldsOf(sp, true))));
         // The case may be in the first one's slot, so that comes last.
         for (left[1].slice(), 0..) |field, i| if (r0 + i != sp.src) l.part(true, r0 + @as(u32, @intCast(i)), sp.src, field);
         for (left[1].slice(), 0..) |field, i| if (r0 + i == sp.src) l.part(true, sp.src, sp.src, field);
         return done;
+    }
+    /// The first operand slot of a case's fields, of one kind, on arrival at `target`.
+    fn fieldSlot(l: *Lowering, sp: Spread, ref: bool, target: u32) u32 {
+        const depth = l.f.depths[target];
+        return l.half(ref).own((if (ref) depth.r else depth.s) - @as(u32, @intCast(fieldsOf(sp, ref))));
     }
     fn fieldsOf(sp: Spread, ref: bool) usize {
         var n: usize = 0;
@@ -536,9 +609,16 @@ const Lowering = struct {
     }
     /// Where a branch of a table goes: there, or by way of a stub.
     fn arrive(l: *Lowering, target: u32, sp: ?Spread) u32 {
-        if (sp == null and target > l.pc) return target;
-        l.stubs.push(.{ .from = l.pc, .target = target, .spread = sp });
-        return @as(u32, @intCast(l.stubs.len() - 1)) | stub_bit;
+        if (sp == null and target > l.pc) return l.base + target;
+        l.x.stubs.push(.{
+            .at = if (l.site) |site| site.at else l.pc,
+            .target = l.base + target,
+            .cost = if (target > l.pc) 0 else l.pc + 1 - target,
+            .spread = sp,
+            .s = if (sp) |fields| l.fieldSlot(fields, false, target) else 0,
+            .r = if (sp) |fields| l.fieldSlot(fields, true, target) else 0,
+        });
+        return @as(u32, @intCast(l.x.stubs.len() - 1)) | stub_bit;
     }
 
     /// The SWITCH that an Option is made for, if that comes next and is all that reads it.
@@ -572,7 +652,7 @@ const Lowering = struct {
         if (l.alone(some)) {
             const first = l.f.code[some];
             const set = first.op == if (ref) module.Op.setr else .set;
-            if (set and (!ref or l.live(some + 1, first.a))) made.a = first.a;
+            if (set and (!ref or l.live(some + 1, first.a))) made.a = l.localSlot(ref, first.a);
             if (set or first.op == if (ref) module.Op.dropr else .drop) l.given.put(util.gpa, some, {}) catch util.oom();
         }
         const ext: Ins = .{ .op = .ext, .a = l.arrive(some, null), .b = l.arrive(targets[0], null) };
@@ -671,8 +751,8 @@ const Lowering = struct {
             .unit => l.push(false, .{ .int = 0 }),
             .boolean, .byte => l.push(false, .{ .int = ins.a }),
             .int => l.push(false, .{ .int = l.f.consts[ins.a].int }),
-            .string, .bytes => l.push(true, .{ .constant = ins.a }),
-            .get, .getr => l.push(ins.op == .getr, .{ .slot = ins.a }),
+            .string, .bytes => l.push(true, .{ .constant = l.consts + ins.a }),
+            .get, .getr => l.push(ins.op == .getr, l.half(ins.op == .getr).local(ins.a)),
             .set, .setr, .tee, .teer => {
                 const ref = ins.op == .setr or ins.op == .teer;
                 const o = l.half(ref).pop();
@@ -681,11 +761,12 @@ const Lowering = struct {
                     if (keep) l.push(ref, o);
                     return true;
                 }
-                if (o != .slot or o.slot != ins.a) {
-                    l.changing(ref, ins.a);
-                    l.load(ref, ins.a, o);
+                const x = l.localSlot(ref, ins.a);
+                if (o != .slot or o.slot != x) {
+                    l.changing(ref, x);
+                    l.load(ref, x, o);
                 }
-                if (keep) l.push(ref, if (o == .slot) .{ .slot = ins.a } else o);
+                if (keep) l.push(ref, if (o == .slot) .{ .slot = x } else o);
             },
             .drop, .dropr => _ = l.half(ins.op == .dropr).pop(),
             .dup, .dupr => {
@@ -713,9 +794,10 @@ const Lowering = struct {
                 l.result(false, l.addConstant(x, l.f.consts[ins.a].int, l.s.own(l.s.depth + 1)));
             },
             .inc => {
-                l.changing(false, ins.a);
-                var add = l.addConstant(ins.a, l.f.consts[ins.b].int, l.s.own(l.s.depth));
-                add.a = ins.a;
+                const x = l.localSlot(false, ins.a);
+                l.changing(false, x);
+                var add = l.addConstant(x, l.f.consts[ins.b].int, l.s.own(l.s.depth));
+                add.a = x;
                 l.emit(add);
             },
             .isub => l.arithmetic(.sub),
@@ -766,13 +848,13 @@ const Lowering = struct {
             .@"switch" => {
                 const src = l.pop(true);
                 l.settleAll();
-                const table = l.targets.len();
+                const table = l.x.targets.len();
                 for (l.p.tys[ins.a].cases, l.f.tables[ins.b]) |c, target| {
                     const sp: Spread = .{ .src = src, .fields = c.fields.len, .mask = c.mask };
                     if (c.fields.len > 0 and l.alone(target)) {
                         l.spreads.put(util.gpa, target, sp) catch util.oom();
-                        l.targets.push(target);
-                    } else l.targets.push(l.arrive(target, if (c.fields.len > 0) sp else null));
+                        l.x.targets.push(l.base + target);
+                    } else l.x.targets.push(l.arrive(target, if (c.fields.len > 0) sp else null));
                 }
                 l.emit(.{ .op = .@"switch", .a = src, .b = @intCast(table) });
                 return false;
@@ -789,7 +871,7 @@ const Lowering = struct {
                 }
                 const args = l.list(fields);
                 // The ordinal goes after the slots.
-                l.args.push(ins.b);
+                l.x.args.push(ins.b);
                 l.result(true, .{ .op = .case, .b = ins.a, .c = args });
             },
             .field, .fieldr => {
@@ -835,6 +917,10 @@ const Lowering = struct {
             },
             .call, .spawn => {
                 const callee = &l.p.functions[ins.a];
+                if (ins.op == .call and callee.inlined > 0 and l.x.out.len() < max_grown) {
+                    l.inlineCall(ins.a);
+                    return true;
+                }
                 l.settleAll();
                 l.s.enter(l.s.depth - callee.scalar_params);
                 l.r.enter(l.r.depth - callee.ref_params);
@@ -848,18 +934,24 @@ const Lowering = struct {
                 l.emit(.{ .op = .ext, .a = r0 });
                 l.pc = next;
             },
-            .ret => {
+            .ret, .retr, .ret_unit => if (l.site != null) {
+                l.leaveInlined(if (ins.op == .ret_unit) .{ .int = 0 } else l.half(ins.op == .retr).pop());
+                return false;
+            } else if (ins.op == .ret) {
                 const o = l.s.pop();
                 if (imm(o)) |n| l.emit(.{ .op = .reti, .a = n }) else l.emit(.{ .op = .ret, .a = l.slotOf(false, o) });
                 return false;
-            },
-            .ret_unit => {
+            } else if (ins.op == .retr) {
+                const x = l.pop(true);
+                l.emit(.{ .op = .retr, .a = x });
+                return false;
+            } else {
                 l.emit(.{ .op = .reti });
                 return false;
             },
-            .retr, .fail => {
+            .fail => {
                 const x = l.pop(true);
-                l.emit(.{ .op = if (ins.op == .retr) .retr else .fail, .a = x });
+                l.emit(.{ .op = .fail, .a = x });
                 return false;
             },
             .@"resume" => {
@@ -878,14 +970,91 @@ const Lowering = struct {
             },
             .await => {
                 const args = l.list(l.p.imports[ins.a].params);
-                const table = l.targets.len();
-                l.targets.pushSlice(l.f.tables[ins.b]);
+                const table = l.x.targets.len();
+                l.x.targets.pushSlice(l.f.tables[ins.b]);
                 l.emit(.{ .op = .await, .a = ins.a, .b = @intCast(table), .c = args });
                 return false;
             },
             _ => unreachable, // rejected by the verifier
         }
         return true;
+    }
+    /// Lower the body of function `index` in place of a call to it.
+    fn inlineCall(l: *Lowering, index: u32) void {
+        const f = &l.p.functions[index];
+        const at = l.pc;
+        // An argument that the body only reads stays where it is, unless that is
+        // among the slots the body uses, where it can only be in its own.
+        const params = util.alloc(?Operand, f.scalar_params + f.ref_params);
+        defer util.gpa.free(params);
+        for ([_]bool{ false, true }) |ref| {
+            const h = l.half(ref);
+            const n = if (ref) f.ref_params else f.scalar_params;
+            const own = if (ref) params[f.scalar_params..] else params[0..f.scalar_params];
+            const first = h.depth - n;
+            for (own, 0..) |*param, i| {
+                const x: u32 = @intCast(i);
+                const o = h.get(first + x);
+                param.* = if (writes(f, ref, x) or (o == .slot and o.slot >= h.own(first))) null else o;
+            }
+            for (own, 0..) |param, i| if (param == null) l.load(ref, h.own(first) + @as(u32, @intCast(i)), h.get(first + @as(u32, @intCast(i))));
+            h.depth = first;
+            h.done = @min(h.done, first);
+        }
+        const ref = f.result.isRef();
+        var site: Site = .{ .at = if (l.site) |outer| outer.at else at, .to = null, .ref = ref };
+        const s0 = l.s.own(l.s.depth);
+        const r0 = l.r.own(l.r.depth);
+        const dropped = if (l.after(at)) |next| next.op == if (ref) module.Op.dropr else .drop else false;
+        const late = !dropped and f.result.kind != .unit and simple(f);
+        if (dropped) l.pc += 1 else if (f.result.kind == .unit) l.push(false, .{ .int = 0 }) else if (!late) site.to = l.dest(ref);
+
+        const x = l.x;
+        const consts = x.const_bases.getOrPut(util.gpa, index) catch util.oom();
+        if (!consts.found_existing) {
+            consts.value_ptr.* = @intCast(x.consts.len());
+            x.consts.pushSlice(x.codes[index].consts);
+        }
+        var inner: Lowering = .{
+            .p = l.p,
+            .f = f,
+            .x = x,
+            .base = @intCast(x.starts.len()),
+            .consts = consts.value_ptr.*,
+            .site = &site,
+            .s = .{ .ref = false, .base = s0, .locals = s0 + f.scalar_locals, .params = params[0..f.scalar_params] },
+            .r = .{ .ref = true, .base = r0, .locals = r0 + f.ref_locals, .params = params[f.scalar_params..] },
+            .leader = leaders(f),
+        };
+        defer inner.deinit();
+        x.scalars = @max(x.scalars, s0 + f.scalar_locals + f.max_s);
+        x.refs = @max(x.refs, r0 + f.ref_locals + f.max_r);
+        // A place for each instruction, and one for the end.
+        for (0..f.code.len + 1) |_| x.starts.push(none);
+        inner.body();
+        x.starts.slice()[inner.base + f.code.len] = @intCast(x.out.len());
+        if (site.joins) x.joined = x.out.len();
+
+        if (late) {
+            const o = site.value.?;
+            const inside = o == .slot and o.slot >= if (ref) r0 else s0;
+            if (!inside) return l.push(ref, o);
+            // `dest` emits what must come before the result is stored.
+            l.load(ref, l.dest(ref), o);
+        }
+    }
+    /// An inlined function returns `o`.
+    fn leaveInlined(l: *Lowering, o: Operand) void {
+        const site = l.site.?;
+        if (site.to) |to| l.load(site.ref, to, o) else site.value = o;
+        if (l.pc + 1 == l.f.code.len) return; // the end is next
+        l.emit(.{ .op = .jmp, .a = l.base + @as(u32, @intCast(l.f.code.len)) });
+        site.joins = true;
+    }
+    fn deinit(l: *Lowering) void {
+        util.gpa.free(l.leader);
+        l.spreads.deinit(util.gpa);
+        l.given.deinit(util.gpa);
     }
     fn body(l: *Lowering) void {
         const code = l.f.code;
@@ -897,9 +1066,9 @@ const Lowering = struct {
                 const depth = l.f.depths[at];
                 l.s.enter(depth.s);
                 l.r.enter(depth.r);
-                l.starts[at] = @intCast(l.out.len());
+                l.x.starts.slice()[l.base + at] = @intCast(l.x.out.len());
                 var skip: u32 = 0;
-                if (l.spreads.get(at)) |sp| skip = l.spread(sp, at, at) else if (l.given.contains(at)) skip = 1;
+                if (l.spreads.get(at)) |sp| skip = l.spread(sp, l.fieldSlot(sp, false, at), l.fieldSlot(sp, true, at), at) else if (l.given.contains(at)) skip = 1;
                 if (skip > 0) {
                     l.pc += skip - 1;
                     const now = l.f.depths[at + skip];
@@ -913,6 +1082,68 @@ const Lowering = struct {
         }
     }
 };
+
+/// The most instructions, of the stack code, that a call can be replaced by.
+const max_inlined = 32;
+/// A function that has grown to this many gets no more bodies inlined.
+const max_grown = 1 << 14;
+
+/// Find the functions to inline, and how long each is with those that it calls.
+pub fn plan(p: *const verify.Program) void {
+    const seen = util.alloc(bool, p.functions.len);
+    defer util.gpa.free(seen);
+    @memset(seen, false);
+    for (0..p.functions.len) |i| _ = sized(p, seen, @intCast(i), 0);
+}
+/// How many instructions function `index` is once inlined, or 0 if it can't be. Along a chain of
+/// calls each function counts what the next comes to, so no chain that fits is longer than the limit.
+fn sized(p: *const verify.Program, seen: []bool, index: u32, depth: u32) u32 {
+    const f = &p.functions[index];
+    if (seen[index]) return f.inlined; // 0 for one that is being looked at: it calls itself
+    if (depth > max_inlined) return 0;
+    seen[index] = true;
+    if (f.mode == 1 or f.cleanups.len > 0 or f.masked.len > 0 or f.code.len > max_inlined) return 0;
+    var n: u32 = @intCast(f.code.len);
+    for (f.code, 0..) |ins, pc| switch (ins.op) {
+        .jmp, .jtrue, .jfalse, .jilt, .jigt, .jile, .jige, .jieq, .jine => if (ins.a <= pc) return 0,
+        .@"switch" => for (f.tables[ins.b]) |t| if (t <= pc) return 0,
+        .spawn, .cancel, .wait_event, .await, .uv, .@"resume" => return 0,
+        .call => {
+            const more = sized(p, seen, ins.a, depth + 1);
+            if (more == 0) return 0;
+            n += more;
+        },
+        else => {},
+    };
+    if (n > max_inlined) return 0;
+    f.inlined = n;
+    return n;
+}
+/// Whether `f` stores to its parameter in slot `x`.
+fn writes(f: *const verify.Function, ref: bool, x: u32) bool {
+    for (f.code) |ins| switch (ins.op) {
+        .set, .tee, .inc => if (!ref and ins.a == x) return true,
+        .setr, .teer => if (ref and ins.a == x) return true,
+        else => {},
+    };
+    return false;
+}
+/// Whether all that `f` does last is return a constant or a local, and nowhere else.
+fn simple(f: *const verify.Function) bool {
+    const n = f.code.len;
+    if (n < 2) return false;
+    for (f.code[0 .. n - 1]) |ins| switch (ins.op) {
+        .ret, .retr, .ret_unit => return false,
+        else => {},
+    };
+    return switch (f.code[n - 1].op) {
+        .ret, .retr => switch (f.code[n - 2].op) {
+            .int, .boolean, .byte, .string, .bytes, .get, .getr => true,
+            else => false,
+        },
+        else => false,
+    };
+}
 
 /// The instructions that control can reach other than from the one before.
 fn leaders(f: *const verify.Function) []bool {
@@ -937,36 +1168,33 @@ fn leaders(f: *const verify.Function) []bool {
     return leader;
 }
 
-pub fn lower(p: *const verify.Program, c: *Code) void {
+pub fn lower(p: *const verify.Program, codes: []const Code, c: *Code) void {
     const f = c.func;
-    const starts = util.alloc(u32, f.code.len);
-    defer util.gpa.free(starts);
-    @memset(starts, none);
+    var made: Output = .{ .codes = codes, .scalars = c.scalars, .refs = c.refs };
+    defer made.deinit();
+    made.consts.pushSlice(c.consts);
+    for (f.code) |_| made.starts.push(none);
     var l: Lowering = .{
         .p = p,
         .f = f,
+        .x = &made,
         .s = .{ .ref = false, .locals = f.scalar_locals },
         .r = .{ .ref = true, .locals = f.ref_locals },
         .leader = leaders(f),
-        .starts = starts,
     };
-    defer {
-        util.gpa.free(l.leader);
-        l.stubs.deinit();
-        l.spreads.deinit(util.gpa);
-        l.given.deinit(util.gpa);
-    }
+    defer l.deinit();
     l.body();
-    const stubs = util.alloc(u32, l.stubs.len());
+    const starts = made.starts.slice();
+    const stubs = util.alloc(u32, made.stubs.len());
     defer util.gpa.free(stubs);
-    for (l.stubs.slice(), stubs) |stub, *at| {
-        at.* = @intCast(l.out.len());
-        l.pc = stub.from;
-        if (stub.spread) |sp| _ = l.spread(sp, stub.target, null);
-        l.goto(stub.target);
+    for (made.stubs.slice(), stubs) |stub, *at| {
+        at.* = @intCast(made.out.len());
+        l.pc = stub.at;
+        if (stub.spread) |sp| _ = l.spread(sp, stub.s, stub.r, null);
+        l.emit(.{ .op = if (stub.cost > 0) .loop else .jmp, .a = stub.target, .b = stub.cost });
     }
     // Branches named places in the body until all of it had been laid out.
-    const laid = util.dupe(Ins, l.out.slice());
+    const laid = util.dupe(Ins, l.x.out.slice());
     defer util.gpa.free(laid);
     const find = struct {
         out: []const Ins,
@@ -986,11 +1214,11 @@ pub fn lower(p: *const verify.Program, c: *Code) void {
             return if (target & stub_bit != 0) x.stubs[target & ~stub_bit] else x.starts[target];
         }
     }{ .out = laid, .starts = starts, .stubs = stubs };
-    for (l.out.slice(), 0..) |*ins, i| switch (ins.op) {
+    for (l.x.out.slice(), 0..) |*ins, i| switch (ins.op) {
         .loop => find.find(&ins.a),
         .loop_lt, .loop_len, .loop_gt => {
-            find.find(&l.out.slice()[i + 1].a);
-            find.find(&l.out.slice()[i + 1].c);
+            find.find(&l.x.out.slice()[i + 1].a);
+            find.find(&l.x.out.slice()[i + 1].c);
         },
         .jmp => {
             find.find(&ins.a);
@@ -1002,12 +1230,12 @@ pub fn lower(p: *const verify.Program, c: *Code) void {
         },
         .jlt, .jle, .jeq, .jne, .jlti, .jlei, .jgti, .jgei, .jeqi, .jnei, .jeqs, .jnes, .jeqk, .jnek, .jgelen, .jempty, .jfull => find.find(&ins.c),
         .map_get_to, .bytes_get_to, .list_get_to => {
-            find.find(&l.out.slice()[i + 1].a);
-            find.find(&l.out.slice()[i + 1].b);
+            find.find(&l.x.out.slice()[i + 1].a);
+            find.find(&l.x.out.slice()[i + 1].b);
         },
         else => {},
     };
-    for (l.targets.slice()) |*t| find.find(t);
+    for (l.x.targets.slice()) |*t| find.find(t);
     const waits = util.alloc([]const module.Arm, f.waits.len);
     for (f.waits, waits) |arms, *out| {
         const copy = util.dupe(module.Arm, arms);
@@ -1017,13 +1245,19 @@ pub fn lower(p: *const verify.Program, c: *Code) void {
     const handlers = util.alloc(u32, f.cleanups.len);
     for (f.cleanups, handlers) |cleanup, *h| h.* = starts[cleanup.handler];
     // In order, so where two leaders share an instruction the later one, which it belongs to, stays.
-    for (starts, 0..) |at, pc| if (at != none and at < l.places.len()) {
-        l.places.slice()[at].entry = @intCast(pc);
+    for (starts[0..f.code.len], 0..) |at, pc| if (at != none and at < l.x.places.len()) {
+        l.x.places.slice()[at].entry = @intCast(pc);
     };
-    c.args = l.args.toOwned();
-    c.targets = l.targets.toOwned();
+    if (made.consts.len() > c.consts.len) {
+        util.gpa.free(c.consts);
+        c.consts = made.consts.toOwned();
+    }
+    c.scalars = made.scalars;
+    c.refs = made.refs;
+    c.args = l.x.args.toOwned();
+    c.targets = l.x.targets.toOwned();
     c.waits = waits;
     c.handlers = handlers;
-    c.places = l.places.toOwned();
-    c.ins = l.out.toOwned();
+    c.places = l.x.places.toOwned();
+    c.ins = l.x.out.toOwned();
 }

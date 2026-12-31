@@ -354,6 +354,7 @@ pub const Runtime = struct {
         _ = uv.uv_timer_init(loop, &rt.quiet);
         rt.quiet.data = rt;
         uv.uv_unref(@ptrCast(&rt.quiet)); // never keeps the loop alive by itself
+        lower.plan(prog);
         // Constants are materialized once; string and byte constants stay pinned.
         rt.codes = util.alloc(lower.Code, prog.functions.len);
         for (prog.functions, rt.codes) |*f, *code| {
@@ -1314,7 +1315,7 @@ pub const Runtime = struct {
     /// The register code of a function, made when it first runs.
     inline fn codeOf(rt: *Runtime, index: usize) *const lower.Code {
         const code = &rt.codes[index];
-        if (code.ins.len == 0) lower.lower(rt.prog, code);
+        if (code.ins.len == 0) lower.lower(rt.prog, rt.codes, code);
         return code;
     }
 
