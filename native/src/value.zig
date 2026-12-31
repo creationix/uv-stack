@@ -12,25 +12,41 @@
 //!   Source   plain sources, tasks and handles (see vm.zig)
 const std = @import("std");
 const util = @import("util.zig");
+const pages = @import("pages.zig");
 const types = @import("types.zig");
 const Ty = types.Ty;
 
 pub const ObjKind = enum(u8) { blob, array, variant, map, source };
 
-pub const Obj = struct {
-    kind: ObjKind,
-    marked: bool = false,
-    /// On the heap's pinned list, which holds each object at most once.
-    listed: bool = false,
-    /// Visited by the stress check that marking missed nothing.
-    seen: bool = false,
+pub const Obj = extern struct {
+    kind: ObjKind align(8),
+    flags: packed struct(u8) {
+        /// Not in a page: on the heap's list of large objects, with its mark here.
+        large: bool = false,
+        marked: bool = false,
+        /// On the heap's pinned list, which holds each object at most once.
+        listed: bool = false,
+        /// Visited by the stress check that marking missed nothing.
+        seen: bool = false,
+        _: u4 = 0,
+    } = .{},
     /// Nonzero while native code (an in-flight request) refers to the object.
     pins: u32 = 0,
-    next: ?*Obj = null,
+
+    pub fn marked(obj: *const Obj) bool {
+        return if (obj.flags.large) obj.flags.marked else pages.marked(obj);
+    }
+    /// Mark the object. False if it was marked already.
+    pub fn mark(obj: *Obj) bool {
+        if (!obj.flags.large) return pages.mark(obj);
+        if (obj.flags.marked) return false;
+        obj.flags.marked = true;
+        return true;
+    }
 };
 
 /// String or Bytes: the header is followed directly by `len` bytes.
-pub const Blob = struct {
+pub const Blob = extern struct {
     obj: Obj,
     len: usize,
 
@@ -39,7 +55,7 @@ pub const Blob = struct {
     }
 };
 /// Record, tuple or list: the header is followed directly by `len` values.
-pub const Array = struct {
+pub const Array = extern struct {
     obj: Obj,
     len: usize,
     /// Bit i is set when item i is a reference; bit 63 also covers every later item.
@@ -51,7 +67,7 @@ pub const Array = struct {
     }
 };
 /// Enum, Option or Result value: the header is followed directly by the case's `len` fields.
-pub const Variant = struct {
+pub const Variant = extern struct {
     obj: Obj,
     /// Ordinal of the case.
     tag: u32,
@@ -149,11 +165,12 @@ comptime {
 }
 
 /// Object allocation and accounting for the collector. Blobs, arrays and
-/// variants are single blocks; small ones come from per-size free lists that
-/// the sweep refills, which is much cheaper than a general-purpose malloc for
-/// the short-lived values a guest produces.
+/// variants are single blocks, and small ones live in pages (see pages.zig),
+/// which is much cheaper than a general-purpose malloc for the short-lived
+/// values a guest produces. Everything else is on the list of large objects.
 pub const Heap = struct {
-    head: ?*Obj = null,
+    pages: pages.Pages = .{},
+    large: util.Vec(*Obj) = .{},
     /// Every object pinned since the last collection, so finding the roots
     /// native code holds needs no walk over the whole heap.
     pinned: util.Vec(*Obj) = .{},
@@ -172,54 +189,31 @@ pub const Heap = struct {
     live: usize = 0,
     /// Shared, permanently pinned values for field-free cases with small tags (None, plain enum cases).
     nullary: [8]?*Variant = @splat(null),
-    free_lists: [small_max / granule + 1]?*FreeCell = @splat(null),
-    /// False under UVSTACK_GC_STRESS: every object is then its own malloc block,
+    /// False under UVSTACK_GC_STRESS=1: every object is then its own malloc block,
     /// so Valgrind and similar tools can see a use after free.
     pooled: bool = true,
-    bump: []align(granule) u8 = &.{},
-
-    const granule = 16;
-    const small_max = 256;
-    const chunk_size = 64 * 1024;
-    const FreeCell = struct { next: ?*FreeCell };
 
     /// Count memory that the program has asked for, here or for a map that grew.
-    pub fn grew(h: *Heap, size: usize) void {
+    pub inline fn grew(h: *Heap, size: usize) void {
         h.recent += size;
         // A turn that has allocated its share stops after this instruction,
         // so the collector steps before the program allocates more.
-        if (h.recent > h.pause_at) if (h.fuel) |fuel| {
-            fuel.* = 1;
-        };
+        if (h.recent > h.pause_at) h.pause();
     }
-    fn alloc(h: *Heap, size: usize) [*]align(granule) u8 {
+    fn pause(h: *Heap) void {
+        @branchHint(.cold);
+        if (h.fuel) |fuel| fuel.* = 1;
+    }
+    /// Space for a `T` followed by its data, `size` bytes in all, and what its header starts as.
+    inline fn alloc(h: *Heap, comptime T: type, kind: ObjKind, size: usize) struct { *T, Obj } {
         h.grew(size);
-        if (size > small_max or !h.pooled) return @alignCast(@as([*]u8, @ptrCast(std.c.malloc(size) orelse util.oom())));
-        const class = (size + granule - 1) / granule;
-        if (h.free_lists[class]) |cell| {
-            h.free_lists[class] = cell.next;
-            return @ptrCast(@alignCast(cell));
-        }
-        const rounded = class * granule;
-        if (h.bump.len < rounded) {
-            const fresh = util.gpa.alignedAlloc(u8, .fromByteUnits(granule), chunk_size) catch util.oom();
-            h.bump = fresh; // the tail of the previous chunk is abandoned; chunks are never returned
-        }
-        const block = h.bump[0..rounded];
-        h.bump = @alignCast(h.bump[rounded..]);
-        return block.ptr;
-    }
-    /// Return a block obtained from `alloc` with the same `size`.
-    pub fn free(h: *Heap, ptr: *anyopaque, size: usize) void {
-        if (size > small_max or !h.pooled) return std.c.free(ptr);
-        const class = (size + granule - 1) / granule;
-        const cell: *FreeCell = @ptrCast(@alignCast(ptr));
-        cell.* = .{ .next = h.free_lists[class] };
-        h.free_lists[class] = cell;
+        if (size > pages.small_max or !h.pooled) return .{ @ptrCast(@alignCast(std.c.malloc(size) orelse util.oom())), .{ .kind = kind, .flags = .{ .large = true } } };
+        return .{ @ptrCast(h.pages.alloc(size)), .{ .kind = kind } };
     }
 
     /// Add an object allocated elsewhere (sources, tasks, handles, maps) to the collector's list.
     pub fn track(h: *Heap, obj: *Obj, size: usize) void {
+        obj.flags.large = true;
         h.adopt(obj);
         h.recent += size;
     }
@@ -227,34 +221,24 @@ pub const Heap = struct {
     pub fn pin(h: *Heap, obj: *Obj) void {
         h.shade(obj);
         obj.pins += 1;
-        if (obj.listed) return;
-        obj.listed = true;
+        if (obj.flags.listed) return;
+        obj.flags.listed = true;
         h.pinned.push(obj);
     }
     /// The write barrier: call it with a reference stored where marking may
     /// already have looked, in an existing map, source or handle. While a
     /// collection marks, the object is queued so marking cannot miss it.
-    pub fn shade(h: *Heap, obj: *Obj) void {
-        if (h.color != .gray or obj.marked) return;
-        obj.marked = true;
-        h.gray.push(obj);
+    pub inline fn shade(h: *Heap, obj: *Obj) void {
+        if (h.color == .gray and obj.mark()) h.gray.push(obj);
     }
-    /// Put `obj` back on the list of objects, as the sweep does with a survivor.
-    pub fn link(h: *Heap, obj: *Obj) void {
-        obj.next = h.head;
-        h.head = obj;
+    /// Color a new object for the collection under way, if any.
+    inline fn adopt(h: *Heap, obj: *Obj) void {
+        if (obj.flags.large) h.large.push(obj);
+        if (h.color != .white) h.tint(obj);
     }
-    /// Add a new object to the list, colored for the collection under way.
-    fn adopt(h: *Heap, obj: *Obj) void {
-        h.link(obj);
-        switch (h.color) {
-            .white => {},
-            .gray => {
-                obj.marked = true;
-                h.gray.push(obj);
-            },
-            .black => obj.marked = true,
-        }
+    fn tint(h: *Heap, obj: *Obj) void {
+        _ = obj.mark();
+        if (h.color == .gray) h.gray.push(obj);
     }
 
     pub fn blobSize(len: usize) usize {
@@ -269,8 +253,8 @@ pub const Heap = struct {
 
     /// A new blob of `len` bytes for the caller to fill.
     pub fn newBlob(h: *Heap, len: usize) *Blob {
-        const b: *Blob = @ptrCast(@alignCast(h.alloc(blobSize(len))));
-        b.* = .{ .obj = .{ .kind = .blob }, .len = len };
+        const b, const obj = h.alloc(Blob, .blob, blobSize(len));
+        b.* = .{ .obj = obj, .len = len };
         h.adopt(&b.obj);
         return b;
     }
@@ -281,8 +265,8 @@ pub const Heap = struct {
     }
     /// A new array of `len` values for the caller to fill before the next collection.
     pub fn newArray(h: *Heap, len: usize, mask: u64) *Array {
-        const a: *Array = @ptrCast(@alignCast(h.alloc(arraySize(len))));
-        a.* = .{ .obj = .{ .kind = .array }, .len = len, .mask = mask };
+        const a, const obj = h.alloc(Array, .array, arraySize(len));
+        a.* = .{ .obj = obj, .len = len, .mask = mask };
         h.adopt(&a.obj);
         return a;
     }
@@ -309,8 +293,8 @@ pub const Heap = struct {
             // Values are immutable and compared structurally, so every use can share one object.
             if (h.nullary[tag]) |shared| return shared;
         }
-        const v: *Variant = @ptrCast(@alignCast(h.alloc(variantSize(len))));
-        v.* = .{ .obj = .{ .kind = .variant }, .tag = tag, .len = @intCast(len), .mask = 0 };
+        const v, const obj = h.alloc(Variant, .variant, variantSize(len));
+        v.* = .{ .obj = obj, .tag = tag, .len = @intCast(len), .mask = 0 };
         h.adopt(&v.obj);
         if (shareable) {
             h.pin(&v.obj);

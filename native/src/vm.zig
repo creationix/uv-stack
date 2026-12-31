@@ -329,8 +329,8 @@ pub const Runtime = struct {
     handle_threshold: usize = handle_step,
     gc_stress: bool = false,
     gc_trace: bool = false,
-    /// What the last collection left to sweep: its marked objects survive.
-    sweeping: ?*Obj = null,
+    /// The large objects the last collection left to sweep: the marked ones survive.
+    sweeping: util.Vec(*Obj) = .{},
     /// The collection under way.
     gc: Cycle = .{},
     /// Where marking's walks of the task and handle lists stand; whatever
@@ -343,9 +343,10 @@ pub const Runtime = struct {
     gc_work: usize = 0,
     scratch: [65536]u8 = undefined,
 
-    pub fn init(rt: *Runtime, prog: *const verify.Program, loop: *uv.uv_loop_t, args: []const []const u8, stress: bool) void {
+    pub fn init(rt: *Runtime, prog: *const verify.Program, loop: *uv.uv_loop_t, args: []const []const u8, stress: bool, pooled: bool) void {
         rt.* = .{ .prog = prog, .loop = loop, .args = args, .gc_stress = stress };
-        rt.heap.pooled = !stress;
+        rt.heap.pooled = pooled;
+        rt.heap.pages.poison = stress;
         _ = uv.uv_idle_init(loop, &rt.idle);
         rt.idle.data = rt;
         _ = uv.uv_timer_init(loop, &rt.quiet);
@@ -509,7 +510,7 @@ pub const Runtime = struct {
         }
         if (rt.ready.count() > 0) return; // stay scheduled
         // Stay scheduled until the collection and sweep are done.
-        if ((rt.gc.phase != .idle or rt.sweeping != null) and rt.task_count > 0) return;
+        if ((rt.gc.phase != .idle or rt.unswept()) and rt.task_count > 0) return;
         rt.scheduled = false;
         _ = uv.uv_idle_stop(&rt.idle);
         if (rt.task_count == 0) return rt.finish();
@@ -1287,7 +1288,7 @@ pub const Runtime = struct {
             pinned[still] = obj;
             still += 1;
         } else {
-            obj.listed = false;
+            obj.flags.listed = false;
         };
         rt.heap.pinned.list.shrinkRetainingCapacity(still);
         // Last, so traced first: the root task then runs against a marking
@@ -1352,7 +1353,7 @@ pub const Runtime = struct {
             } else rt.finishMarking(),
             .closing => if (rt.handle_cursor) |handle| {
                 rt.handle_cursor = handle.next;
-                if (!handle.src.obj.marked) {
+                if (!handle.src.obj.marked()) {
                     // Nothing reached it: keep it, and what it holds, for its close.
                     mark(gray, &handle.src.obj);
                     rt.gc.live.add_all(gray);
@@ -1438,9 +1439,9 @@ pub const Runtime = struct {
 
     fn finishCycle(rt: *Runtime) void {
         const g = &rt.gc;
-        std.debug.assert(rt.sweeping == null);
-        rt.sweeping = rt.heap.head;
-        rt.heap.head = null;
+        std.debug.assert(!rt.unswept());
+        std.mem.swap(util.Vec(*Obj), &rt.sweeping, &rt.heap.large);
+        rt.heap.pages.flip();
         rt.heap.color = .white;
         rt.heap.live = g.live.bytes;
         // What was allocated while this collection ran survived it unexamined:
@@ -1487,7 +1488,7 @@ pub const Runtime = struct {
             seen.push(obj);
             trace(&gray, obj);
         }
-        for (seen.slice()) |obj| obj.seen = false;
+        for (seen.slice()) |obj| obj.flags.seen = false;
     }
 
     /// Under stress, between slices of marking: no object marking has
@@ -1496,42 +1497,50 @@ pub const Runtime = struct {
     /// it may lose an object only rarely.
     fn checkEdges(rt: *Runtime) void {
         const gray = &rt.heap.gray;
-        for (gray.slice()) |obj| obj.seen = true; // still to trace
+        for (gray.slice()) |obj| obj.flags.seen = true; // still to trace
         defer for (gray.slice()) |obj| {
-            obj.seen = false;
+            obj.flags.seen = false;
         };
         checking = .edges;
         defer checking = .off;
-        var scratch: util.Vec(*Obj) = .{};
-        defer scratch.deinit();
-        var o = rt.heap.head;
-        while (o) |obj| : (o = obj.next) {
-            if (!obj.marked or obj.seen or obj == rt.gc.big) continue;
-            if (obj.kind == .source) {
-                const src: *Source = @fieldParentPtr("obj", obj);
-                if (src.role == .task and @as(*Task, @fieldParentPtr("src", src)).retrace) continue;
+        for (rt.heap.large.slice()) |obj| if (obj.marked()) rt.checkEdgesOf(obj);
+        rt.heap.pages.forMarked(rt, struct {
+            fn each(self: *Runtime, cell: *anyopaque) void {
+                // Every kind that lives in a page begins with its header.
+                self.checkEdgesOf(@ptrCast(@alignCast(cell)));
             }
-            trace(&scratch, obj);
+        }.each);
+    }
+    fn checkEdgesOf(rt: *Runtime, obj: *Obj) void {
+        if (obj.flags.seen or obj == rt.gc.big) return;
+        if (obj.kind == .source) {
+            const src: *Source = @fieldParentPtr("obj", obj);
+            if (src.role == .task and @as(*Task, @fieldParentPtr("src", src)).retrace) return;
         }
+        var none: util.Vec(*Obj) = .{};
+        trace(&none, obj);
     }
 
     /// A task's stack is about to change: if marking has traced it, trace it again when marking ends.
     fn touch(rt: *Runtime, task: *Task) void {
-        if (rt.gc.phase != .marking or !task.src.obj.marked or task.retrace) return;
+        if (rt.gc.phase != .marking or !task.src.obj.marked() or task.retrace) return;
         task.retrace = true;
         rt.retrace.push(task);
     }
 
-    /// Free up to `budget` of the objects the last collection left to
-    /// sweep. Survivors go back on the heap's list, unmarked.
+    /// Whether the last collection left anything to sweep.
+    fn unswept(rt: *const Runtime) bool {
+        return rt.sweeping.len() > 0 or rt.heap.pages.unswept > 0;
+    }
+    /// Sweep up to `budget` pages, and as many large objects: survivors go
+    /// back on the heap's list, unmarked.
     fn sweep(rt: *Runtime, budget: usize) void {
-        var n = budget;
-        while (n > 0) : (n -= 1) {
-            const obj = rt.sweeping orelse return;
-            rt.sweeping = obj.next;
-            if (obj.marked) {
-                obj.marked = false;
-                rt.heap.link(obj);
+        rt.heap.pages.sweep(budget);
+        for (0..@min(budget, rt.sweeping.len())) |_| {
+            const obj = rt.sweeping.pop().?;
+            if (obj.flags.marked) {
+                obj.flags.marked = false;
+                rt.heap.large.push(obj);
             } else rt.freeObj(obj);
         }
     }
@@ -1645,19 +1654,17 @@ pub const Runtime = struct {
         switch (checking) {
             .off => {},
             .reachable => {
-                if (obj.seen) return;
-                obj.seen = true;
-                if (!obj.marked) std.debug.panic("the collector missed a reachable {s}", .{@tagName(obj.kind)});
+                if (obj.flags.seen) return;
+                obj.flags.seen = true;
+                if (!obj.marked()) std.debug.panic("the collector missed a reachable {s}", .{@tagName(obj.kind)});
                 return gray.push(obj);
             },
             .edges => {
-                if (!obj.marked) std.debug.panic("a traced object refers to an unmarked {s}: a write barrier is missing", .{@tagName(obj.kind)});
+                if (!obj.marked()) std.debug.panic("a traced object refers to an unmarked {s}: a write barrier is missing", .{@tagName(obj.kind)});
                 return;
             },
         }
-        if (obj.marked) return;
-        obj.marked = true;
-        gray.push(obj);
+        if (obj.mark()) gray.push(obj);
     }
     fn sizeOf(obj: *Obj) usize {
         return switch (obj.kind) {
@@ -1668,11 +1675,11 @@ pub const Runtime = struct {
             .source => @sizeOf(Task),
         };
     }
-    fn freeObj(rt: *Runtime, obj: *Obj) void {
+    fn freeObj(_: *Runtime, obj: *Obj) void {
         switch (obj.kind) {
-            .blob => rt.heap.free(@as(*value.Blob, @fieldParentPtr("obj", obj)), sizeOf(obj)),
-            .array => rt.heap.free(@as(*value.Array, @fieldParentPtr("obj", obj)), sizeOf(obj)),
-            .variant => rt.heap.free(@as(*value.Variant, @fieldParentPtr("obj", obj)), sizeOf(obj)),
+            .blob => std.c.free(@as(*value.Blob, @fieldParentPtr("obj", obj))),
+            .array => std.c.free(@as(*value.Array, @fieldParentPtr("obj", obj))),
+            .variant => std.c.free(@as(*value.Variant, @fieldParentPtr("obj", obj))),
             .map => {
                 const m: *value.MapObj = @fieldParentPtr("obj", obj);
                 for (m.entries.keys()) |k| util.gpa.free(k);
