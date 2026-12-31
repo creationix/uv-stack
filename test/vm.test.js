@@ -1044,6 +1044,41 @@ task main() -> Unit {
   error('fn ok(s: String) -> Bool { for x in 3 {}; true }\nnewtype N(String) where ok\ntask main() -> Unit {}', 'counting is not allowed in validator code');
 });
 
+test('by sets how far a for moves, and which way', async () => {
+  const out = await runSource(`
+fn show(label: String, seen: Map<Int, String>) -> Unit { print("\\(label): \\(String.join(seen.values(), " "))") }
+task main() -> Unit {
+  let seen = Map<Int, String>.new()
+  for x in 5 by -1 { seen.set(seen.len(), "\\(x)") }
+  for x in 10 by 3 { seen.set(seen.len(), "\\(x)") }
+  for x in 9 by 3 { seen.set(seen.len(), "\\(x)") }
+  for x in 6 by -2 { seen.set(seen.len(), "\\(x)") }
+  for x in 5 by -2 { seen.set(seen.len(), "\\(x)") }
+  for x in 2 by 7 { seen.set(seen.len(), "\\(x)") }
+  for x in 2 by -7 { seen.set(seen.len(), "\\(x)") }
+  show("counts", seen)
+  let words = Map<Int, String>.new()
+  let list = ["a", "b", "c", "d", "e"]
+  for w in list by -1 { words.set(words.len(), w) }
+  for w in list by 2 { words.set(words.len(), w) }
+  for w in list by -3 { words.set(words.len(), w) }
+  show("words", words)
+  for x in 0 by -1 { print("none \\(x)") }
+  for x in -3 by -1 { print("none \\(x)") }
+  for x in -3 by 2 { print("none \\(x)") }
+  let by = 3 // a name like any other
+  for x in by by -1 { if x == 1 { continue }; print("by \\(x)") }
+  // No step may overflow, at either end.
+  for x in 9223372036854775807 by 4611686018427387904 { print("up \\(x)") }
+  for x in 9223372036854775807 by -9223372036854775808 { print("down \\(x)") }
+  for x in -9223372036854775808 by -1 { print("none \\(x)") }
+}`);
+  assert.deepEqual(out, ['counts: 4 3 2 1 0 0 3 6 9 0 3 6 5 3 1 4 2 0 0 1', 'words: e d c b a a c e e b', 'by 2', 'by 0',
+    'up 0', 'up 4611686018427387904', 'down 9223372036854775806']);
+  assert.throws(() => compile('task main() -> Unit { for x in 3 by 0 {} }'), /a step of 0 would never end/);
+  assert.throws(() => compile('task main() -> Unit { let n = 2; for x in 3 by n {} }'), /expected a whole number to step by but found "n"/);
+});
+
 test('continue can be the last thing in a loop', async () => {
   assert.deepEqual(await runSource(`task main() -> Unit {
   for x in [1, 2, 3] { print("\\(x)"); if x == 2 { continue } }

@@ -98,6 +98,15 @@ class Parser {
     return this.err(`expected a declaration but found ${this.describe()}`);
   }
 
+  /** The `by 2` or `by -1` of a `for`, if it has one. `by` is a name anywhere else. */
+  step() {
+    if (!this.eat('by', 'id')) return null;
+    const pos = this.tok, down = this.eat('-');
+    if (this.tok.t !== 'int') this.err(`expected a whole number to step by but found ${this.describe()}`);
+    const v = this.toks[this.i++].v;
+    return { k: 'int', v: down ? -v : v, pos };
+  }
+
   field() {
     const pos = this.tok, name = this.ident('a field name');
     this.expect(':');
@@ -292,7 +301,7 @@ class Parser {
         case 'for': {
           const name = this.ident('a loop variable');
           this.expect('in', 'kw');
-          return { k: 'for', name, iter: this.expr(), body: this.block(), pos };
+          return { k: 'for', name, iter: this.expr(), by: this.step(), body: this.block(), pos };
         }
         case 'match': {
           const subject = this.expr();

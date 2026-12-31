@@ -891,25 +891,39 @@ export class FnGen {
     return Unit;
   }
 
-  /** `for x in xs` visits a list; `for x in n` counts from 0 up to n, which it leaves out. */
+  /**
+   * `for x in xs` visits a list, and `for x in n` counts from 0 up to n, which it
+   * leaves out. `by` says how far to move each time: less than 0 starts at the
+   * last item or number. Counting down, the index is one more than the position,
+   * so the loop goes on while it is over 0.
+   */
   forLoop(n) {
-    const ty = this.value(n.iter), counts = ty === Int;
+    const ty = this.value(n.iter), counts = ty === Int, by = n.by?.v ?? 1n, down = by < 0n;
     if (counts) this.impure(n.iter, 'counting');
     else if (ty.k !== 'List') fail(`for needs a List or an Int, found ${T.show(ty)}`, n.iter);
+    if (by === 0n) fail('a step of 0 would never end', n.by);
+    if (by < INT_MIN || by > INT_MAX) fail(`${by} does not fit in an Int`, n.by);
     const over = this.temp(ty), index = this.temp(Int), item = counts ? Int : ty.a;
     const head = this.label(true), next = this.label(), end = this.label();
+    const length = () => {
+      this.op(['GET', over], 1, ty);
+      if (!counts) this.op(['LIST_LEN'], 0);
+    };
     this.op(['SET', over], -1);
-    this.op(['INT', 0n], 1);
+    if (down) length(); else this.op(['INT', 0n], 1);
     this.op(['SET', index], -1);
     this.place(head);
     this.op(['GET', index], 1, Int);
-    this.op(['GET', over], 1, ty);
-    if (!counts) this.op(['LIST_LEN'], 0);
-    this.op(['ILT'], -1);
+    if (down) this.op(['INT', 0n], 1); else length();
+    this.op([down ? 'IGT' : 'ILT'], -1);
     this.jfalse(end);
     this.scoped(() => {
       if (!counts) this.op(['GET', over], 1, ty);
       this.op(['GET', index], 1, Int);
+      if (down) {
+        this.op(['INT', 1n], 1);
+        this.op(['ISUB'], -1);
+      }
       if (!counts) this.op(['LIST_AT'], -1, item); // in range: the index was just compared with the length
       this.op(['SET', this.declare(n.name, item, false, n)], -1);
       this.loops.push({ brk: end, cont: next, depth: this.st.length, scopes: this.cscopes.length });
@@ -917,8 +931,17 @@ export class FnGen {
       this.loops.pop();
     });
     this.place(next);
+    if (counts && by > 1n) {
+      // The next number may not fit an Int: stop if that is as far as n, or further.
+      length();
+      this.op(['GET', index], 1, Int);
+      this.op(['ISUB'], -1);
+      this.op(['INT', by], 1);
+      this.op(['IGT'], -1);
+      this.jfalse(end);
+    }
     this.op(['GET', index], 1, Int);
-    this.op(['INT', 1n], 1);
+    this.op(['INT', by], 1);
     this.op(['IADD'], -1);
     this.op(['SET', index], -1);
     this.jmp(head);

@@ -428,7 +428,7 @@ enum Node {
   Defer(Expr)
   If(Expr, Expr, Option<Expr>)
   Loop(Expr)
-  For(String, Expr, Expr)
+  For(String, Expr, Option<Step>, Expr)
   Match(Expr, List<Arm>)
   Wait(List<WaitArm>)
   Spawn(Expr)
@@ -451,6 +451,9 @@ enum Lit {
 }
 
 record Arg { name: Option<String>; value: Expr }
+
+/// How far a `for` moves each time: a number token, perhaps with a '-' before it.
+record Step { number: String; pos: Pos }
 
 record Arm { pattern: Pattern; body: Expr; pos: Pos }
 
@@ -939,6 +942,17 @@ fn pieces(parts: List<Part>) -> Result<List<Piece>, CompileError> {
   Ok(made.values())
 }
 
+/// The `by 2` or `by -1` of a `for`, if it has one. `by` is a name anywhere else.
+fn step(p: Parser) -> Result<Option<Step>, CompileError> {
+  if !eat(p, Tok.Id("by")) { return Ok(None) }
+  let pos = peek(p, 0).pos
+  let sign = if eat_op(p, "-") { "-" } else { "" }
+  match peek(p, 0).tok {
+    Number(digits) => { skip(p); Ok(Some(Step(number = "\(sign)\(digits)", pos = pos))) }
+    _ => Err(expected(p, "a whole number to step by"))
+  }
+}
+
 /// The expression `word` begins, or None, skipping nothing, if it begins none.
 fn keyword(p: Parser, word: String, pos: Pos) -> Result<Option<Node>, CompileError> {
   let start = index(p)
@@ -952,7 +966,8 @@ fn keyword(p: Parser, word: String, pos: Pos) -> Result<Option<Node>, CompileErr
       let name = identifier(p, "a loop variable")?
       expect_word(p, "in")?
       let list = expr(p)?
-      Node.For(name, list, block(p)?)
+      let by = step(p)?
+      Node.For(name, list, by, block(p)?)
     }
     "match" => {
       let subject = expr(p)?
@@ -1228,7 +1243,15 @@ fn show_expr(indent: String, e: Expr) -> Unit {
       show_option(below, otherwise)
     }
     Loop(body) => { show(indent, e.pos, "loop"); show_expr(below, body) }
-    For(name, list, body) => { show(indent, e.pos, "for \(name)"); show_expr(below, list); show_expr(below, body) }
+    For(name, list, by, body) => {
+      show(indent, e.pos, "for \(name)")
+      show_expr(below, list)
+      match by {
+        Some(by) => show_literal(below, by.pos, Lit.Number(by.number))
+        None => {}
+      }
+      show_expr(below, body)
+    }
     Match(subject, arms) => {
       show(indent, e.pos, "match")
       show_expr(below, subject)
@@ -2025,7 +2048,7 @@ fn inside(e: Expr) -> List<Expr> {
     If(test, then, None) => return [test, then]
     If(test, then, Some(otherwise)) => return [test, then, otherwise]
     Loop(body) => return [body]
-    For(_, list, body) => return [list, body]
+    For(_, list, _, body) => return [list, body]
     Match(subject, arms) => {
       found.set(0, subject)
       for arm in arms { found.set(found.len(), arm.body) }
@@ -2720,11 +2743,9 @@ fn spill(g: Gen, keep: Int) -> List<(Int, Int)> {
   let all = Map<Int, (Int, Int)>.new()
   for ty in types { all.set(all.len(), (new_slot(g, ty), ty)) }
   let saved = all.values()
-  for k in saved.len() {
-    match saved.get(saved.len() - 1 - k) {
-      Some((slot, _)) => store(g, slot)
-      None => {}
-    }
+  for each in saved by -1 {
+    let (slot, _) = each
+    store(g, slot)
   }
   load_all(g, saved.slice(saved.len() - keep, saved.len()))
   saved.slice(0, saved.len() - keep)
@@ -2823,8 +2844,8 @@ fn bind(g: Gen, name: String, ty: Int, mutable: Bool, pos: Pos) -> Result<Int, C
 }
 
 fn lookup(g: Gen, name: String) -> Option<Local> {
-  for k in g.scopes.len() {
-    let found = scope_at(g, g.scopes.len() - 1 - k).names.get(name)
+  for depth in g.scopes.len() by -1 {
+    let found = scope_at(g, depth).names.get(name)
     if found != None { return found }
   }
   None
@@ -2851,8 +2872,8 @@ fn handler(g: Gen) -> Int {
 
 /// The landing pad for a trap outside the scopes from `depth` up.
 fn handler_below(g: Gen, depth: Int) -> Int {
-  for k in depth {
-    let defers = scope_at(g, depth - 1 - k).defers
+  for i in depth by -1 {
+    let defers = scope_at(g, i).defers
     match defers.get(defers.len() - 1) {
       Some(deferred) => return deferred.pad
       None => {}
@@ -2900,12 +2921,10 @@ fn pad_before(g: Gen, depth: Int, k: Int) -> Int {
 /// leaves those scopes comes after, under `handler_below(g, depth)`.
 fn run_defers(g: Gen, depth: Int) -> Unit {
   if is_dead(g) { return }
-  let top = g.scopes.len() - 1
-  for above in top + 1 - depth {
-    let i = top - above
+  for i in g.scopes.len() by -1 {
+    if i < depth { return }
     let defers = scope_at(g, i).defers
-    for after in defers.len() {
-      let k = defers.len() - 1 - after
+    for k in defers.len() by -1 {
       match defers.get(k) {
         Some(deferred) => {
           // Until it is called a trap goes to its own pad, and from then on to the rest.
@@ -2934,8 +2953,7 @@ fn end_defers(g: Gen) -> Unit {
   jump(g, after)
   set_dead(g, false)
   g.stack.set((), [])
-  for after in defers.len() {
-    let k = defers.len() - 1 - after
+  for k in defers.len() by -1 {
     match defers.get(k) {
       Some(deferred) => {
         g.labels.set(deferred.pad, Label(refs = 0, at = g.code.len(), stack = None, back = false))
@@ -3024,7 +3042,7 @@ fn gen_item(g: Gen, e: Expr, last: Bool, exp: Int, rest: List<Expr>) -> Result<I
       if is_dead(g) { return Ok(none()) }
       let slots = Map<Int, Int>.new()
       for param in target.params { slots.set(slots.len(), new_slot(g, param)) }
-      for k in slots.len() { store(g, number_at(slots, slots.len() - 1 - k)) }
+      for slot in slots.values() by -1 { store(g, slot) }
       let defers = top_scope(g).defers
       defers.set(defers.len(), Deferred(target = target, slots = slots.values(), pad = new_label(g, false)))
     }
@@ -3224,7 +3242,7 @@ fn gen(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
     Binary(name, left, right) => gen_binary(g, name, left, right, e.pos)
     If(test, then, otherwise) => gen_if(g, e, exp)
     Loop(body) => gen_loop(g, body, e.pos)
-    For(name, list, body) => gen_for(g, name, list, body, e.pos)
+    For(name, list, by, body) => gen_for(g, name, list, by, body, e.pos)
     Match(subject, arms) => gen_match(g, subject, arms, exp, e.pos)
     Wait(arms) => gen_wait(g, arms, exp, e.pos)
     Member(of, name) => gen_member(g, of, name, exp, e.pos)
@@ -3319,7 +3337,7 @@ fn decimal(number: String) -> String {
   if digits.len() == 0 { return "0" }
   let parts = Map<Int, String>.new()
   if negative { parts.set(0, "-") }
-  for k in digits.len() { parts.set(parts.len(), number_at(digits, digits.len() - 1 - k).to_string()) }
+  for digit in digits.values() by -1 { parts.set(parts.len(), digit.to_string()) }
   String.join(parts.values(), "")
 }
 
@@ -3512,8 +3530,11 @@ fn gen_body(g: Gen, body: Expr, done: Int, next: Int) -> Result<Unit, CompileErr
   Ok(())
 }
 
-/// `for x in xs` visits a list; `for x in n` counts from 0 up to n, which it leaves out.
-fn gen_for(g: Gen, name: String, over: Expr, body: Expr, pos: Pos) -> Result<Int, CompileError> {
+/// `for x in xs` visits a list, and `for x in n` counts from 0 up to n, which it
+/// leaves out. `by` says how far to move each time: less than 0 starts at the
+/// last item or number. Counting down, the index is one more than the position,
+/// so the loop goes on while it is over 0.
+fn gen_for(g: Gen, name: String, over: Expr, by: Option<Step>, body: Expr, pos: Pos) -> Result<Int, CompileError> {
   let ty = gen_value(g, over, none())?
   let counts = ty == int_type()
   let element = match type_at(g.c.types, ty) {
@@ -3524,34 +3545,61 @@ fn gen_for(g: Gen, name: String, over: Expr, body: Expr, pos: Pos) -> Result<Int
       ty
     }
   }
+  let step = match by {
+    None => 1
+    Some(by) => match number_value(by.number) {
+      Some(0) => return Err(problem(by.pos, "a step of 0 would never end"))
+      Some(step) => step
+      None => return Err(problem(by.pos, "\(decimal(by.number)) does not fit in an Int"))
+    }
+  }
+  let down = step < 0
   let (items, index) = (new_slot(g, ty), new_slot(g, int_type()))
   let (head, next) = (new_label(g, true), new_label(g, false))
   let end = new_label(g, false)
   store(g, items)
-  push_int(g, 0)
+  if down { load_length(g, items, ty) } else { push_int(g, 0) }
   store(g, index)
   place(g, head)
   load(g, index, int_type())
-  load(g, items, ty)
-  if !counts { op(g, "LIST_LEN", Operand.Nothing, 1, int_type()) }
-  op(g, "ILT", Operand.Nothing, 2, bool_type())
+  if down { push_int(g, 0) } else { load_length(g, items, ty) }
+  op(g, if down { "IGT" } else { "ILT" }, Operand.Nothing, 2, bool_type())
   branch(g, "JFALSE", end)
   open_scope(g)
   if !counts { load(g, items, ty) }
   load(g, index, int_type())
+  if down {
+    push_int(g, 1)
+    op(g, "ISUB", Operand.Nothing, 2, int_type())
+  }
   if !counts { op(g, "LIST_AT", Operand.Nothing, 2, element) } // in range: the index was just compared with the length
   store(g, bind(g, name, element, false, pos)?)
   gen_body(g, body, end, next)?
   end_scope(g)?
   place(g, next)
+  if counts && step > 1 {
+    // The next number may not fit an Int: stop if that is as far as n, or further.
+    load_length(g, items, ty)
+    load(g, index, int_type())
+    op(g, "ISUB", Operand.Nothing, 2, int_type())
+    push_int(g, step)
+    op(g, "IGT", Operand.Nothing, 2, bool_type())
+    branch(g, "JFALSE", end)
+  }
   load(g, index, int_type())
-  push_int(g, 1)
+  push_int(g, step)
   op(g, "IADD", Operand.Nothing, 2, int_type())
   store(g, index)
   jump(g, head)
   place(g, end)
   push_unit(g)
   Ok(unit_type())
+}
+
+/// How far a `for` over what `slot` holds can go: a list's length, or the number itself.
+fn load_length(g: Gen, slot: Int, ty: Int) -> Unit {
+  load(g, slot, ty)
+  if ty != int_type() { op(g, "LIST_LEN", Operand.Nothing, 1, int_type()) }
 }
 
 /// `value?`: go on with what it holds, or return its None or its Err.
@@ -3877,8 +3925,7 @@ fn gen_fields(g: Gen, patterns: List<Pattern>, types: List<Int>, miss: Int) -> R
   // Clear the stack first, so that a pattern that fails can jump to `miss` with nothing left
   // behind: names are bound directly, and what can fail goes through a slot.
   let waiting = Map<Int, Int>.new()
-  for k in types.len() {
-    let i = types.len() - 1 - k
+  for i in types.len() by -1 {
     match patterns.get(i) {
       Some(p) => match p.test {
         Anything => drop(g)

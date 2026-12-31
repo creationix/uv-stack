@@ -70,7 +70,7 @@ function generator(seed) {
     if (inLoop) choices.push(() => `if ${bool(vars)} { ${pick(['break', 'continue', 'return'])} }`);
     if (depth < 3) {
       choices.push(() => `if ${bool(vars)} ${inner()}`, () => `if ${bool(vars)} ${inner()} else ${inner()}`,
-        () => `loop ${inner(true)}`, () => inner(), () => `for x${names++} in [1, 2] ${inner(true)}`);
+        () => `loop ${inner(true)}`, () => inner(), () => `for x${names++} in ${pick(['[1, 2]', '[1, 2, 3]', '3', '4', '0', '-1'])}${pick(['', '', ' by 2', ' by -1', ' by -2'])} ${inner(true)}`);
     }
     return oneOf(...choices);
   };
@@ -103,6 +103,12 @@ const BINARY = {
   '+': (a, b) => a + b, '-': (a, b) => a - b, '*': (a, b) => a * b, '==': (a, b) => a === b, '!=': (a, b) => a !== b,
   '<': (a, b) => a < b, '>': (a, b) => a > b, '<=': (a, b) => a <= b, '>=': (a, b) => a >= b,
 };
+
+/** What a `for` over a list, or up to a number, visits when it moves by `by`. */
+function visited(over, by) {
+  const all = Array.isArray(over) ? over : Array.from({ length: Math.max(0, Number(over)) }, (_, i) => BigInt(i));
+  return (by < 0n ? all.toReversed() : all).filter((_, i) => i % Math.abs(Number(by)) === 0);
+}
 
 /** What a program prints, and its exit status. */
 function interpret(declarations) {
@@ -160,7 +166,7 @@ function interpret(declarations) {
       case 'if': return value(n.cond) ? value(n.then) : n.otherwise ? value(n.otherwise) : null;
       case 'loop': while (pass(() => value(n.body))) step(); return null;
       case 'for':
-        for (const x of value(n.iter)) {
+        for (const x of visited(value(n.iter), n.by?.v ?? 1n)) {
           if (!pass(() => scoped(env, (inner) => { inner.vars.set(n.name, x); evaluate(n.body, inner); }))) break;
         }
         return null;

@@ -18,8 +18,9 @@ const UVS = new RegExp([
   String.raw`(\b(?:0x[0-9a-fA-F_]+|\d[\d_]*)\b)`, // 3 number
   String.raw`(@[A-Za-z_]\w*)`, // 4 attribute
   String.raw`((?<=\.)[A-Z]\w*)`, // 5 an event kind or case after a dot: read.Data, Reply.Message
-  String.raw`([A-Za-z_]\w*)(?=\s*\()`, // 6 a name that is called or declared
-  String.raw`([A-Za-z_]\w*)`, // 7 any other word
+  String.raw`(\bby(?=\s+-?\d))`, // 6 the step of a for: by is a name anywhere else
+  String.raw`([A-Za-z_]\w*)(?=\s*\()`, // 7 a name that is called or declared
+  String.raw`([A-Za-z_]\w*)`, // 8 any other word
 ].join('|'), 'g')
 
 const UVA = new RegExp([
@@ -48,12 +49,13 @@ function colour(source, pattern, classify) {
 }
 
 function uvs(source, channels) {
-  return colour(source, UVS, ([, comment, string, number, attribute, event, called, other]) => {
+  return colour(source, UVS, ([, comment, string, number, attribute, event, step, called, other]) => {
     if (comment) return 'c'
     if (string) return 's'
     if (number) return 'n'
     if (attribute) return 'a'
     if (event) return 'e'
+    if (step) return 'k'
     const name = called ?? other
     if (channels.has(name)) return `ch ch${channels.get(name)}`
     if (KEYWORDS.has(name)) return 'k'
