@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const lower = @import("lower.zig");
 const util = @import("util.zig");
 const value = @import("value.zig");
+const pages = @import("pages.zig");
 const verify = @import("verify.zig");
 const map = @import("map.zig");
 const vm = @import("vm.zig");
@@ -41,7 +42,7 @@ pub const Status = enum(u4) {
 
 /// An instruction and a status, as `Rebuild` takes them.
 fn whyOf(pc: u32, status: Status) u32 {
-    return pc | @as(u32, @intFromEnum(status)) << 28;
+    return pc | @as(u32, @backingInt(status)) << 28;
 }
 
 /// What machine code and the VM share while it runs.
@@ -56,6 +57,7 @@ pub const Context = extern struct {
     result: Value = .unit,
     rt: *anyopaque,
     st: *anyopaque,
+    heap: *value.Heap,
 };
 /// Does what one instruction does. 0 or 1, for a branch whether it is taken, or 2 for a trap.
 pub const Helper = *const fn (cx: *Context, s: [*]Value, r: [*]Value, ip: [*]const Ins, code: *const lower.Code) callconv(.c) u64;
@@ -131,11 +133,11 @@ pub const Machine = struct {
         if (base + bytes.len > m.memory.len) return null;
         const page = std.heap.pageSize();
         const from = base & ~(page - 1);
-        const pages: *anyopaque = m.memory.ptr + from;
+        const first: *anyopaque = m.memory.ptr + from;
         const len = std.mem.alignForward(usize, base + bytes.len, page) - from;
-        if (mprotect(pages, len, read_write) != 0) return null;
+        if (mprotect(first, len, read_write) != 0) return null;
         @memcpy(m.memory[base..][0..bytes.len], bytes);
-        if (mprotect(pages, len, read_execute) != 0) @panic("machine code could not be made executable");
+        if (mprotect(first, len, read_execute) != 0) @panic("machine code could not be made executable");
         flush(@intFromPtr(m.memory.ptr) + base, bytes.len);
         m.used = std.mem.alignForward(usize, base + bytes.len, 16);
         return base;
@@ -268,6 +270,10 @@ const Compiler = struct {
     ways: util.Vec(Way) = .{},
     /// Entries that have to load what the code there expects in registers.
     loads: util.Vec(struct { pc: u32, state: Known }) = .{},
+    /// Allocations that couldn't be done in place: the branches to them, which are all of `slows` from
+    /// `first` on that no later one has, and where they go back to, with what is known there.
+    slows: util.Vec(usize) = .{},
+    allocs: util.Vec(struct { first: usize, pc: u32, back: usize, state: Known }) = .{},
     ranges: util.Vec(Range) = .{},
 
     fn base(key: Key) u5 {
@@ -355,6 +361,57 @@ const Compiler = struct {
             c.leave(.eq, i, .trap);
         }
     }
+    fn scratch(c: *Compiler) u5 {
+        return Asm.pool[c.now.take(nothing)];
+    }
+    /// Make an object of two or more words, as `Heap.alloc` does: after its header the words of `head`,
+    /// then the fields that `args` lists. Where that takes more than moving a pointer, the VM does it.
+    fn make(c: *Compiler, i: usize, kind: value.ObjKind, head: [2]u64, args: []const u32) void {
+        const x = c.x;
+        const Heap = value.Heap;
+        const size = 24 + args.len * 8;
+        const class = pages.Pages.classOf(size);
+        const run: u32 = @intCast(@offsetOf(Heap, "pages") + @offsetOf(pages.Pages, "runs") + class * @sizeOf(pages.Pages.Run));
+        const first = c.slows.len();
+        const heap = Asm.t1;
+        const a = c.scratch();
+        const b = c.scratch();
+        x.load(heap, Asm.cx, @offsetOf(Context, "heap"));
+        x.load(a, heap, @offsetOf(Heap, "color"));
+        x.compareImm(a, 0);
+        c.slows.push(x.branch(.ne));
+        x.load(a, heap, @offsetOf(Heap, "recent"));
+        x.offset(a, a, @intCast(size));
+        x.load(b, heap, @offsetOf(Heap, "pause_at"));
+        x.compare(a, b);
+        c.slows.push(x.branch(.above));
+        x.load(Asm.t0, heap, run + @offsetOf(pages.Pages.Run, "at"));
+        x.load(b, heap, run + @offsetOf(pages.Pages.Run, "end"));
+        x.compare(Asm.t0, b);
+        c.slows.push(x.branch(.eq));
+        x.store(a, heap, @offsetOf(Heap, "recent"));
+        x.offset(a, Asm.t0, @intCast(class * pages.granule));
+        x.store(a, heap, run + @offsetOf(pages.Pages.Run, "at"));
+        for ([_]u64{ @backingInt(kind), head[0], head[1] }, 0..) |word_, k| {
+            x.number(Asm.t1, @bitCast(word_));
+            x.store(Asm.t1, Asm.t0, @intCast(k * 8));
+        }
+        for (args, 0..) |slot, k| {
+            const key = if (slot & lower.ref_bit != 0) ref(slot & ~lower.ref_bit) else scalar(slot);
+            x.store(c.get(key), Asm.t0, @intCast(24 + k * 8));
+        }
+        const key = ref(c.code.ins[i].a);
+        const to = c.def(key);
+        x.move(to, Asm.t0);
+        c.put(key, to);
+        c.allocs.push(.{ .first = first, .pc = @intCast(i), .back = x.here(), .state = c.now });
+    }
+    fn reload(c: *Compiler, state: *const Known) void {
+        for (state.keys, Asm.pool) |pair, reg| {
+            const key = if (pair[0] != nothing) pair[0] else pair[1];
+            if (key != nothing) c.x.load(reg, base(key), key / 2 * 8);
+        }
+    }
     /// Branch on which of the ranges `reg` is in.
     fn choose(c: *Compiler, reg: u5, ranges: []const Range) void {
         if (ranges.len == 1) return c.branch(null, ranges[0].to);
@@ -393,7 +450,7 @@ fn traps(op: lower.Op) bool {
 }
 
 /// Make machine code for function `index`, which has been lowered.
-pub fn compile(m: *Machine, prog: *const verify.Program, code: *lower.Code, index: usize) void {
+pub fn compile(m: *Machine, prog: *const verify.Program, heap: *value.Heap, code: *lower.Code, index: usize) void {
     // What every offset below fits in.
     if (code.scalars > 4000 or code.refs > 4000 or code.ins.len > 50_000) return;
     var framed = arch == .x86_64;
@@ -416,6 +473,8 @@ pub fn compile(m: *Machine, prog: *const verify.Program, code: *lower.Code, inde
         c.fixes.deinit();
         c.ways.deinit();
         c.loads.deinit();
+        c.slows.deinit();
+        c.allocs.deinit();
         c.ranges.deinit();
     }
     @memset(c.labels, .{});
@@ -692,7 +751,24 @@ pub fn compile(m: *Machine, prog: *const verify.Program, code: *lower.Code, inde
                 c.reached = false;
             },
             .wait, .await, .fail, .@"resume" => c.leave(null, i, .go),
-            .div, .rem, .eqs, .record, .case, .empty, .putr, .list_new, .refine, .encode, .encode_json, .decode, .decode_json, .cancel, .native, .map_get, .map_set, .set_has, .set_add, .array_set, .array_push, .bytes_get, .list_get, .spawn => c.help(i),
+            .empty => if (ins.c < heap.nullary.len) {
+                // Every use shares one object, which is never collected.
+                c.constant(ref(ins.a), heap.variant(ins.c, &.{}, 0).int);
+            } else c.help(i),
+            .record, .list_new, .case => {
+                const args = code.args[ins.c + 1 ..][0..code.args[ins.c]];
+                if (!heap.pooled or args.len == 0 or 24 + args.len * 8 > pages.small_max) {
+                    c.help(i);
+                } else switch (ins.op) {
+                    .record => c.make(i, .array, .{ args.len, prog.tys[ins.b].mask }, args),
+                    .list_new => c.make(i, .array, .{ args.len, if (ins.b != 0) ~@as(u64, 0) else 0 }, args),
+                    else => {
+                        const tag = code.args[ins.c + 1 + args.len];
+                        c.make(i, .variant, .{ @as(u64, args.len) << 32 | tag, prog.tys[ins.b].cases[tag].mask }, args);
+                    },
+                }
+            },
+            .div, .rem, .eqs, .putr, .refine, .encode, .encode_json, .decode, .decode_json, .cancel, .native, .map_get, .map_set, .set_has, .set_add, .array_set, .array_push, .bytes_get, .list_get, .spawn => c.help(i),
         }
         // Its operands' `ext` has no code, and nothing branches to it.
         switch (ins.op) {
@@ -706,10 +782,16 @@ pub fn compile(m: *Machine, prog: *const verify.Program, code: *lower.Code, inde
 
     for (c.loads.slice()) |entry| {
         c.entries[entry.pc] = @intCast(x.here());
-        for (entry.state.keys, Asm.pool) |pair, reg| {
-            if (pair[0] != nothing) x.load(reg, Compiler.base(pair[0]), pair[0] / 2 * 8);
-        }
+        c.reload(&entry.state);
         x.patch(x.branch(null), c.starts[entry.pc]);
+    }
+    for (c.allocs.slice(), 0..) |alloc, k| {
+        const all = c.allocs.slice();
+        const end = if (k + 1 < all.len) all[k + 1].first else c.slows.len();
+        for (c.slows.slice()[alloc.first..end]) |at| x.patch(at, x.here());
+        c.help(alloc.pc);
+        c.reload(&alloc.state);
+        x.patch(x.branch(null), alloc.back);
     }
     for (c.fixes.slice()) |fix| x.patch(fix.at, c.starts[fix.to]);
     const start = m.used;
@@ -1191,3 +1273,11 @@ const Arm64 = struct {
         return exit;
     }
 };
+
+comptime {
+    // What `make` and the loads of an index's bound count on.
+    for (.{ value.Array, value.Variant }) |T| std.debug.assert(@sizeOf(T) == 24 and @offsetOf(T, "mask") == 16);
+    std.debug.assert(@offsetOf(value.Variant, "tag") == 8 and @offsetOf(value.Variant, "len") == 12);
+    std.debug.assert(@offsetOf(value.Array, "len") == 8 and @offsetOf(value.Blob, "len") == 8);
+    std.debug.assert(builtin.cpu.arch.endian() == .little or !supported);
+}

@@ -79,10 +79,14 @@ pub const Pages = struct {
     /// Overwrite free cells when a page is swept, to catch a use after free.
     poison: bool = false,
 
-    const Run = struct { at: usize = 0, end: usize = 0, page_end: usize = 0 };
+    pub const Run = struct { at: usize = 0, end: usize = 0, page_end: usize = 0 };
 
+    /// How many granules a cell for `size` bytes has.
+    pub inline fn classOf(size: usize) usize {
+        return (size + granule - 1) / granule;
+    }
     pub inline fn alloc(h: *Pages, size: usize) [*]align(granule) u8 {
-        const class = (size + granule - 1) / granule;
+        const class = classOf(size);
         const run = &h.runs[class];
         const at = run.at;
         if (at == run.end) return h.refill(class);

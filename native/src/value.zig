@@ -143,7 +143,7 @@ pub const Heap = struct {
     /// How a new object starts: unmarked, which is to say young, or while a
     /// collection marks, marked and queued for tracing, since what it holds may
     /// be on no stack by the time marking ends; once marking is done, marked.
-    color: enum { white, gray, black } = .white,
+    color: enum(u64) { white, gray, black } = .white,
     /// Bytes allocated since the last collection.
     recent: usize = 0,
     /// Where `recent` ends the running task's slice, and the turn with it.

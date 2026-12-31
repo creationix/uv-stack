@@ -1244,6 +1244,7 @@ pub const Runtime = struct {
                 .r_end = @intFromPtr(st.r.ptr + st.r.len),
                 .rt = rt,
                 .st = st,
+                .heap = &rt.heap,
             };
             const why = m.trampoline(&cx, st.s.ptr + frame.sbase, st.r.ptr + frame.rbase, fuel, @intFromPtr(m.memory.ptr) + native.base + at, m.table.ptr, @intFromBool(native.framed));
             switch (@as(jit.Status, @fromBackingInt(@intCast(why)))) {
@@ -1451,7 +1452,7 @@ pub const Runtime = struct {
         lower.lower(rt.prog, rt.codes, code);
         const m = rt.jit orelse return;
         const from = uv.uv_hrtime();
-        jit.compile(m, rt.prog, code, index);
+        jit.compile(m, rt.prog, &rt.heap, code, index);
         if (rt.gc_trace) std.debug.print("jit: {s} {d} instructions {s} {d} ns {d} bytes\n", .{ code.func.name, code.ins.len, if (code.native != null) "compiled" else "left", uv.uv_hrtime() - from, m.x.out.len() });
     }
     /// The register code of a function, made when it first runs.
