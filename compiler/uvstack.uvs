@@ -2834,11 +2834,14 @@ fn end_scope(g: Gen) -> Result<Unit, CompileError> {
 
 /// Give a value of this type a name in the scope, and return its slot.
 fn bind(g: Gen, name: String, ty: Int, mutable: Bool, pos: Pos) -> Result<Int, CompileError> {
-  if name == "_" { return Ok(new_slot(g, ty)) }
+  bind_to(g, new_slot(g, ty), name, ty, mutable, pos)
+}
+
+fn bind_to(g: Gen, slot: Int, name: String, ty: Int, mutable: Bool, pos: Pos) -> Result<Int, CompileError> {
+  if name == "_" { return Ok(slot) }
   if is_upper(name) { return Err(problem(pos, "binding names begin with a lowercase letter or underscore")) }
   let names = top_scope(g).names
   if names.get(name) != None { return Err(problem(pos, "\(name) is already defined in this scope")) }
-  let slot = new_slot(g, ty)
   names.set(name, Local(slot = slot, ty = ty, mutable = mutable))
   Ok(slot)
 }
@@ -3566,14 +3569,18 @@ fn gen_for(g: Gen, name: String, over: Expr, by: Option<Step>, body: Expr, pos: 
   op(g, if down { "IGT" } else { "ILT" }, Operand.Nothing, 2, bool_type())
   branch(g, "JFALSE", end)
   open_scope(g)
-  if !counts { load(g, items, ty) }
-  load(g, index, int_type())
-  if down {
-    push_int(g, 1)
-    op(g, "ISUB", Operand.Nothing, 2, int_type())
+  if counts && !down {
+    let _ = bind_to(g, index, name, element, false, pos)? // the body cannot assign to it
+  } else {
+    if !counts { load(g, items, ty) }
+    load(g, index, int_type())
+    if down {
+      push_int(g, 1)
+      op(g, "ISUB", Operand.Nothing, 2, int_type())
+    }
+    if !counts { op(g, "LIST_AT", Operand.Nothing, 2, element) } // in range: the index was just compared with the length
+    store(g, bind(g, name, element, false, pos)?)
   }
-  if !counts { op(g, "LIST_AT", Operand.Nothing, 2, element) } // in range: the index was just compared with the length
-  store(g, bind(g, name, element, false, pos)?)
   gen_body(g, body, end, next)?
   end_scope(g)?
   place(g, next)

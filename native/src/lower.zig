@@ -48,6 +48,11 @@ pub const Op = enum(u8) {
     jmp, // to a
     /// To a, which is at or before this; `b` is how much fuel the loop took.
     loop,
+    /// The end of a loop that counts: a += constant c, and back to the `ext`'s a, which is the test
+    /// that the loop begins with, unless that now fails; then to its c. Its b is the fuel. The test:
+    loop_lt, // a < b
+    loop_len, // a < the length of list b
+    loop_gt, // a > constant b
     jlt, // to c if a < b
     jle,
     jeq,
@@ -359,7 +364,28 @@ const Lowering = struct {
         if (target <= l.pc) l.goto(target);
     }
     fn goto(l: *Lowering, target: u32) void {
-        if (target > l.pc) l.emit(.{ .op = .jmp, .a = target }) else l.emit(.{ .op = .loop, .a = target, .b = l.pc + 1 - target });
+        if (target > l.pc) return l.emit(.{ .op = .jmp, .a = target });
+        const cost = l.pc + 1 - target;
+        if (!l.count(target, cost)) l.emit(.{ .op = .loop, .a = target, .b = cost });
+    }
+    /// End a loop that adds to a local last and tests it first with one instruction. Nothing else
+    /// leads here, so the ADD just emitted can become it.
+    fn count(l: *Lowering, head: u32, cost: u32) bool {
+        const n = l.out.len();
+        if (l.leader[l.pc] or l.starts[head] == n or n == 0) return false;
+        const add = &l.out.slice()[n - 1];
+        const @"test" = l.out.slice()[l.starts[head]];
+        if (add.op != .addi or add.a != add.b) return false;
+        const i = add.a;
+        const op: Op, const over: u32 = switch (@"test".op) {
+            .jle => if (@"test".b == i and @"test".a != i) .{ .loop_lt, @"test".a } else return false,
+            .jgelen => if (@"test".a == i) .{ .loop_len, @"test".b } else return false,
+            .jlei => if (@"test".a == i) .{ .loop_gt, @"test".b } else return false,
+            else => return false,
+        };
+        add.* = .{ .op = op, .a = i, .b = over, .c = add.c };
+        l.emit(.{ .op = .ext, .a = head, .b = cost, .c = @"test".c });
+        return true;
     }
     fn imm(o: Operand) ?u32 {
         if (o != .int) return null;
@@ -486,15 +512,15 @@ const Lowering = struct {
             if (ins.op == .set or (ins.op == .setr and l.live(pc + 1, ins.a))) l.part(ref, ins.a, sp.src, field);
             done += 1;
         };
-        const s0 = l.s.own(depth.s - @as(u32, @intCast(count(sp, false))));
+        const s0 = l.s.own(depth.s - @as(u32, @intCast(fieldsOf(sp, false))));
         for (left[0].slice(), 0..) |field, i| l.part(false, s0 + @as(u32, @intCast(i)), sp.src, field);
-        const r0 = l.r.own(depth.r - @as(u32, @intCast(count(sp, true))));
+        const r0 = l.r.own(depth.r - @as(u32, @intCast(fieldsOf(sp, true))));
         // The case may be in the first one's slot, so that comes last.
         for (left[1].slice(), 0..) |field, i| if (r0 + i != sp.src) l.part(true, r0 + @as(u32, @intCast(i)), sp.src, field);
         for (left[1].slice(), 0..) |field, i| if (r0 + i == sp.src) l.part(true, sp.src, sp.src, field);
         return done;
     }
-    fn count(sp: Spread, ref: bool) usize {
+    fn fieldsOf(sp: Spread, ref: bool) usize {
         var n: usize = 0;
         for (0..sp.fields) |i| if (value.refAt(sp.mask, i) == ref) {
             n += 1;
@@ -962,6 +988,10 @@ pub fn lower(p: *const verify.Program, c: *Code) void {
     }{ .out = laid, .starts = starts, .stubs = stubs };
     for (l.out.slice(), 0..) |*ins, i| switch (ins.op) {
         .loop => find.find(&ins.a),
+        .loop_lt, .loop_len, .loop_gt => {
+            find.find(&l.out.slice()[i + 1].a);
+            find.find(&l.out.slice()[i + 1].c);
+        },
         .jmp => {
             find.find(&ins.a);
             // To return there is to return here.

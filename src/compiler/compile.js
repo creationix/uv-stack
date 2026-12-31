@@ -478,12 +478,12 @@ export class FnGen {
   // ---- scopes and locals
 
   temp(ty) { this.locals.push(ty); return this.locals.length - 1; }
-  declare(name, ty, mut, node) {
-    if (name === '_') return this.temp(ty);
+  /** Bind `name` in the innermost scope, to a slot of its own unless it is given one. */
+  declare(name, ty, mut, node, slot = this.temp(ty)) {
+    if (name === '_') return slot;
     if (isUpper(name)) fail('binding names begin with a lowercase letter or underscore', node);
     const scope = this.scopes[this.scopes.length - 1];
     if (scope.has(name)) fail(`${name} is already defined in this scope`, node);
-    const slot = this.temp(ty);
     scope.set(name, { slot, ty, mut });
     return slot;
   }
@@ -918,14 +918,17 @@ export class FnGen {
     this.op([down ? 'IGT' : 'ILT'], -1);
     this.jfalse(end);
     this.scoped(() => {
-      if (!counts) this.op(['GET', over], 1, ty);
-      this.op(['GET', index], 1, Int);
-      if (down) {
-        this.op(['INT', 1n], 1);
-        this.op(['ISUB'], -1);
+      if (counts && !down) this.declare(n.name, item, false, n, index); // the body cannot assign to it
+      else {
+        if (!counts) this.op(['GET', over], 1, ty);
+        this.op(['GET', index], 1, Int);
+        if (down) {
+          this.op(['INT', 1n], 1);
+          this.op(['ISUB'], -1);
+        }
+        if (!counts) this.op(['LIST_AT'], -1, item); // in range: the index was just compared with the length
+        this.op(['SET', this.declare(n.name, item, false, n)], -1);
       }
-      if (!counts) this.op(['LIST_AT'], -1, item); // in range: the index was just compared with the length
-      this.op(['SET', this.declare(n.name, item, false, n)], -1);
       this.loops.push({ brk: end, cont: next, depth: this.st.length, scopes: this.cscopes.length });
       this.drop(this.expr(n.body));
       this.loops.pop();

@@ -943,6 +943,26 @@ pub const Runtime = struct {
                 ip = frame.code.ins.ptr + ip[0].a;
                 continue :sw ip[0].op;
             },
+            inline .loop_lt, .loop_len, .loop_gt => |op| {
+                const x = @addWithOverflow(s[ip[0].a].int, Ins.small(ip[0].c));
+                if (x[1] != 0) return rt.overflow();
+                s[ip[0].a].int = x[0];
+                const more = switch (op) {
+                    .loop_lt => x[0] < s[ip[0].b].int,
+                    .loop_len => x[0] < r[ip[0].b].array().len,
+                    else => x[0] > Ins.small(ip[0].b),
+                };
+                if (!more) {
+                    ip = frame.code.ins.ptr + ip[1].c;
+                    continue :sw ip[0].op;
+                }
+                const cost = ip[1].b;
+                const head = frame.code.ins.ptr + ip[1].a;
+                if (fuel.* <= cost) return st.leave(frame, head);
+                fuel.* -= cost;
+                ip = head + 1; // the test there has been done
+                continue :sw ip[0].op;
+            },
             .loop => {
                 const cost = ip[0].b;
                 ip = frame.code.ins.ptr + ip[0].a;
