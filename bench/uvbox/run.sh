@@ -9,10 +9,10 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cc -O2 -static -o "$dir/measure" "$here/measure.c"
 
-# 256 MB of text: this repository's specifications, over and over.
+# 64 MB of text: this repository's specifications, over and over.
 cat "$here"/../../docs/*.md > "$dir/once"
 while [ "$(wc -c < "$dir/once")" -lt 16777216 ]; do cat "$dir/once" "$dir/once" > "$dir/twice"; mv "$dir/twice" "$dir/once"; done
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do head -c 16777216 "$dir/once"; done > "$dir/text"
+for _ in 1 2 3 4; do head -c 16777216 "$dir/once"; done > "$dir/text"
 
 export LC_ALL=C # so that the system's wc reads bytes too
 cell() {
@@ -32,7 +32,7 @@ echo '| | UVBox | UVBox, interpreted | BusyBox | System |'
 echo '|---|---|---|---|---|'
 row '`true`: start and exit' 200 - true
 row '`echo hello`' 200 - echo hello
-row '`cat` a 256 MB file' 5 - cat "$dir/text"
+row '`cat` a 64 MB file' 5 - cat "$dir/text"
 row '`cat` standard input' 5 "$dir/text" cat
 row '`wc -c`' 5 "$dir/text" wc -c
 row '`wc -l`' 5 "$dir/text" wc -l

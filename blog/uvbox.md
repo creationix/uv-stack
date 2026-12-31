@@ -9,6 +9,8 @@ description: Fifteen Unix commands written in UVStack and packed into one static
 
 The result is a 985,545-byte executable for x86_64, of which the applets are about 14 KB of bytecode (`true` is 36 bytes, `tail` 2,118). It copies a gigabyte through a pipe, or over a socket in both directions, with a peak of about 6 MiB, the same as for 64 MiB. Anyone can build their own toolbox from a prebuilt runtime without a compiler, even [in a browser](/examples/uvbox/builder.html). Getting there took a dozen new host operations, two breaking changes, and three runtime bugs found along the way.
 
+*Since this was written, the applets have been rewritten in the language as it is now, and the runtime has grown. [UVBox's own page](/examples/uvbox/README.md) has today's sizes and times.*
+
 ## What worked
 
 ### Commands are event programs

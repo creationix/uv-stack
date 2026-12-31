@@ -86,7 +86,7 @@ Each of these is a general catalog operation, usable by any program, not code fo
 | `exit(status)` and `fn … -> Never` (a call that cannot return) | everything with an error path |
 | `io.stdin/stdout/stderr`: stream handles over terminals, pipes, sockets or regular files | cat, tee, wc, head, nc |
 | `file.reader()`, `file.writer()`: a File as a stream | cat, tee, wc, head |
-| `String.join`, `Int.parse`, `bytes.get/slice/find/rfind/count`, `list.slice`, `eprint`, `program_name` | argument parsing, path applets, line counting |
+| `String.join`, `Int.parse`, `bytes.slice/find/rfind/count`, `list.slice`, `eprint`, `program_name` | argument parsing, path applets, line counting |
 | `process.cwd` | pwd |
 | `process.spawn_inherit`, `process.signal_number` | timeout, watch |
 | `signal.watch` | timeout |
@@ -97,17 +97,28 @@ In 0.4 the compiler also gained one rule: `defer` inside a loop is an error, bec
 
 ## Measurements
 
-x86_64 Linux (Ubuntu, Ryzen), runtime built ReleaseSafe and stripped, against the system BusyBox 1.37 (static, 2.2 MB, x86_64):
+Static, stripped ReleaseSafe builds of the runtime with all fifteen applets:
 
-| | UVBox | BusyBox |
+| | x86_64 | aarch64 |
 |---|---|---|
-| Runtime, empty | 971,136 bytes (aarch64: 820,672) | |
-| 15-applet toolbox | 985,545 bytes (aarch64: 835,082) | 2,190,672 bytes (≈400 applets) |
-| Applet modules | `true` 36 B, `echo` 471 B, `cat` 883 B, `wc` 1,113 B, `nc` 1,514 B, `timeout` 1,619 B, `tail` 2,118 B | |
-| Start, run and exit (`true`) | 0.6 ms | 0.3 ms |
-| `cat` 1 GiB file to /dev/null | 0.52 s, 5.7 MiB peak RSS | 0.02 s (sendfile), 1.3 MiB |
-| `cat` 1 GiB through a pipe | 0.33 s, 5.8 MiB | 0.05 s, 1.3 MiB |
-| `wc -c` 1 GiB | 0.47 s, 5.9 MiB | 5.6 s, 1.3 MiB |
-| `nc` 1 GiB over loopback | client 6.0 MiB, server 6.3 MiB | |
+| Runtime alone | 1,149,824 bytes | 995,776 bytes |
+| Toolbox | 1,164,337 bytes | 1,010,290 bytes |
 
-Peak memory does not grow with the input (64 MiB and 1 GiB copies peak at the same 6 MiB): every applet keeps at most one chunk in flight per direction. The runtime at rest takes 1.3 MiB (`true`); most of the rest while streaming is spent chunks waiting for the collector, and with a collection at every allocation `cat` peaks at 1.5 MiB. The aarch64 runtime passes the same suite, and the sandbox image's examples, under qemu-user on x86_64; it has not yet been timed on arm64 hardware. The test suite runs every applet packed and unpacked and compares their bytes and statuses, and also runs under the collector's stress mode.
+The applets themselves are small: `true` 38 bytes, `echo` 416, `cat` 877, `nc` 1,412, `timeout` 1,571, `wc` 1,704 and `tail` 2,149. BusyBox 1.37, static for x86_64 and with about 400 applets, is 2,190,672 bytes.
+
+[`bench/uvbox/run.sh`](https://github.com/creationix/uv-stack/blob/main/bench/uvbox/run.sh) times UVBox, with machine code and without, against BusyBox and Ubuntu's own tools. The input is 64 MB of text, and each figure is the median time and the peak memory:
+
+| | UVBox | UVBox, interpreted | BusyBox | System |
+|---|---|---|---|---|
+| `true`: start and exit | 1.6 ms, 1.2 MB | 2.0 ms, 1.2 MB | 1.1 ms, 1.3 MB | 1.6 ms, 1.5 MB |
+| `echo hello` | 4.4 ms, 1.4 MB | 4.0 ms, 1.4 MB | 1.3 ms, 1.1 MB | 5.0 ms, 7.7 MB |
+| `cat` a file | 521 ms, 14.3 MB | 341 ms, 14.5 MB | 8 ms, 1.3 MB | 10 ms, 7.5 MB |
+| `wc -c` | 215 ms, 14.5 MB | 164 ms, 14.4 MB | 328 ms, 1.3 MB | 10 ms, 7.7 MB |
+| `wc -l` | 318 ms, 14.5 MB | 324 ms, 14.4 MB | 303 ms, 1.3 MB | 30 ms, 7.7 MB |
+| `wc -w` | 570 ms, 14.3 MB | 1,924 ms, 14.3 MB | 432 ms, 1.3 MB | 444 ms, 7.7 MB |
+| `tail -n 10` | 525 ms, 15.3 MB | 438 ms, 15.3 MB | 5 ms, 1.3 MB | 6 ms, 8.1 MB |
+| `head -n 100000` | 130 ms, 13.4 MB | 103 ms, 13.2 MB | 64 ms, 1.3 MB | 11 ms, 7.9 MB |
+
+The machine, a Ryzen AI 9 HX 370, was busy with other work, with more programs ready to run than it has threads. That costs UVBox more than the others, because it hands each read and write of a file to a libuv worker thread and waits for it, so read small differences between its two columns as none: in shuffled pairs, `cat` and `wc -c` took the same processor time with machine code as without. `wc -w` is the applet that looks at each byte in UVStack code, and there machine code is more than three times as fast.
+
+Peak memory does not grow with the input. `cat` peaks at 14 MB for 64 MB and for 1 GB, because every applet keeps at most one chunk in flight per direction. Most of that is spent chunks waiting for the collector, which starts once 4 MB of them have piled up; collecting all the time, `cat` peaks at 3.4 MB. The test suite runs every applet packed and unpacked and compares their bytes and statuses, with machine code and without, and under the collector's stress modes.

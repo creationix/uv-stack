@@ -126,7 +126,7 @@ the table above:
   around a wait that sits inside a larger expression; a wait as a statement produces no extra code.
   A parked task is then its locals and a resume point per frame. In this VM that bought nothing
   measurable once the stacks were split. It is a guarantee for other implementations (heap frames,
-  state machines, a JIT) more than a simplification here.
+  state machines) more than a simplification here.
 * **`AWAIT import V(target)`.** `let r = op(...)` followed by a wait on every kind of `r`, with `r`
   unused elsewhere, is one instruction with a target per event kind. The request never becomes a value:
   no local, no `SET`/`GET`, no wait table. Semantics are exactly those of `UV` plus `WAIT_EVENT`. The

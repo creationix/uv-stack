@@ -1,0 +1,20 @@
+// Small values that live briefly: build a tree of enum cases, then add it up.
+enum Tree { Leaf(Int); Fork(Tree, Tree) }
+
+fn grow(depth: Int, seed: Int) -> Tree {
+  if depth == 0 { return Leaf(seed) }
+  Fork(grow(depth - 1, seed * 2), grow(depth - 1, seed * 2 + 1))
+}
+
+fn sum(tree: Tree) -> Int {
+  match tree {
+    Leaf(n) => n
+    Fork(a, b) => sum(a) + sum(b)
+  }
+}
+
+task main() -> Unit {
+  let mut total = 0
+  for i in 400 { total = total + sum(grow(12, i)) }
+  print("sum \(total)")
+}
