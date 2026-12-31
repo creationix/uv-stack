@@ -8,7 +8,7 @@
 const std = @import("std");
 const util = @import("util.zig");
 
-pub const Kind = enum { unit, boolean, byte, int, string, bytes, record, enumeration, newtype, handle, option, result, list, map, set, task, source, tuple, variable };
+pub const Kind = enum { unit, boolean, byte, int, string, bytes, record, enumeration, newtype, handle, option, result, list, array, map, set, task, source, tuple, variable };
 
 pub const Case = struct {
     name: []const u8,
@@ -100,7 +100,7 @@ pub const Ty = struct {
 /// The most bytes of a type that a message spells out.
 const shown = 200;
 
-const generics = .{ .{ "Option", Kind.option }, .{ "Result", Kind.result }, .{ "List", Kind.list }, .{ "Map", Kind.map }, .{ "Set", Kind.set }, .{ "Task", Kind.task }, .{ "Source", Kind.source } };
+const generics = .{ .{ "Option", Kind.option }, .{ "Result", Kind.result }, .{ "List", Kind.list }, .{ "Array", Kind.array }, .{ "Map", Kind.map }, .{ "Set", Kind.set }, .{ "Task", Kind.task }, .{ "Source", Kind.source } };
 fn genericName(kind: Kind) ?[]const u8 {
     inline for (generics) |row| if (kind == row[1]) return row[0];
     return null;
@@ -257,7 +257,7 @@ pub fn hasRef(ty: *const Ty) bool {
 /// Does this type, as far as its parts say so far, hold a reference?
 fn holdsRef(ty: *const Ty) bool {
     switch (ty.kind) {
-        .map, .set, .task, .source, .handle => return true,
+        .array, .map, .set, .task, .source, .handle => return true,
         else => {},
     }
     if (ty.a) |a| if (a.holds_ref) return true;
@@ -464,7 +464,7 @@ pub const Store = struct {
         if (pat == ty) return true;
         if (pat.kind != ty.kind) return false;
         switch (pat.kind) {
-            .option, .list, .set, .task, .source => return unify(pat.a.?, ty.a.?, binds),
+            .option, .list, .array, .set, .task, .source => return unify(pat.a.?, ty.a.?, binds),
             .result, .map => return unify(pat.a.?, ty.a.?, binds) and unify(pat.b.?, ty.b.?, binds),
             .tuple => {
                 if (pat.items.len != ty.items.len) return false;

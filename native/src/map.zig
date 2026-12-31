@@ -1,8 +1,8 @@
-//! Maps and sets: insertion ordered, over one block of storage that the
+//! Maps, sets and arrays: insertion ordered, over one block of storage that the
 //! collector owns like any other object. Growing makes a new block.
 //!
 //! A map whose keys are the Ints 0, 1, 2 and so on, first set in that order,
-//! is how a program builds a list, and its block is only the values. Any
+//! has a block of only the values, and an array is always such a map. Any
 //! other key turns that into entries. Up to 8 entries are searched in order,
 //! and more have an index after them in the block: the place of an entry, plus
 //! one, at or after where its hash says. A removed entry stays, dead, until
@@ -41,6 +41,33 @@ pub const Map = extern struct {
     };
     pub fn iterator(m: *const Map) Iterator {
         return .{ .m = m };
+    }
+
+    /// The values of a map whose keys are their places, as an array's always are.
+    pub fn items(m: *const Map) ?[]Value {
+        const s = m.store orelse return &.{};
+        return if (s.listed) s.values()[0..s.used] else null;
+    }
+    /// Give an empty array these values.
+    pub fn fill(m: *Map, h: *Heap, from: []const Value) void {
+        if (from.len == 0) return;
+        const s = Store.create(h, m, std.math.cast(u32, from.len) orelse util.oom(), true);
+        @memcpy(s.values()[0..from.len], from);
+        s.used = s.cap;
+        m.len = s.cap;
+        m.keep(h, s);
+    }
+    /// Add to the end of an array.
+    pub inline fn push(m: *Map, h: *Heap, v: Value) void {
+        m.put(h, Int, .{}, .{ .int = m.len }, v);
+    }
+    /// Take the last value off an array.
+    pub fn pop(m: *Map) ?Value {
+        const s = m.store orelse return null;
+        if (s.used == 0) return null;
+        s.used -= 1;
+        m.len -= 1;
+        return s.values()[s.used];
     }
 
     pub fn find(m: *const Map, comptime K: type, by: K, k: Value) ?Value {

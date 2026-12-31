@@ -188,7 +188,9 @@ class Parser {
       this.i++;
       return { k: 'assign', name, value: this.expr(), pos };
     }
-    return this.expr();
+    const e = this.expr();
+    if (e.k === 'index' && this.eat('=')) return { k: 'put', target: e, value: this.expr(), pos: e.pos };
+    return e;
   }
 
   // ------------------------------------------------------------- expressions
@@ -237,6 +239,12 @@ class Parser {
           return { name: null, value: this.expr() };
         });
         e = { k: 'call', callee: e, args, pos };
+      } else if (this.eat('[')) { // on the same line: a newline is a token of its own
+        this.nl();
+        const at = this.expr();
+        this.nl();
+        this.expect(']');
+        e = { k: 'index', obj: e, at, pos };
       } else if (this.eat('?')) e = { k: 'try', value: e, pos };
       else return e;
     }

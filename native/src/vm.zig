@@ -1260,6 +1260,45 @@ pub const Runtime = struct {
                 ip += 1;
                 continue :sw ip[0].op;
             },
+            .array_at => {
+                const items = r[ip[0].b].map().items().?;
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                s[ip[0].a] = items[i];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .array_atr => {
+                const items = r[ip[0].b].map().items().?;
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
+                r[ip[0].a] = items[i];
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .array_set => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                const m = r[ip[0].a].map();
+                const at = s[ip[0].b];
+                if (@as(u64, @bitCast(at.int)) >= m.len) return rt.outOfRange(at.int, m.len);
+                m.put(heap, map.Int, .{}, at, if (how.ref) r[ip[0].c] else s[ip[0].c]);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .array_push => {
+                const how: lower.Keyed = @bitCast(ip[0].d);
+                r[ip[0].a].map().push(heap, if (how.ref) r[ip[0].b] else s[ip[0].b]);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
+            .bytes_at => {
+                const data = r[ip[0].b].blob();
+                const i: u64 = @bitCast(s[ip[0].c].int);
+                if (i >= data.len) return rt.outOfRange(@bitCast(i), data.len);
+                s[ip[0].a] = Value.of(data[i]);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
             .bytes_get => {
                 const data = r[ip[0].b].blob();
                 const i: u64 = @bitCast(s[ip[0].c].int);
@@ -1300,9 +1339,9 @@ pub const Runtime = struct {
         @branchHint(.cold);
         return rt.trap("Overflow", "integer overflow", .{});
     }
-    fn outOfRange(rt: *Runtime, index: i64, len: usize) Trap {
+    pub fn outOfRange(rt: *Runtime, index: i64, len: usize) Trap {
         @branchHint(.cold);
-        return rt.trap("IndexOutOfRange", "list index {d} is out of range for length {d}", .{ index, len });
+        return rt.trap("IndexOutOfRange", "index {d} is out of range for length {d}", .{ index, len });
     }
     inline fn find(how: lower.Keyed, m: Value, s: [*]const Value, r: [*]const Value, k: u32) ?Value {
         return if (how.string) m.map().find(map.Bytes, .{}, r[k]) else m.map().find(map.Int, .{}, s[k]);

@@ -50,7 +50,7 @@ test('malformed binaries are rejected', () => {
   for (const b of bad) assert.throws(() => checkBytes(b), LoadError);
   for (const b of bad) assert.throws(() => decodeModule(b), FormatError); // the disassembler's reader agrees
   // a reserved type tag
-  const withType = Uint8Array.from([...MINIMAL.slice(0, 14), 0x02, 0x02, 0x01, 0x1c, ...MINIMAL.slice(17)]);
+  const withType = Uint8Array.from([...MINIMAL.slice(0, 14), 0x02, 0x02, 0x01, 0x1d, ...MINIMAL.slice(17)]);
   assert.throws(() => decodeModule(withType), /reserved type tag/);
   assert.throws(() => checkBytes(withType), LoadError);
 });

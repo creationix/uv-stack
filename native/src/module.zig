@@ -125,6 +125,7 @@ pub const tag = struct {
     pub const task = 0x19;
     pub const source = 0x1a;
     pub const tuple = 0x1b;
+    pub const array = 0x1c;
 };
 
 pub const FieldDef = struct { name: []const u8, type: u32 };
@@ -312,7 +313,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
             },
             tag.handle => t.key = try strs.get(rt, false),
             tag.tuple => t.args = try rt.vecU(),
-            tag.option, tag.list, tag.set, tag.task, tag.source => t.args = util.dupe(u32, &.{try rt.uint()}),
+            tag.option, tag.list, tag.array, tag.set, tag.task, tag.source => t.args = util.dupe(u32, &.{try rt.uint()}),
             tag.result, tag.map => {
                 const a = try rt.uint();
                 t.args = util.dupe(u32, &.{ a, try rt.uint() });

@@ -139,6 +139,31 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         },
 
         .map_new => return heap.map(imp.binds.get('K').isRef(), imp.binds.get('V').isRef()),
+        .array_new => return heap.map(false, imp.binds.get('T').isRef()),
+        .array_from_list => {
+            const made = heap.map(false, imp.binds.get('T').isRef());
+            made.map().fill(heap, a[0].array());
+            return made;
+        },
+        .array_push => {
+            a[0].map().push(heap, a[1]);
+            return .unit;
+        },
+        .array_pop => return if (a[0].map().pop()) |v| heap.some(v, imp.binds.get('T').isRef()) else heap.none(),
+        .array_get => return if (a[0].map().find(map.Int, .{}, a[1])) |v| heap.some(v, imp.binds.get('T').isRef()) else heap.none(),
+        .array_len => return int(a[0].map().len),
+        .index_array => return a[0].map().find(map.Int, .{}, a[1]) orelse rt.outOfRange(a[1].int, a[0].map().len),
+        .index_bytes => {
+            const b = a[0].blob();
+            if (a[1].int < 0 or a[1].int >= b.len) return rt.outOfRange(a[1].int, b.len);
+            return Value.of(b[@intCast(a[1].int)]);
+        },
+        .index_set => {
+            const m = a[0].map();
+            if (a[1].int < 0 or a[1].int >= m.len) return rt.outOfRange(a[1].int, m.len);
+            m.put(heap, map.Int, .{}, a[1], a[2]);
+            return .unit;
+        },
         .set_new => return heap.map(imp.binds.get('T').isRef(), false),
         .map_get => {
             const v = find(a[0].map(), imp.binds.get('K'), a[1]) orelse return heap.none();
@@ -167,9 +192,13 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .set_is_empty => return boolean(a[0].map().len == 0),
         // Snapshots in the order the keys were first set; a key removed and
         // set again goes to the end.
-        .set_values, .map_keys, .map_values => {
+        .set_values, .map_keys, .map_values, .array_to_list => {
             const m = a[0].map();
             const list = heap.newArray(m.len, types.listMask(imp.result.a.?));
+            if (imp.op == .map_values or imp.op == .array_to_list) if (m.items()) |items| {
+                @memcpy(list.items(), items);
+                return .{ .obj = &list.obj };
+            };
             var it = m.iterator();
             for (list.items()) |*slot| {
                 const e = it.next().?;

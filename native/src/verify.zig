@@ -404,6 +404,7 @@ const TypeResolver = struct {
                     tag.option => .option,
                     tag.result => .result,
                     tag.list => .list,
+                    tag.array => .array,
                     tag.map => .map,
                     tag.set => .set,
                     tag.task => .task,

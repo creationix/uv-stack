@@ -17,8 +17,8 @@ const BUILTIN_FNS = { __proto__: null, print: 'core.print', log: 'core.log', arg
 const HANDLE_FAMILY = { 'uv.TcpStream': 'stream', 'uv.ReadStream': 'stream', 'uv.WriteStream': 'stream', 'uv.UdpSocket': 'udp', 'uv.Timer': 'timer', 'uv.Child': 'process', 'uv.File': 'fs', 'uv.Signal': 'signal' };
 /** Imports whose handle is a view of one that already has an owner. */
 const BORROWS = new Set(['io.stdin', 'io.stdout', 'io.stderr', 'fs.reader', 'fs.writer']);
-const VALUE_METHODS = { String: 'core.string', Bytes: 'core.bytes', Byte: 'core.byte', Int: 'core.int', List: 'core.list', Map: 'core.map', Set: 'core.set' };
-const TAG_OF = { Option: TAG.OPTION, Result: TAG.RESULT, List: TAG.LIST, Map: TAG.MAP, Set: TAG.SET, Task: TAG.TASK, Source: TAG.SOURCE };
+const VALUE_METHODS = { String: 'core.string', Bytes: 'core.bytes', Byte: 'core.byte', Int: 'core.int', List: 'core.list', Array: 'core.array', Map: 'core.map', Set: 'core.set' };
+const TAG_OF = { Option: TAG.OPTION, Result: TAG.RESULT, List: TAG.LIST, Array: TAG.ARRAY, Map: TAG.MAP, Set: TAG.SET, Task: TAG.TASK, Source: TAG.SOURCE };
 const PURE_PUSH = new Set(['UNIT', 'BOOL', 'BYTE', 'INT', 'STRING', 'BYTES', 'GET', 'DUP', 'GETR', 'DUPR']);
 /** Scalars live on the scalar stack; every other value is a reference. */
 const isRef = (ty) => !(ty === Unit || ty === Bool || ty === Byte || ty === Int);
@@ -653,7 +653,7 @@ export class FnGen {
           // An owned handle: not a view of another, and not reassigned later.
           const last = this.lastImport;
           const view = n.value.k === 'call' && last?.at === this.code.length && BORROWS.has(last.key);
-          const owned = ty.k === 'opaque' && !n.mut && n.binding !== '_' && n.value.k !== 'name' && !view;
+          const owned = ty.k === 'opaque' && !n.mut && n.binding !== '_' && n.value.k !== 'name' && n.value.k !== 'index' && !view;
           this.op(['SET', this.declare(n.binding, ty, n.mut, n)], -1);
           if (owned) this.lookup(n.binding).owned = { node: n, uses: 0, receiver: 0, closed: false };
         }
@@ -664,6 +664,13 @@ export class FnGen {
         if (!v.mut) fail(`${n.name} is not declared with \`let mut\``, n);
         this.must(this.expr(n.value, v.ty), v.ty, n.value);
         this.op(['SET', v.slot], -1);
+        break;
+      }
+      case 'put': {
+        const { ty, item } = this.indexed(n.target);
+        if (ty.k !== 'Array') fail(`only the items of an Array can be replaced, not those of ${T.show(ty)}`, n);
+        this.must(this.value(n.value, item), item, n.value);
+        this.drop(this.native('core.index.set', [ty, Int, item], Unit));
         break;
       }
       case 'defer': {
@@ -727,6 +734,7 @@ export class FnGen {
         if (n.items.length === 0 && exp?.k !== 'List') fail('an empty list needs a type annotation', n);
         return this.importCall('core.list.new', n.items, exp, n);
       }
+      case 'index': return this.index(n);
       case 'unary': {
         if (n.op === '!') { this.must(this.expr(n.value, Bool), Bool, n.value); this.op(['NOT'], 0); return Bool; }
         if (n.value.k === 'int') return this.intLit(-n.value.v, exp, n);
@@ -891,25 +899,51 @@ export class FnGen {
     return Unit;
   }
 
+  /** Push what `n` indexes and where. Returns its type, and its items'. */
+  indexed(n) {
+    this.impure(n, 'indexing');
+    const ty = this.value(n.obj);
+    const item = ty === Bytes ? Byte : ty.k === 'List' || ty.k === 'Array' ? ty.a : fail(`${T.show(ty)} cannot be indexed${ty.k === 'Map' ? '; use get, since a key may be missing' : ''}`, n);
+    this.must(this.value(n.at, Int), Int, n.at, 'index');
+    return { ty, item };
+  }
+
+  /** `xs[i]`, which traps when there is no item i. */
+  index(n) {
+    const { ty, item } = this.indexed(n);
+    this.itemAt(ty, item);
+    return item;
+  }
+  itemAt(ty, item) {
+    if (ty.k === 'List') this.op(['LIST_AT'], -1, item);
+    else this.native(ty === Bytes ? 'core.index.bytes' : 'core.index.array', [ty, Int], item);
+  }
+
   /**
-   * `for x in xs` visits a list, and `for x in n` counts from 0 up to n, which it
+   * `for x in xs` visits a list or an array, and `for x in n` counts from 0 up to n, which it
    * leaves out. `by` says how far to move each time: less than 0 starts at the
    * last item or number. Counting down, the index is one more than the position,
-   * so the loop goes on while it is over 0.
+   * so the loop goes on while it is over 0. An array's length is read once: what
+   * the loop adds is not visited, and an item that is gone by its turn traps.
    */
   forLoop(n) {
     const ty = this.value(n.iter), counts = ty === Int, by = n.by?.v ?? 1n, down = by < 0n;
     if (counts) this.impure(n.iter, 'counting');
-    else if (ty.k !== 'List') fail(`for needs a List or an Int, found ${T.show(ty)}`, n.iter);
+    else if (ty.k !== 'List' && ty.k !== 'Array') fail(`for needs a List, an Array or an Int, found ${T.show(ty)}`, n.iter);
     if (by === 0n) fail('a step of 0 would never end', n.by);
     if (by < INT_MIN || by > INT_MAX) fail(`${by} does not fit in an Int`, n.by);
-    const over = this.temp(ty), index = this.temp(Int), item = counts ? Int : ty.a;
+    const over = this.temp(ty), index = this.temp(Int), size = ty.k === 'Array' ? this.temp(Int) : over, item = counts ? Int : ty.a;
     const head = this.label(true), next = this.label(), end = this.label();
     const length = () => {
-      this.op(['GET', over], 1, ty);
-      if (!counts) this.op(['LIST_LEN'], 0);
+      this.op(['GET', size], 1, size === over ? ty : Int);
+      if (ty.k === 'List') this.op(['LIST_LEN'], 0);
     };
     this.op(['SET', over], -1);
+    if (size !== over) {
+      this.op(['GET', over], 1, ty);
+      this.native('core.array.len', [ty], Int);
+      this.op(['SET', size], -1);
+    }
     if (down) length(); else this.op(['INT', 0n], 1);
     this.op(['SET', index], -1);
     this.place(head);
@@ -926,7 +960,7 @@ export class FnGen {
           this.op(['INT', 1n], 1);
           this.op(['ISUB'], -1);
         }
-        if (!counts) this.op(['LIST_AT'], -1, item); // in range: the index was just compared with the length
+        if (!counts) this.itemAt(ty, item); // a list's is in range: the index was just compared with the length
         this.op(['SET', this.declare(n.name, item, false, n)], -1);
       }
       this.loops.push({ brk: end, cont: next, depth: this.st.length, scopes: this.cscopes.length });
@@ -1238,6 +1272,10 @@ export class FnGen {
     if (callee.k !== 'member') fail('this expression cannot be called', n);
     const { obj, name } = callee;
     if (obj.k === 'name' && !this.lookup(obj.name)) {
+      if (obj.name === 'Array' && !obj.targs && name === 'from_list') { // the list says what is in it
+        noDefer('a type operation');
+        return this.importCall('core.array.from_list', n.args, exp, n);
+      }
       const ty = this.c.typeOfName(obj);
       if (ty) { noDefer('a type operation'); return this.staticCall(ty, name, n, exp); }
       const ns = NAMESPACES[obj.name] ?? (this.c.catalog.some((e) => e.key === `${obj.name}.${name}`) ? obj.name : fail(`unknown name ${obj.name}`, obj));
@@ -1268,7 +1306,8 @@ export class FnGen {
   staticCall(ty, name, n, exp) {
     const one = (want) => { if (n.args.length !== 1) fail(`${name} takes one argument`, n); this.must(this.value(n.args[0].value, want), want, n.args[0].value, 'argument'); };
     if (T.casesOf(ty)?.some((c) => c.name === name)) return this.construct(name, ty, n.args, exp, n);
-    if (name === 'new' && (ty.k === 'Map' || ty.k === 'Set')) return this.importCall(`core.${ty.k.toLowerCase()}.new`, n.args, ty, n);
+    if (name === 'from_list' && ty.k === 'Array') return this.importCall('core.array.from_list', n.args, ty, n);
+    if (name === 'new' && (ty.k === 'Map' || ty.k === 'Set' || ty.k === 'Array')) return this.importCall(`core.${ty.k.toLowerCase()}.new`, n.args, ty, n);
     if (name === 'decode' || name === 'decode_json') {
       this.impure(n, 'decoding');
       if (!T.isWire(ty)) fail(`${T.show(ty)} has no wire schema`, n);

@@ -110,6 +110,11 @@ pub const Op = enum(u8) {
     map_set, // a[b] = c
     set_has, // a = whether b has c
     set_add, // a, b
+    array_at, // a = b[c]
+    array_atr,
+    array_set, // a[b] = c
+    array_push, // a, b
+    bytes_at, // a = b[c]
     bytes_get,
     bytes_get_to,
     list_get,
@@ -688,9 +693,37 @@ const Lowering = struct {
                 const x = l.pop(true);
                 return l.test_(b, .jempty, .jfull, x, 0);
             },
-            .map_len => {
+            .map_len, .array_len => {
                 const x = l.pop(true);
                 return l.result(false, .{ .op = .map_len, .b = x });
+            },
+            .index_array => {
+                const ref = imp.binds.get('T').isRef();
+                const i = l.pop(false);
+                const x = l.pop(true);
+                return l.result(ref, .{ .op = if (ref) .array_atr else .array_at, .b = x, .c = i });
+            },
+            .index_bytes => {
+                const i = l.pop(false);
+                const x = l.pop(true);
+                return l.result(false, .{ .op = .bytes_at, .b = x, .c = i });
+            },
+            .index_set, .array_push => {
+                const ref = imp.binds.get('T').isRef();
+                const v = l.pop(ref);
+                const how: u8 = @bitCast(Keyed{ .string = false, .ref = ref });
+                if (imp.op == .index_set) {
+                    const i = l.pop(false);
+                    l.emit(.{ .op = .array_set, .a = l.pop(true), .b = i, .c = v, .d = how });
+                } else l.emit(.{ .op = .array_push, .a = l.pop(true), .b = v, .d = how });
+                return l.push(false, .{ .int = 0 });
+            },
+            // An array is a map whose keys are its places.
+            .array_get => {
+                const ref = imp.binds.get('T').isRef();
+                const i = l.pop(false);
+                const x = l.pop(true);
+                return l.find(.map_get, .map_get_to, ref, .{ .op = .ext, .b = x, .c = i, .d = @bitCast(Keyed{ .string = false, .ref = ref }) });
             },
             .bytes_get => {
                 const i = l.pop(false);
@@ -886,7 +919,7 @@ const Lowering = struct {
                     const i = l.pop(false);
                     l.settleAll();
                     if (next.a > l.pc) {
-                        l.emit(.{ .op = .jgelen, .a = i, .b = x, .c = next.a });
+                        l.emit(.{ .op = .jgelen, .a = i, .b = x, .c = l.base + next.a });
                         return true;
                     }
                     const slot = l.s.own(l.s.depth + 1);

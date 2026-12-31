@@ -1038,8 +1038,8 @@ task main() -> Unit {
 }`);
   assert.deepEqual(out, ['0', '1', '2', 'asked 1', 'n 33, sum 3', '0 false', '2 false', '3 true', 'stopped at 2']);
   const error = (source, message) => assert.throws(() => compile(source), (e) => e.message.includes(message));
-  error('task main() -> Unit { for x in true {} }', 'for needs a List or an Int, found Bool');
-  error('fn f(b: Byte) -> Unit { for x in b {} }\ntask main() -> Unit {}', 'for needs a List or an Int, found Byte');
+  error('task main() -> Unit { for x in true {} }', 'for needs a List, an Array or an Int, found Bool');
+  error('fn f(b: Byte) -> Unit { for x in b {} }\ntask main() -> Unit {}', 'for needs a List, an Array or an Int, found Byte');
   // A predicate must end, and a count can be as good as endless.
   error('fn ok(s: String) -> Bool { for x in 3 {}; true }\nnewtype N(String) where ok\ntask main() -> Unit {}', 'counting is not allowed in validator code');
 });
@@ -1077,6 +1077,129 @@ task main() -> Unit {
     'up 0', 'up 4611686018427387904', 'down 9223372036854775806']);
   assert.throws(() => compile('task main() -> Unit { for x in 3 by 0 {} }'), /a step of 0 would never end/);
   assert.throws(() => compile('task main() -> Unit { let n = 2; for x in 3 by n {} }'), /expected a whole number to step by but found "n"/);
+});
+
+test('an array grows, shrinks and is shared', async () => {
+  const out = await runSource(`
+record Tree { name: String; kids: Array<Tree> }
+fn show(xs: Array<Int>) -> Unit {
+  let words = Array<String>.new()
+  for x in xs { words.push("\\(x)") }
+  print("\\(xs.len()): \\(String.join(words.to_list(), " "))")
+}
+fn add(xs: Array<Int>, x: Int) -> Unit { xs.push(x) }
+fn size(t: Tree) -> Int {
+  let mut n = 1
+  for kid in t.kids { n = n + size(kid) }
+  n
+}
+task main() -> Unit {
+  let xs = Array<Int>.new()
+  show(xs)
+  for x in 5 { add(xs, x * x) }
+  let same = xs
+  same[1] = -1
+  xs[xs.len() - 1] = xs[2] + xs[3]
+  show(xs)
+  print("\\(xs == same) \\(xs == Array.from_list(xs.to_list())) \\(xs.get(1) == Some(-1)) \\(xs.get(5) == None) \\(xs.get(-1) == None)")
+  let was = xs.to_list()
+  loop { match xs.pop() { Some(x) => print("popped \\(x)"); None => break } }
+  print("\\(xs.len()) \\(was.len()) \\(xs.pop() == None)")
+  xs.push(7)
+  show(xs)
+  for w in Array.from_list(["a", "b", "c", "d", "e"]) by -2 { print(w) }
+  for x in Array.from_list([1, 2, 3]) by 2 { print("\\(x)") }
+  let empty: Array<String> = Array.from_list([])
+  for w in empty { print(w) }
+  for w in empty by -1 { print(w) }
+  let bytes = Array<Byte>.from_list([104, 105])
+  bytes[1] = 111
+  bytes.push(33)
+  print(match String.from_utf8(Bytes.from_list(bytes.to_list())) { Some(s) => s; None => "?" })
+  // What the loop adds is not visited.
+  let growing = Array.from_list([1, 2])
+  for x in growing { growing.push(x) }
+  show(growing)
+  let nested = Array<Array<String>>.new()
+  for i in 3 { nested.push(Array<String>.new()); nested[i].push("n\\(i)") }
+  nested[2][0] = nested[0][0]
+  print("\\(nested[1][0]) \\(nested[2][0])")
+  let root = Tree(name = "root", kids = Array<Tree>.new())
+  for i in 3 { root.kids.push(Tree(name = "\\(i)", kids = Array<Tree>.new())) }
+  root.kids[1].kids.push(Tree(name = "leaf", kids = Array<Tree>.new()))
+  print("\\(size(root)) \\(root.kids[1].kids[0].name)")
+}`);
+  assert.deepEqual(out, ['0: ', '5: 0 -1 4 9 13', 'true false true true true', 'popped 13', 'popped 9', 'popped 4', 'popped -1', 'popped 0',
+    '0 5 true', '1: 7', 'e', 'c', 'a', '1', '3', 'ho!', '4: 1 2 1 2', 'n1 n0', '5 leaf']);
+});
+
+test('an index reads an item, and stops the program when there is none', async () => {
+  assert.deepEqual(await runSource(`
+record P { xs: List<Int> }
+fn list() -> List<String> { ["a", "b"] }
+task main() -> Unit {
+  let p = P(xs = [10, 20, 30])
+  let az = b"az"
+  print("\\(p.xs[0] + p.xs[2]) \\(list()[1]) \\(az[1]) \\([[1], [2, 3]][1][0])")
+  let i = 1
+  let last = p.xs[
+    i + 1
+  ]
+  print("\\(last)")
+  // On a line of its own, a bracket starts a list.
+  let all = p.xs
+  [i]
+  print("\\(all.len())")
+}`), ['40 b 122 2', '30', '3']);
+  const body = (code) => runSource(`fn at(n: Int) -> Int { n }\ntask main() -> Unit { let xs = Array.from_list(["a", "b"]); let ns = Array.from_list([1, 2]); let l = ["a"]; let ls = [1]; let b = b"ab"\n${code}\nprint("on") }`);
+  const none = (i, n) => new RegExp(`IndexOutOfRange: index ${i} is out of range for length ${n}`);
+  for (const [code, i, n] of [['print(xs[at(2)])', 2, 2], ['print(xs[at(-1)])', -1, 2], ['print("\\(ns[at(2)])")', 2, 2], ['print("\\(ns[at(-9223372036854775808)])")', '-9223372036854775808', 2],
+    ['xs[at(2)] = "c"', 2, 2], ['xs[at(-1)] = "c"', -1, 2], ['ns[ns.len()] = 1', 2, 2], ['Array<Int>.new()[0] = 1', 0, 0], ['let _ = Array<Int>.new()[0]', 0, 0],
+    ['print(l[at(1)])', 1, 1], ['print("\\(ls[at(-1)])")', -1, 1], ['print("\\(b[at(2)])")', 2, 2], ['print("\\(b[at(-1)])")', -1, 2],
+    ['let _ = xs[at(5)]', 5, 2], // an index that nothing reads is checked too
+    ['for x in ns { let _ = ns.pop() }', 1, 1]]) await assert.rejects(body(code), none(i, n), code);
+  const bad = (code, why) => assert.throws(() => compile(`task main() -> Unit { let m = Map<Int, Int>.new(); let l = [1]; let a = Array.from_list(l); ${code} }`), why);
+  bad('let _ = m[1]', /Map<Int,Int> cannot be indexed; use get, since a key may be missing/);
+  bad('let _ = 1[1]', /Int cannot be indexed/);
+  bad('let _ = l["s"]', /index has type String, expected Int/);
+  bad('l[0] = 1', /only the items of an Array can be replaced, not those of List<Int>/);
+  bad('b"a"[0] = 1', /not those of Bytes/);
+  bad('a[0] = "s"', /expression has type String, expected Int/);
+  bad('let s = Set<Array<Int>>.new()', /Array<Int> cannot be a Set key/);
+  bad('let _ = a.encode()', /no method encode/);
+  assert.throws(() => compile('fn ok(s: String) -> Bool { s.bytes()[0] == 65 }\nnewtype N(String) where ok\ntask main() -> Unit {}'), /indexing is not allowed in validator code/);
+  assert.throws(() => compile('fn ok(s: String) -> Bool { Array.from_list([1]).len() == 1 }\nnewtype N(String) where ok\ntask main() -> Unit {}'), /not allowed in validator code/);
+  assert.throws(() => compile('@wire record R { a: Array<Int> }\ntask main() -> Unit {}'), /wire/);
+  assert.throws(() => compile('record Array { a: Int }\ntask main() -> Unit {}'), /Array is a built-in type name/);
+});
+
+test('what an old array comes to hold is kept, and its order of evaluation', async () => {
+  assert.deepEqual(await runSource(`
+fn say(s: String, n: Int) -> Int { print(s); n }
+task main() -> Unit {
+  let rows = Array<Array<String>>.new()
+  let words = Array<String>.new()
+  for i in 40 { rows.push(Array<String>.new()); words.push("") }
+  for round in 60 {
+    for i in 40 {
+      rows[i].push("\\(round).\\(i)")
+      words[i] = "\\(i):\\(round)"
+      if round % 3 == 0 { let _ = rows[i].pop() }
+      if round % 20 == 19 { rows[i] = Array.from_list(rows[i].to_list()) }
+    }
+    let tick = timer.start(0, 0)
+    defer tick.close()
+    wait { tick.Tick => {} }
+  }
+  let mut right = 0
+  for i in 40 {
+    if rows[i].len() == 40 && rows[i][39] == "59.\\(i)" && rows[i][0] == "1.\\(i)" && words[i] == "\\(i):59" { right = right + 1 }
+  }
+  print("\\(right)")
+  let ns = Array.from_list([1, 2, 3])
+  ns[say("index", 1)] = say("value", 5)
+  print("\\(ns[1])")
+}`), ['40', 'index', 'value', '5']);
 });
 
 test('continue can be the last thing in a loop', async () => {

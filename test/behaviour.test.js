@@ -10,7 +10,7 @@ import { tempFile, vmSync } from './helpers.js';
 const PROGRAMS = 400;
 const MAX_STEPS = 3000; // a program that takes more is only verified
 
-// ---- random programs, heavy on defers, loops and jumps
+// ---- random programs, heavy on defers, loops, jumps and one array
 
 function generator(seed) {
   const random = (n) => { // mulberry32
@@ -38,6 +38,11 @@ function generator(seed) {
       () => `if ${bool(vars, depth + 1)} { ${inner()} } else { ${pick([inner(), 'return'])} }`,
       () => `w(${inner()})`,
       () => `{ defer u(${inner()}); ${inner()} }`,
+      () => `ar[${place(vars, depth)}]`,
+      () => `at(ar, ${place(vars, depth)})`,
+      () => `[${inner()}, ${inner()}][${place(vars, depth)}]`,
+      () => `there([${inner()}, ${inner()}], ${int(vars, 3)})`,
+      () => pick(['ar.len()', `grow(ar, ${inner()})`]),
       () => `match maybe(${inner()}) { Some(q) => (q + ${inner()}); None => ${inner()} }`,
     ];
     if (helper > 0) own.push(call, call);
@@ -46,6 +51,8 @@ function generator(seed) {
       () => `(${inner()} ${pick('+-*')} ${inner()})`,
       () => `match o { Some(${random(3)}) => ${inner()}; Some(q) => q; None => ${inner()} }`);
   };
+  /** Where to look in a list or an array: mostly there, as a program that stops at once tests little. */
+  const place = (vars, depth) => (random(5) ? pick(['0', '1', '(ar.len() - 1)']) : int(vars, depth + 1));
   const bool = (vars, depth = 0) => {
     const inner = () => bool(vars, depth + 1);
     const simple = [() => pick(['true', 'false']), () => known(vars, 'Bool', 'true'),
@@ -69,6 +76,9 @@ function generator(seed) {
         return `${to.name} = ${to.type === 'Int' ? int(vars) : bool(vars)}`;
       },
       () => `u(${int(vars)})`,
+      () => `ar.push(${int(vars)})`,
+      () => `ar[${place(vars, 1)}] = ${int(vars)}`,
+      () => pick(['ar.pop();', 'match ar.pop() { Some(q) => u(q); None => z() }']),
       () => pick(['p()', '()', 'z()', '1', 'exit(1)']),
       () => `print(either(${bool(vars)}, "x", either(${bool(vars)}, "y\\(${int(vars, 2)})", "z")))`,
       () => `defer ${pick(['u', 'g'])}(${int(vars, 2)})`,
@@ -78,7 +88,7 @@ function generator(seed) {
     if (inLoop) choices.push(() => `if ${bool(vars)} { ${pick(['break', 'continue', 'return'])} }`);
     if (depth < 3) {
       choices.push(() => `if ${bool(vars)} ${inner()}`, () => `if ${bool(vars)} ${inner()} else ${inner()}`,
-        () => `loop ${inner(true)}`, () => inner(), () => `for x${names++} in ${pick(['[1, 2]', '[1, 2, 3]', '3', '4', '0', '-1'])}${pick(['', '', ' by 2', ' by -1', ' by -2'])} ${inner(true)}`);
+        () => `loop ${inner(true)}`, () => inner(), () => `for x${names++} in ${pick(['[1, 2]', '[1, 2, 3]', '3', '4', '0', '-1', 'ar', 'ar'])}${pick(['', '', ' by 2', ' by -1', ' by -2'])} ${inner(true)}`);
     }
     return oneOf(...choices);
   };
@@ -112,13 +122,17 @@ fn maybe(a: Int) -> Option<Int> { if a > 1 { Some(a) } else { None } }
 task p() -> Unit { print("p") }
 task w(a: Int) -> Int { print("w\\(a)"); a }
 task main() -> Unit { f(0, None); print("-"); f(1, Some(0)); print("-"); f(2, Some(1)); print("-"); f(3, Some(2)); print("end") }
-task f(a: Int, o: Option<Int>) -> Unit ${body}
+fn at(xs: Array<Int>, i: Int) -> Int { xs[i] }
+fn there(xs: List<Int>, i: Int) -> Int { if i < xs.len() { if i >= 0 { xs[i] } else { -1 } } else { -2 } }
+fn grow(xs: Array<Int>, x: Int) -> Int { xs.push(x); xs.len() }
+task f(a: Int, o: Option<Int>) -> Unit { let ar = Array.from_list([a, 5, 6]); run(a, o, ar); for x in ar { u(x) } }
+task run(a: Int, o: Option<Int>, ar: Array<Int>) -> Unit ${body}
 `;
 
 // ---- the interpreter
 
 class TooLong extends Error {}
-/** Thrown by `break`, `continue`, `return` and `exit`. */
+/** Thrown by `break`, `continue`, `return`, `exit` and an index that finds nothing. */
 class Leave { constructor(how, value) { this.how = how; this.value = value; } }
 
 const BINARY = {
@@ -126,9 +140,10 @@ const BINARY = {
   '<': (a, b) => a < b, '>': (a, b) => a > b, '<=': (a, b) => a <= b, '>=': (a, b) => a >= b,
 };
 
-/** What a `for` over a list, or up to a number, visits when it moves by `by`. */
+/** The places that a `for` over some items, or up to a number, visits when it moves by `by`. */
 function visited(over, by) {
-  const all = Array.isArray(over) ? over : Array.from({ length: Math.max(0, Number(over)) }, (_, i) => BigInt(i));
+  const length = Array.isArray(over) ? over.length : Math.max(0, Number(over));
+  const all = Array.from({ length }, (_, i) => [BigInt(i), over]);
   return (by < 0n ? all.toReversed() : all).filter((_, i) => i % Math.abs(Number(by)) === 0);
 }
 
@@ -162,6 +177,16 @@ function interpret(declarations) {
     try { body(); } catch (e) { if (e.how === 'break') return false; if (e.how !== 'continue') throw e; }
     return true;
   };
+  const at = (items, i) => { if (i < 0n || i >= items.length) throw new Leave('exit', 70n); return Number(i); };
+  const method = (items, name, given) => {
+    switch (name) {
+      case 'from_list': return [...given[0]];
+      case 'push': items.push(given[0]); return null;
+      case 'pop': return items.length ? { some: items.pop() } : {};
+      case 'len': return BigInt(items.length);
+      default: throw new Error(`method ${name}`);
+    }
+  };
   const matches = (pattern, value, env) => {
     switch (pattern.k) {
       case 'bind': env.vars.set(pattern.name, value); return true;
@@ -184,11 +209,21 @@ function interpret(declarations) {
       case 'let': env.vars.set(n.binding, value(n.value)); return null;
       case 'assign': { const v = value(n.value); holding(env, n.name).set(n.name, v); return null; }
       case 'defer': env.defers.push([n.call.callee.name, args(n.call)]); return null;
-      case 'call': return call(n.callee.name, args(n));
+      case 'index': { const items = value(n.obj); return items[at(items, value(n.at))]; }
+      case 'put': { // where it goes is only looked at once the value is known
+        const items = value(n.target.obj), i = value(n.target.at), v = value(n.value);
+        items[at(items, i)] = v;
+        return null;
+      }
+      case 'call': {
+        const { k, name, obj } = n.callee;
+        return k === 'member' ? method(obj.name === 'Array' ? null : value(obj), name, args(n)) : call(name, args(n));
+      }
       case 'if': return value(n.cond) ? value(n.then) : n.otherwise ? value(n.otherwise) : null;
       case 'loop': while (pass(() => value(n.body))) step(); return null;
       case 'for':
-        for (const x of visited(value(n.iter), n.by?.v ?? 1n)) {
+        for (const [i, over] of visited(value(n.iter), n.by?.v ?? 1n)) {
+          const x = Array.isArray(over) ? over[at(over, i)] : i;
           if (!pass(() => scoped(env, (inner) => { inner.vars.set(n.name, x); evaluate(n.body, inner); }))) break;
         }
         return null;

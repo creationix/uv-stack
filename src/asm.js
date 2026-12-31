@@ -9,7 +9,7 @@ export class AsmError extends Error {
 
 const JUMPS = new Set(['JMP', 'JTRUE', 'JFALSE', 'JILT', 'JIGT', 'JILE', 'JIGE', 'JIEQ', 'JINE']);
 const LOCAL_OPS = new Set(['GET', 'SET', 'GETR', 'SETR', 'TEE', 'TEER']);
-const TAG_ARITY = { [TAG.OPTION]: 1, [TAG.RESULT]: 2, [TAG.LIST]: 1, [TAG.MAP]: 2, [TAG.SET]: 1, [TAG.TASK]: 1, [TAG.SOURCE]: 1 };
+const TAG_ARITY = { [TAG.OPTION]: 1, [TAG.RESULT]: 2, [TAG.LIST]: 1, [TAG.MAP]: 2, [TAG.SET]: 1, [TAG.TASK]: 1, [TAG.SOURCE]: 1, [TAG.ARRAY]: 1 };
 
 export function assemble(text) {
   const mod = { types: [], imports: [], functions: [], entry: -1 };

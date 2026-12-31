@@ -36,6 +36,19 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
     Bytes.concat([Bytes.from_list([(n % 128 + 128).low_byte()]), leb128(n / 128)])
   }
   ```
+- `Array<T>` is a sequence that changes: `push`, `pop`, `get`, `len`, `to_list` and `Array.from_list(xs)`. It is shared like a `Map`, so passing one passes the same array. Before, a program built a list in a `Map<Int, T>`:
+
+  ```uvs
+  fn squares(n: Int) -> List<Int> {
+    let made = Array<Int>.new()
+    for x in n { made.push(x * x) }
+    made.to_list()
+  }
+  ```
+
+  `for x in a` visits an array too. It reads the length once, so what the loop pushes is not visited.
+- `xs[i]` reads an item of a `List`, an `Array` or `Bytes`, and stops the program with `IndexOutOfRange` when there is none. `get` still gives an `Option`. `a[i] = x` replaces an item of an `Array`. A `Map` has only `get`, since a missing key is ordinary.
+- **Breaking:** `Array` is now a built-in type name.
 - `for x in n` counts: `n` is an `Int`, and `x` goes from 0 to `n - 1`. It reads `n` once, and does nothing when `n` is zero or negative. It allocates nothing, and compiles to instructions every VM of this version has. A newtype's predicate can't count, because a predicate has to end.
 
   ```uvs

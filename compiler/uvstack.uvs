@@ -62,7 +62,7 @@ fn keywords() -> Set<String> {
 }
 
 fn lex(src: Bytes, start: Pos, words: Set<String>) -> Result<List<Token>, CompileError> {
-  let toks = Map<Int, Token>.new() // filled in order, as a list to add to
+  let toks = Array<Token>.new() // filled in order, as a list to add to
   let mut last = Tok.Newline // so that newlines before the first token are dropped
   let mut nest = Nest.Outside
   let mut here = Place(offset = 0, pos = start)
@@ -72,7 +72,7 @@ fn lex(src: Bytes, start: Pos, words: Set<String>) -> Result<List<Token>, Compil
     match scan.tok {
       Some(tok) => {
         if tok != Tok.Newline || !(newline_is_space(nest) || continues(last)) {
-          toks.set(toks.len(), Token(tok = tok, pos = here.pos))
+          toks.push(Token(tok = tok, pos = here.pos))
           last = tok
         }
         nest = nested(nest, tok)
@@ -81,8 +81,8 @@ fn lex(src: Bytes, start: Pos, words: Set<String>) -> Result<List<Token>, Compil
     }
     here = advance(src, here, scan.end)
   }
-  toks.set(toks.len(), Token(tok = Tok.Eof, pos = here.pos))
-  Ok(toks.values())
+  toks.push(Token(tok = Tok.Eof, pos = here.pos))
+  Ok(toks.to_list())
 }
 
 fn newline_is_space(nest: Nest) -> Bool {
@@ -425,6 +425,8 @@ enum Node {
   Block(List<Expr>, Bool) // is the last item's value discarded
   Let(Bool, List<String>, Option<TypeExpr>, Expr) // is it `mut`; one name, or a pair's two
   Assign(String, Expr)
+  Index(Expr, Expr)
+  Put(Expr, Expr, Expr) // `of[at] = value`
   Defer(Expr)
   If(Expr, Expr, Option<Expr>)
   Loop(Expr)
@@ -472,32 +474,23 @@ enum Test {
 
 // ---- parser
 
-/// The tokens and the index of the next one, in a map so that it can change.
-record Parser { toks: List<Token>; next: Map<Unit, Int> }
+/// The tokens and the index of the next one, in an array so that it can change.
+record Parser { toks: List<Token>; next: Array<Int> }
 
 fn parser(toks: List<Token>) -> Parser {
-  let p = Parser(toks = toks, next = Map<Unit, Int>.new())
-  p.next.set((), 0)
-  p
+  Parser(toks = toks, next = Array.from_list([0]))
 }
 
-fn index(p: Parser) -> Int {
-  match p.next.get(()) {
-    Some(i) => i
-    None => 0
-  }
-}
+fn index(p: Parser) -> Int { p.next[0] }
 
 /// The token `ahead` of the next one. The last is always Eof, which nothing
 /// skips.
 fn peek(p: Parser, ahead: Int) -> Token {
-  match p.toks.get(index(p) + ahead) {
-    Some(token) => token
-    None => Token(tok = Tok.Eof, pos = Pos(line = 0, col = 0))
-  }
+  let at = index(p) + ahead
+  if at < p.toks.len() { p.toks[at] } else { Token(tok = Tok.Eof, pos = Pos(line = 0, col = 0)) }
 }
 
-fn skip(p: Parser) -> Unit { p.next.set((), index(p) + 1) }
+fn skip(p: Parser) -> Unit { p.next[0] = index(p) + 1 }
 
 fn is_op(p: Parser, op: String) -> Bool { peek(p, 0).tok == Tok.Op(op) }
 
@@ -587,11 +580,11 @@ fn comma(p: Parser) -> Bool {
 // ---- declarations
 
 fn module(p: Parser) -> Result<List<Decl>, CompileError> {
-  let decls = Map<Int, Decl>.new()
+  let decls = Array<Decl>.new()
   separators(p)
   loop {
     if peek(p, 0).tok == Tok.Eof { break }
-    decls.set(decls.len(), declaration(p)?)
+    decls.push(declaration(p)?)
     if peek(p, 0).tok != Tok.Eof && !at_separator(p) {
       return Err(CompileError(
         message = "expected a new line after the declaration, found \(found(p))",
@@ -600,7 +593,7 @@ fn module(p: Parser) -> Result<List<Decl>, CompileError> {
     }
     separators(p)
   }
-  Ok(decls.values())
+  Ok(decls.to_list())
 }
 
 fn declaration(p: Parser) -> Result<Decl, CompileError> {
@@ -639,22 +632,22 @@ fn declaration(p: Parser) -> Result<Decl, CompileError> {
   if !is_task && !eat_word(p, "fn") { return Err(expected(p, "a declaration")) }
   let name = identifier(p, "an identifier")?
   expect_op(p, "(")?
-  let params = Map<Int, Field>.new()
+  let params = Array<Field>.new()
   newlines(p)
   loop {
     if is_op(p, ")") { break }
-    params.set(params.len(), field(p)?)
+    params.push(field(p)?)
     if !comma(p) { break }
   }
   expect_op(p, ")")?
   expect_op(p, "->")?
   let result = type_expr(p)?
-  let kind = DeclKind.Routine(is_task, params.values(), result, block(p)?)
+  let kind = DeclKind.Routine(is_task, params.to_list(), result, block(p)?)
   Ok(Decl(name = name, wire = false, kind = kind, pos = pos))
 }
 
 fn variants(p: Parser) -> Result<List<Variant>, CompileError> {
-  let cases = Map<Int, Variant>.new()
+  let cases = Array<Variant>.new()
   expect_op(p, "{")?
   separators(p)
   loop {
@@ -668,22 +661,22 @@ fn variants(p: Parser) -> Result<List<Variant>, CompileError> {
         _ => return Err(CompileError(message = "expected a numeric tag", pos = peek(p, 0).pos))
       }
     } else { None }
-    cases.set(cases.len(), Variant(name = name, fields = fields, tag = tag, pos = pos))
+    cases.push(Variant(name = name, fields = fields, tag = tag, pos = pos))
     item_end(p)?
   }
-  Ok(cases.values())
+  Ok(cases.to_list())
 }
 
 fn record_fields(p: Parser) -> Result<List<Field>, CompileError> {
-  let fields = Map<Int, Field>.new()
+  let fields = Array<Field>.new()
   expect_op(p, "{")?
   separators(p)
   loop {
     if eat_op(p, "}") { break }
-    fields.set(fields.len(), field(p)?)
+    fields.push(field(p)?)
     item_end(p)?
   }
-  Ok(fields.values())
+  Ok(fields.to_list())
 }
 
 fn field(p: Parser) -> Result<Field, CompileError> {
@@ -710,31 +703,31 @@ fn type_expr(p: Parser) -> Result<TypeExpr, CompileError> {
 
 /// Types up to `close`, after the bracket that opens them.
 fn type_list(p: Parser, close: String) -> Result<List<TypeExpr>, CompileError> {
-  let types = Map<Int, TypeExpr>.new()
+  let types = Array<TypeExpr>.new()
   newlines(p)
   loop {
     if is_op(p, close) { break }
-    types.set(types.len(), type_expr(p)?)
+    types.push(type_expr(p)?)
     if !comma(p) { break }
   }
   expect_op(p, close)?
-  Ok(types.values())
+  Ok(types.to_list())
 }
 
 // ---- statements
 
 fn block(p: Parser) -> Result<Expr, CompileError> {
   let pos = peek(p, 0).pos
-  let items = Map<Int, Expr>.new()
+  let items = Array<Expr>.new()
   let mut discard = false
   expect_op(p, "{")?
   separators(p)
   loop {
     if eat_op(p, "}") { break }
-    items.set(items.len(), item(p)?)
+    items.push(item(p)?)
     discard = item_end(p)?
   }
-  Ok(Expr(node = Node.Block(items.values(), discard), pos = pos))
+  Ok(Expr(node = Node.Block(items.to_list(), discard), pos = pos))
 }
 
 fn item(p: Parser) -> Result<Expr, CompileError> {
@@ -754,9 +747,15 @@ fn item(p: Parser) -> Result<Expr, CompileError> {
   }
   if eat_word(p, "defer") { return Ok(Expr(node = Node.Defer(expr(p)?), pos = pos)) }
   match named(p) {
-    Some(name) => Ok(Expr(node = Node.Assign(name, expr(p)?), pos = pos))
-    None => expr(p)
+    Some(name) => return Ok(Expr(node = Node.Assign(name, expr(p)?), pos = pos))
+    None => {}
   }
+  let value = expr(p)?
+  match value.node {
+    Index(of, at) => if eat_op(p, "=") { return Ok(Expr(node = Node.Put(of, at, expr(p)?), pos = value.pos)) }
+    _ => {}
+  }
+  Ok(value)
 }
 
 /// Skip `name =`, as before an assignment's value or an argument's.
@@ -837,6 +836,12 @@ fn postfix(p: Parser) -> Result<Expr, CompileError> {
       }
     } else if eat_op(p, "(") {
       Node.Call(value, arguments(p)?)
+    } else if eat_op(p, "[") { // on the same line: a newline is a token of its own
+      newlines(p)
+      let at = expr(p)?
+      newlines(p)
+      expect_op(p, "]")?
+      Node.Index(value, at)
     } else if eat_op(p, "?") {
       Node.Try(value)
     } else { break }
@@ -846,16 +851,16 @@ fn postfix(p: Parser) -> Result<Expr, CompileError> {
 }
 
 fn arguments(p: Parser) -> Result<List<Arg>, CompileError> {
-  let list = Map<Int, Arg>.new()
+  let list = Array<Arg>.new()
   newlines(p)
   loop {
     if is_op(p, ")") { break }
     let name = named(p)
-    list.set(list.len(), Arg(name = name, value = expr(p)?))
+    list.push(Arg(name = name, value = expr(p)?))
     if !comma(p) { break }
   }
   expect_op(p, ")")?
-  Ok(list.values())
+  Ok(list.to_list())
 }
 
 /// `<types>` after an uppercase name counts as type arguments only when `.`
@@ -868,7 +873,7 @@ fn type_arguments(p: Parser) -> Option<List<TypeExpr>> {
       Err(_) => {}
     }
   }
-  p.next.set((), start)
+  p.next[0] = start
   None
 }
 
@@ -912,19 +917,19 @@ fn primary(p: Parser) -> Result<Expr, CompileError> {
 }
 
 fn list_items(p: Parser) -> Result<List<Expr>, CompileError> {
-  let items = Map<Int, Expr>.new()
+  let items = Array<Expr>.new()
   newlines(p)
   loop {
     if is_op(p, "]") { break }
-    items.set(items.len(), expr(p)?)
+    items.push(expr(p)?)
     if !comma(p) { break }
   }
   expect_op(p, "]")?
-  Ok(items.values())
+  Ok(items.to_list())
 }
 
 fn pieces(parts: List<Part>) -> Result<List<Piece>, CompileError> {
-  let made = Map<Int, Piece>.new()
+  let made = Array<Piece>.new()
   for part in parts {
     let piece = match part {
       Chars(chars) => Piece.Chars(chars)
@@ -937,9 +942,9 @@ fn pieces(parts: List<Part>) -> Result<List<Piece>, CompileError> {
         Piece.Value(value)
       }
     }
-    made.set(made.len(), piece)
+    made.push(piece)
   }
-  Ok(made.values())
+  Ok(made.to_list())
 }
 
 /// The `by 2` or `by -1` of a `for`, if it has one. `by` is a name anywhere else.
@@ -983,7 +988,7 @@ fn keyword(p: Parser, word: String, pos: Pos) -> Result<Option<Node>, CompileErr
     "break" => Node.Break
     "continue" => Node.Continue
     _ => {
-      p.next.set((), start)
+      p.next[0] = start
       return Ok(None)
     }
   }
@@ -1005,7 +1010,7 @@ fn conditional(p: Parser) -> Result<Node, CompileError> {
   let start = index(p)
   newlines(p) // `else` may follow the closing brace across a newline
   if !eat_word(p, "else") {
-    p.next.set((), start)
+    p.next[0] = start
     return Ok(Node.If(test, then, None))
   }
   let pos = peek(p, 0).pos
@@ -1014,7 +1019,7 @@ fn conditional(p: Parser) -> Result<Node, CompileError> {
 }
 
 fn match_arms(p: Parser) -> Result<List<Arm>, CompileError> {
-  let arms = Map<Int, Arm>.new()
+  let arms = Array<Arm>.new()
   expect_op(p, "{")?
   separators(p)
   loop {
@@ -1023,14 +1028,14 @@ fn match_arms(p: Parser) -> Result<List<Arm>, CompileError> {
     let pattern = pattern(p)?
     expect_op(p, "=>")?
     newlines(p)
-    arms.set(arms.len(), Arm(pattern = pattern, body = expr(p)?, pos = pos))
+    arms.push(Arm(pattern = pattern, body = expr(p)?, pos = pos))
     item_end(p)?
   }
-  Ok(arms.values())
+  Ok(arms.to_list())
 }
 
 fn wait_arms(p: Parser) -> Result<List<WaitArm>, CompileError> {
-  let arms = Map<Int, WaitArm>.new()
+  let arms = Array<WaitArm>.new()
   expect_op(p, "{")?
   separators(p)
   loop {
@@ -1046,10 +1051,10 @@ fn wait_arms(p: Parser) -> Result<List<WaitArm>, CompileError> {
     } else { None }
     expect_op(p, "=>")?
     newlines(p)
-    arms.set(arms.len(), WaitArm(source = source, kind = kind, binding = binding, body = expr(p)?, pos = pos))
+    arms.push(WaitArm(source = source, kind = kind, binding = binding, body = expr(p)?, pos = pos))
     item_end(p)?
   }
-  Ok(arms.values())
+  Ok(arms.to_list())
 }
 
 fn pattern(p: Parser) -> Result<Pattern, CompileError> {
@@ -1095,15 +1100,15 @@ fn pattern(p: Parser) -> Result<Pattern, CompileError> {
 }
 
 fn pattern_list(p: Parser) -> Result<List<Pattern>, CompileError> {
-  let patterns = Map<Int, Pattern>.new()
+  let patterns = Array<Pattern>.new()
   newlines(p)
   loop {
     if is_op(p, ")") { break }
-    patterns.set(patterns.len(), pattern(p)?)
+    patterns.push(pattern(p)?)
     if !comma(p) { break }
   }
   expect_op(p, ")")?
-  Ok(patterns.values())
+  Ok(patterns.to_list())
 }
 
 // ---- printing the tree
@@ -1235,6 +1240,13 @@ fn show_expr(indent: String, e: Expr) -> Unit {
       show_expr(below, value)
     }
     Assign(name, value) => { show(indent, e.pos, "assign \(name)"); show_expr(below, value) }
+    Index(of, at) => { show(indent, e.pos, "index"); show_expr(below, of); show_expr(below, at) }
+    Put(of, at, value) => {
+      show(indent, e.pos, "put")
+      show_expr(below, of)
+      show_expr(below, at)
+      show_expr(below, value)
+    }
     Defer(call) => { show(indent, e.pos, "defer"); show_expr(below, call) }
     If(test, then, otherwise) => {
       show(indent, e.pos, "if")
@@ -1316,7 +1328,7 @@ fn show_pattern(indent: String, pattern: Pattern) -> Unit {
 /// never spelled out to compare it. The first six are the built-in scalars and
 /// text, numbered as in bytecode.
 record Types {
-  all: Map<Int, Type>
+  all: Array<Type>
   known: Map<Type, Int>
   declared: Map<Int, Declared>
 }
@@ -1353,7 +1365,7 @@ fn bool_type() -> Int { 1 }
 fn string_type() -> Int { 4 }
 
 fn new_types() -> Types {
-  let t = Types(all = Map<Int, Type>.new(), known = Map<Type, Int>.new(), declared = Map<Int, Declared>.new())
+  let t = Types(all = Array<Type>.new(), known = Map<Type, Int>.new(), declared = Map<Int, Declared>.new())
   for name in basic_types() { type_number(t, Type.Basic(name)) }
   t
 }
@@ -1363,7 +1375,7 @@ fn type_number(t: Types, type: Type) -> Int {
     Some(number) => number
     None => {
       let number = t.all.len()
-      t.all.set(number, type)
+      t.all.push(type)
       t.known.set(type, number)
       number
     }
@@ -1371,10 +1383,7 @@ fn type_number(t: Types, type: Type) -> Int {
 }
 
 fn type_at(t: Types, ty: Int) -> Type {
-  match t.all.get(ty) {
-    Some(type) => type
-    None => Type.Basic("?")
-  }
+  if ty < 0 { Type.Basic("?") } else { t.all[ty] }
 }
 
 /// Add a nominal type, or replace what is known of it.
@@ -1397,6 +1406,7 @@ fn arity_of(name: String) -> Int {
     "Option" => 1
     "Result" => 2
     "List" => 1
+    "Array" => 1
     "Map" => 2
     "Set" => 1
     "Task" => 1
@@ -1412,14 +1422,14 @@ fn parts_of(t: Types, ty: Int) -> List<Int> {
     Tuple(first, second) => [first, second]
     Nominal(_) => match declared_at(t, ty).shape {
       Fields(slots) => {
-        let parts = Map<Int, Int>.new()
-        for slot in slots { parts.set(parts.len(), slot.of) }
-        parts.values()
+        let parts = Array<Int>.new()
+        for slot in slots { parts.push(slot.of) }
+        parts.to_list()
       }
       Cases(cases) => {
-        let parts = Map<Int, Int>.new()
-        for case in cases { for of in case.fields { parts.set(parts.len(), of) } }
-        parts.values()
+        let parts = Array<Int>.new()
+        for case in cases { for of in case.fields { parts.push(of) } }
+        parts.to_list()
       }
       Checked(_) => [string_type()]
       Opaque => []
@@ -1529,21 +1539,21 @@ fn standard_types(t: Types) -> Map<String, Int> {
     let shape = match text(word_at(words, 0)) {
       "handle" => Some(Shape.Opaque)
       "record" => {
-        let slots = Map<Int, Slot>.new()
+        let slots = Array<Slot>.new()
         for field in rest {
           let (name, of) = cut(field, 58) // ':'
-          slots.set(slots.len(), Slot(name = text(name), of = signature_type(t, of, 0).ty))
+          slots.push(Slot(name = text(name), of = signature_type(t, of, 0).ty))
         }
-        Some(Shape.Fields(slots.values()))
+        Some(Shape.Fields(slots.to_list()))
       }
       "enum" => {
-        let cases = Map<Int, Case>.new()
+        let cases = Array<Case>.new()
         for case in rest {
           let (name, payload) = cut(case, 40) // '('
           let fields: List<Int> = if payload.is_empty() { [] } else { [signature_type(t, payload, 0).ty] }
-          cases.set(cases.len(), Case(name = text(name), fields = fields, tag = cases.len()))
+          cases.push(Case(name = text(name), fields = fields, tag = cases.len()))
         }
-        Some(Shape.Cases(cases.values()))
+        Some(Shape.Cases(cases.to_list()))
       }
       _ => None
     }
@@ -1598,19 +1608,19 @@ fn basic_type(name: String) -> Option<Int> {
 }
 
 fn split(bytes: Bytes, at: Byte) -> List<Bytes> {
-  let words = Map<Int, Bytes>.new()
+  let words = Array<Bytes>.new()
   let mut rest = bytes
   loop {
     match rest.split_once_byte(at) {
       Some((word, after)) => {
-        words.set(words.len(), word)
+        words.push(word)
         rest = after
       }
       None => break
     }
   }
-  words.set(words.len(), rest)
-  words.values()
+  words.push(rest)
+  words.to_list()
 }
 
 fn word_at(words: List<Bytes>, i: Int) -> Bytes {
@@ -1638,7 +1648,7 @@ record Compiler {
   routines: Map<String, Routine>
   signatures: Map<String, Signature>
   pure: Set<String> // the routines a newtype's predicate can reach
-  waiting: Map<Int, Check>
+  waiting: Array<Check>
   settled: Set<Unit> // holds () once every declaration is resolved
   operations: Map<String, List<Operation>>
   events: Map<Int, Int>
@@ -1666,11 +1676,11 @@ fn declare(decls: List<Decl>) -> Result<Compiler, CompileError> {
   let c = Compiler(
     types = types, standard = standard_types(types), type_decls = Map<String, Decl>.new(),
     user_types = Map<String, Int>.new(), routines = Map<String, Routine>.new(),
-    signatures = Map<String, Signature>.new(), pure = Set<String>.new(), waiting = Map<Int, Check>.new(),
+    signatures = Map<String, Signature>.new(), pure = Set<String>.new(), waiting = Array<Check>.new(),
     settled = Set<Unit>.new(), operations = standard_operations(types), events = handle_events(types),
     module = Module(
-      types = Map<Int, TypeDef>.new(), ids = Map<Int, Int>.new(),
-      imports = Map<Int, Import>.new(), import_ids = Map<String, Int>.new()
+      types = Array<TypeDef>.new(), ids = Map<Int, Int>.new(),
+      imports = Array<Import>.new(), import_ids = Map<String, Int>.new()
     )
   )
   for decl in decls {
@@ -1694,11 +1704,11 @@ fn declare(decls: List<Decl>) -> Result<Compiler, CompileError> {
   for name in c.routines.keys() {
     match c.routines.get(name) {
       Some(routine) => {
-        let params = Map<Int, Int>.new()
-        for param in routine.params { params.set(params.len(), resolve(c, param.of)?) }
+        let params = Array<Int>.new()
+        for param in routine.params { params.push(resolve(c, param.of)?) }
         let never = routine.result.kind == TypeKind.Named("Never", [])
         let result = if never { unit_type() } else { resolve(c, routine.result)? }
-        c.signatures.set(name, Signature(params = params.values(), result = result, never = never))
+        c.signatures.set(name, Signature(params = params.to_list(), result = result, never = never))
       }
       None => {}
     }
@@ -1747,9 +1757,8 @@ fn resolve(c: Compiler, of: TypeExpr) -> Result<Int, CompileError> {
     if args.len() != arity {
       return Err(CompileError(message = "\(name) takes \(arity) type argument(s)", pos = of.pos))
     }
-    let made = Map<Int, Int>.new()
-    for arg in args { made.set(made.len(), resolve(c, arg)?) }
-    let first = number_at(made, 0)
+    let first = resolve(c, args[0])?
+    let second = if arity == 2 { resolve(c, args[1])? } else { -1 }
     if name == "Map" || name == "Set" { when_settled(c, Check.Key(first, name, of.pos))? }
     if name == "Source" {
       match declared_at(c.types, first).shape {
@@ -1757,7 +1766,7 @@ fn resolve(c: Compiler, of: TypeExpr) -> Result<Int, CompileError> {
         _ => return Err(CompileError(message = "Source<E> needs an event-set enum", pos = of.pos))
       }
     }
-    return Ok(type_number(c.types, Type.Built(name, first, number_at(made, 1))))
+    return Ok(type_number(c.types, Type.Built(name, first, second)))
   }
   if args.len() > 0 { return Err(CompileError(message = "\(name) takes no type arguments", pos = of.pos)) }
   match (basic_type(name), c.standard.get(name)) {
@@ -1770,12 +1779,6 @@ fn resolve(c: Compiler, of: TypeExpr) -> Result<Int, CompileError> {
   }
 }
 
-fn number_at(numbers: Map<Int, Int>, i: Int) -> Int {
-  match numbers.get(i) {
-    Some(number) => number
-    None => -1
-  }
-}
 
 /// The type a declaration makes, which is made when it is first asked for.
 fn user_type(c: Compiler, decl: Decl) -> Result<Int, CompileError> {
@@ -1796,9 +1799,9 @@ fn user_type(c: Compiler, decl: Decl) -> Result<Int, CompileError> {
         seen.insert(field.name)
       }
       c.user_types.set(name, declare_type(c.types, Declared(key = key, wire = decl.wire, shape = Shape.Fields([]), recursive = false)))
-      let slots = Map<Int, Slot>.new()
-      for field in fields { slots.set(slots.len(), Slot(name = field.name, of = resolve(c, field.of)?)) }
-      Shape.Fields(slots.values())
+      let slots = Array<Slot>.new()
+      for field in fields { slots.push(Slot(name = field.name, of = resolve(c, field.of)?)) }
+      Shape.Fields(slots.to_list())
     }
     Enum(variants) => {
       if variants.len() == 0 {
@@ -1825,7 +1828,7 @@ fn user_type(c: Compiler, decl: Decl) -> Result<Int, CompileError> {
 }
 
 fn enum_cases(c: Compiler, wire: Bool, variants: List<Variant>) -> Result<List<Case>, CompileError> {
-  let cases = Map<Int, Case>.new()
+  let cases = Array<Case>.new()
   let names = Set<String>.new()
   let tags = Set<Int>.new()
   for variant in variants {
@@ -1856,11 +1859,11 @@ fn enum_cases(c: Compiler, wire: Bool, variants: List<Variant>) -> Result<List<C
     if tag < 0 { return Err(CompileError(message = "wire tags are limited to 0..4294967295", pos = variant.pos)) }
     if tags.contains(tag) { return Err(CompileError(message = "duplicate wire tag \(tag)", pos = variant.pos)) }
     tags.insert(tag)
-    let fields = Map<Int, Int>.new()
-    for field in variant.fields { fields.set(fields.len(), resolve(c, field)?) }
-    cases.set(cases.len(), Case(name = variant.name, fields = fields.values(), tag = tag))
+    let fields = Array<Int>.new()
+    for field in variant.fields { fields.push(resolve(c, field)?) }
+    cases.push(Case(name = variant.name, fields = fields.to_list(), tag = tag))
   }
-  Ok(cases.values())
+  Ok(cases.to_list())
 }
 
 /// The value of a number token, or None if it does not fit an Int. It can have
@@ -1889,14 +1892,14 @@ fn settle(c: Compiler) -> Result<Unit, CompileError> {
     declare_type(c.types, Declared(key = declared.key, wire = declared.wire, shape = declared.shape, recursive = recursive))
   }
   c.settled.insert(())
-  for check in c.waiting.values() { run_check(c, check)? }
+  for check in c.waiting { run_check(c, check)? }
   check_buildable(c)
 }
 
 /// Make a check now, or once it is known which types contain themselves.
 fn when_settled(c: Compiler, check: Check) -> Result<Unit, CompileError> {
   if c.settled.contains(()) { return run_check(c, check) }
-  c.waiting.set(c.waiting.len(), check)
+  c.waiting.push(check)
   Ok(())
 }
 
@@ -2021,12 +2024,12 @@ fn find_calls(c: Compiler, e: Expr, called: Set<String>) -> Unit {
 
 /// The expressions directly inside one, in the order written.
 fn inside(e: Expr) -> List<Expr> {
-  let found = Map<Int, Expr>.new()
+  let found = Array<Expr>.new()
   match e.node {
     Text(pieces) => {
       for piece in pieces {
         match piece {
-          Value(value) => found.set(found.len(), value)
+          Value(value) => found.push(value)
           Chars(_) => {}
         }
       }
@@ -2035,8 +2038,8 @@ fn inside(e: Expr) -> List<Expr> {
     Items(items) => return items
     Member(of, _) => return [of]
     Call(callee, args) => {
-      found.set(0, callee)
-      for arg in args { found.set(found.len(), arg.value) }
+      found.push(callee)
+      for arg in args { found.push(arg.value) }
     }
     Try(value) => return [value]
     Unary(_, value) => return [value]
@@ -2044,21 +2047,23 @@ fn inside(e: Expr) -> List<Expr> {
     Block(items, _) => return items
     Let(_, _, _, value) => return [value]
     Assign(_, value) => return [value]
+    Index(of, at) => return [of, at]
+    Put(of, at, value) => return [of, at, value]
     Defer(call) => return [call]
     If(test, then, None) => return [test, then]
     If(test, then, Some(otherwise)) => return [test, then, otherwise]
     Loop(body) => return [body]
     For(_, list, _, body) => return [list, body]
     Match(subject, arms) => {
-      found.set(0, subject)
-      for arm in arms { found.set(found.len(), arm.body) }
+      found.push(subject)
+      for arm in arms { found.push(arm.body) }
     }
-    Wait(arms) => { for arm in arms { found.set(found.len(), arm.body) } }
+    Wait(arms) => { for arm in arms { found.push(arm.body) } }
     Spawn(call) => return [call]
     Return(Some(value)) => return [value]
     _ => {}
   }
-  found.values()
+  found.to_list()
 }
 
 // ---- the module being made
@@ -2066,9 +2071,9 @@ fn inside(e: Expr) -> List<Expr> {
 /// `ids` has the ID in the module of each type that it uses, by its number.
 /// The definition of the type with ID 6 + n is number n of `types`.
 record Module {
-  types: Map<Int, TypeDef>
+  types: Array<TypeDef>
   ids: Map<Int, Int>
-  imports: Map<Int, Import>
+  imports: Array<Import>
   import_ids: Map<String, Int> // by its key and the IDs of its types
 }
 
@@ -2111,21 +2116,21 @@ fn type_id(c: Compiler, ty: Int) -> Int {
     Some(id) => id
     None => take_id(c, ty)
   }
-  c.module.types.set(id - 6, def)
+  c.module.types[id - 6] = def
   id
 }
 
 /// The number of an operation in the module, which adds it if it is new.
 fn import_id(c: Compiler, of: Import) -> Int {
-  let params = Map<Int, Int>.new()
-  for param in of.params { params.set(params.len(), type_id(c, param)) }
+  let params = Array<Int>.new()
+  for param in of.params { params.push(type_id(c, param)) }
   let result = type_id(c, of.result)
-  let name = "\(of.key)(\(numbers_text(params.values())))\(result)"
+  let name = "\(of.key)(\(numbers_text(params.to_list())))\(result)"
   match c.module.import_ids.get(name) {
     Some(id) => id
     None => {
       let id = c.module.imports.len()
-      c.module.imports.set(id, Import(host = of.host, key = of.key, params = params.values(), result = result, pure = of.pure))
+      c.module.imports.push(Import(host = of.host, key = of.key, params = params.to_list(), result = result, pure = of.pure))
       c.module.import_ids.set(name, id)
       id
     }
@@ -2134,7 +2139,7 @@ fn import_id(c: Compiler, of: Import) -> Int {
 
 fn take_id(c: Compiler, ty: Int) -> Int {
   let id = 6 + c.module.types.len()
-  c.module.types.set(id - 6, TypeDef.Reserved)
+  c.module.types.push(TypeDef.Reserved)
   c.module.ids.set(ty, id)
   id
 }
@@ -2142,18 +2147,18 @@ fn take_id(c: Compiler, ty: Int) -> Int {
 fn nominal_def(c: Compiler, declared: Declared) -> TypeDef {
   match declared.shape {
     Fields(slots) => {
-      let made = Map<Int, Slot>.new()
-      for slot in slots { made.set(made.len(), Slot(name = slot.name, of = type_id(c, slot.of))) }
-      TypeDef.Record(declared.key, declared.wire, made.values())
+      let made = Array<Slot>.new()
+      for slot in slots { made.push(Slot(name = slot.name, of = type_id(c, slot.of))) }
+      TypeDef.Record(declared.key, declared.wire, made.to_list())
     }
     Cases(cases) => {
-      let made = Map<Int, Case>.new()
+      let made = Array<Case>.new()
       for case in cases {
-        let fields = Map<Int, Int>.new()
-        for of in case.fields { fields.set(fields.len(), type_id(c, of)) }
-        made.set(made.len(), Case(name = case.name, fields = fields.values(), tag = case.tag))
+        let fields = Array<Int>.new()
+        for of in case.fields { fields.push(type_id(c, of)) }
+        made.push(Case(name = case.name, fields = fields.to_list(), tag = case.tag))
       }
-      TypeDef.Enum(declared.key, declared.wire, made.values())
+      TypeDef.Enum(declared.key, declared.wire, made.to_list())
     }
     Checked(predicate) => TypeDef.Newtype(declared.key, declared.wire, match c.routines.get(predicate) {
       Some(routine) => routine.index
@@ -2168,6 +2173,7 @@ fn type_tag(name: String) -> Int {
     "Option" => 0x14
     "Result" => 0x15
     "List" => 0x16
+    "Array" => 0x1c
     "Map" => 0x17
     "Set" => 0x18
     "Task" => 0x19
@@ -2187,15 +2193,15 @@ fn show_types(c: Compiler) -> Unit {
   for name in c.signatures.keys() {
     match c.signatures.get(name) {
       Some(signature) => {
-        let params = Map<Int, String>.new()
+        let params = Array<String>.new()
         for param in signature.params {
           type_id(c, param)
-          params.set(params.len(), type_text(c.types, param))
+          params.push(type_text(c.types, param))
         }
         type_id(c, signature.result)
         let mode = if c.pure.contains(name) { "pure" } else if is_task(c, name) { "task" } else { "fn" }
         let result = if signature.never { "!" } else { type_text(c.types, signature.result) }
-        print("\(mode) \(name)(\(String.join(params.values(), ","))) -> \(result)")
+        print("\(mode) \(name)(\(String.join(params.to_list(), ","))) -> \(result)")
       }
       None => {}
     }
@@ -2205,26 +2211,21 @@ fn show_types(c: Compiler) -> Unit {
 }
 
 fn show_type_table(c: Compiler) -> Unit {
-  for id in c.module.types.keys() {
-    match c.module.types.get(id) {
-      Some(def) => print("\(id + 6) \(def_text(def))")
-      None => {}
-    }
-  }
+  for id in c.module.types.len() { print("\(id + 6) \(def_text(c.module.types[id]))") }
 }
 
 fn def_text(def: TypeDef) -> String {
   match def {
     Reserved => "reserved"
     Record(key, wire, slots) => {
-      let parts = Map<Int, String>.new()
-      for slot in slots { parts.set(parts.len(), " \(slot.name):\(slot.of)") }
-      "record \(key) \(wire)\(String.join(parts.values(), ""))"
+      let parts = Array<String>.new()
+      for slot in slots { parts.push(" \(slot.name):\(slot.of)") }
+      "record \(key) \(wire)\(String.join(parts.to_list(), ""))"
     }
     Enum(key, wire, cases) => {
-      let parts = Map<Int, String>.new()
-      for case in cases { parts.set(parts.len(), " \(case.name)=\(case.tag)(\(numbers_text(case.fields)))") }
-      "enum \(key) \(wire)\(String.join(parts.values(), ""))"
+      let parts = Array<String>.new()
+      for case in cases { parts.push(" \(case.name)=\(case.tag)(\(numbers_text(case.fields)))") }
+      "enum \(key) \(wire)\(String.join(parts.to_list(), ""))"
     }
     Newtype(key, wire, predicate) => "newtype \(key) \(wire) \(predicate)"
     Opaque(key) => "opaque \(key)"
@@ -2233,9 +2234,9 @@ fn def_text(def: TypeDef) -> String {
 }
 
 fn numbers_text(numbers: List<Int>) -> String {
-  let parts = Map<Int, String>.new()
-  for number in numbers { parts.set(parts.len(), number.to_string()) }
-  String.join(parts.values(), ",")
+  let parts = Array<String>.new()
+  for number in numbers { parts.push(number.to_string()) }
+  String.join(parts.to_list(), ",")
 }
 
 // ---- operations of the host
@@ -2254,18 +2255,18 @@ fn standard_operations(t: Types) -> Map<String, List<Operation>> {
       let src = word_at(words, if pure { 3 } else { 2 })
       let (name, _) = cut(src, 40) // '('
       let key = text(name)
-      let params = Map<Int, Int>.new()
+      let params = Array<Int>.new()
       let mut end = name.len() + 1
       loop {
         if byte(src, end) == 41 || byte(src, end) == 46 { break } // ')' or '...'
         if byte(src, end) == 44 { end = end + 1 } // ','
         let param = signature_type(t, src, end)
-        params.set(params.len(), param.ty)
+        params.push(param.ty)
         end = param.end
       }
       let result = signature_type(t, word_at(words, words.len() - 3), 0).ty
       let operation = Operation(
-        host = word_at(words, 1) == b"uv", key = key, params = params.values(),
+        host = word_at(words, 1) == b"uv", key = key, params = params.to_list(),
         variadic = byte(src, end) == 46, result = result, pure = pure
       )
       operations.set(key, operations_of(operations, key).append(operation))
@@ -2332,7 +2333,7 @@ fn substitute(t: Types, pattern: Int, binds: Map<Int, Int>) -> Int {
 /// that changes?
 fn has_reference(t: Types, ty: Int, seen: Set<Int>) -> Bool {
   let itself = match type_at(t, ty) {
-    Built(name, _, _) => name == "Map" || name == "Set" || name == "Task" || name == "Source"
+    Built(name, _, _) => name == "Array" || name == "Map" || name == "Set" || name == "Task" || name == "Source"
     _ => is_handle(t, ty)
   }
   if itself { return true }
@@ -2409,28 +2410,28 @@ record Gen {
   never: Bool
   is_task: Bool
   is_pure: Bool
-  code: Map<Int, Instruction>
-  stack: Map<Unit, List<Int>>
-  labels: Map<Int, Label>
-  slots: Map<Int, Int>
-  scopes: Map<Int, Scope>
-  loops: Map<Int, Loop>
+  code: Array<Instruction>
+  stack: Array<Int>
+  labels: Array<Label>
+  slots: Array<Int>
+  scopes: Array<Scope>
+  loops: Array<Loop>
   owned: Map<Int, Owned> // by slot
-  cells: Map<Cell, Int>
+  cells: Array<Int> // by the number of a `Cell`
 }
 
-/// The single values among them. One that is not set reads as -1.
+/// The single values among them. Those not set are -1.
 enum Cell {
   Dead // 1 after an unconditional transfer, until a label that is jumped to
   Marked // the index of the last jump target placed
-  Override // the handler for what is emitted now, less 1, when it is not that of the scopes
+  Override // the handler for what is emitted now, or -2 when it is that of the scopes
   Masking // 1 while deferred calls are made inline
   Imported // the index after the last call of an operation
   Borrowed // 1 if that operation gave a view of a handle that has an owner
   Awaited // the type of the source that the next wait takes over
 }
 
-record Scope { names: Map<String, Local>; defers: Map<Int, Deferred> }
+record Scope { names: Map<String, Local>; defers: Array<Deferred> }
 
 record Local { slot: Int; ty: Int; mutable: Bool }
 
@@ -2469,23 +2470,23 @@ fn part_at(parts: List<Int>, i: Int) -> Int {
 }
 
 fn generate_all(c: Compiler) -> Result<List<Function>, CompileError> {
-  let functions = Map<Int, Function>.new()
+  let functions = Array<Function>.new()
   for name in c.routines.keys() {
     match (c.routines.get(name), c.signatures.get(name)) {
-      (Some(routine), Some(signature)) => functions.set(functions.len(), generate(c, name, routine, signature)?)
+      (Some(routine), Some(signature)) => functions.push(generate(c, name, routine, signature)?)
       _ => {}
     }
   }
   for ty in c.user_types.values() { type_id(c, ty) } // whether they are used or not
-  Ok(functions.values())
+  Ok(functions.to_list())
 }
 
 fn generate(c: Compiler, name: String, routine: Routine, signature: Signature) -> Result<Function, CompileError> {
   let g = Gen(
     c = c, name = name, result = signature.result, never = signature.never, is_task = routine.is_task,
-    is_pure = c.pure.contains(name), code = Map<Int, Instruction>.new(), stack = Map<Unit, List<Int>>.new(),
-    labels = Map<Int, Label>.new(), slots = Map<Int, Int>.new(), scopes = Map<Int, Scope>.new(),
-    loops = Map<Int, Loop>.new(), owned = Map<Int, Owned>.new(), cells = Map<Cell, Int>.new()
+    is_pure = c.pure.contains(name), code = Array<Instruction>.new(), stack = Array<Int>.new(),
+    labels = Array<Label>.new(), slots = Array<Int>.new(), scopes = Array<Scope>.new(),
+    loops = Array<Loop>.new(), owned = Map<Int, Owned>.new(), cells = Array.from_list([-1, -1, -2, -1, -1, -1, -1])
   )
   open_scope(g)
   for param in routine.params { bind(g, param.name, part_at(signature.params, g.slots.len()), false, param.pos)? }
@@ -2498,37 +2499,37 @@ fn generate(c: Compiler, name: String, routine: Routine, signature: Signature) -
     must(g, ty, signature.result, body.pos, "function body")?
     gen_return(g)
   }
-  let code = Map<Int, Instruction>.new()
-  for ins in g.code.values() {
-    let handler = if ins.handler < 0 { -1 } else { label_at(g, ins.handler).at }
-    code.set(code.len(), Instruction(
+  let code = Array<Instruction>.new()
+  for ins in g.code {
+    let handler = if ins.handler < 0 { -1 } else { g.labels[ins.handler].at }
+    code.push(Instruction(
       op = ins.op, with = placed(g, ins.with), handler = handler, masked = ins.masked, unit = ins.unit
     ))
   }
-  let slots = Map<Int, Int>.new()
-  for slot in g.slots.values() { slots.set(slots.len(), type_id(c, slot)) }
+  let slots = Array<Int>.new()
+  for slot in g.slots { slots.push(type_id(c, slot)) }
   Ok(Function(
     name = name, mode = if g.is_pure { 2 } else if g.is_task { 1 } else { 0 }, params = signature.params.len(),
-    result = type_id(c, signature.result), slots = slots.values(), code = code.values(),
-    cleanups = handler_ranges(code.values()), masked = masked_ranges(code.values())
+    result = type_id(c, signature.result), slots = slots.to_list(), code = code.to_list(),
+    cleanups = handler_ranges(code.to_list()), masked = masked_ranges(code.to_list())
   ))
 }
 
 /// An operand with the places of its labels.
 fn placed(g: Gen, with: Operand) -> Operand {
   match with {
-    Jump(label) => Operand.Jump(label_at(g, label).at)
+    Jump(label) => Operand.Jump(g.labels[label].at)
     Cases(id, labels) => {
-      let targets = Map<Int, Int>.new()
-      for label in labels { targets.set(targets.len(), label_at(g, label).at) }
-      Operand.Cases(id, targets.values())
+      let targets = Array<Int>.new()
+      for label in labels { targets.push(g.labels[label].at) }
+      Operand.Cases(id, targets.to_list())
     }
     Events(events) => {
-      let made = Map<Int, Event>.new()
+      let made = Array<Event>.new()
       for event in events {
-        made.set(made.len(), Event(slot = event.slot, kind = event.kind, to = label_at(g, event.to).at))
+        made.push(Event(slot = event.slot, kind = event.kind, to = g.labels[event.to].at))
       }
-      Operand.Events(made.values())
+      Operand.Events(made.to_list())
     }
     _ => with
   }
@@ -2536,56 +2537,65 @@ fn placed(g: Gen, with: Operand) -> Operand {
 
 /// Which instructions unwind to which landing pad.
 fn handler_ranges(code: List<Instruction>) -> List<Range> {
-  let ranges = Map<Int, Range>.new()
+  let ranges = Array<Range>.new()
   let mut at = 0
   for ins in code {
     if ins.handler >= 0 { extend(ranges, at, ins.handler) }
     at = at + 1
   }
-  ranges.values()
+  ranges.to_list()
 }
 
 fn masked_ranges(code: List<Instruction>) -> List<Range> {
-  let ranges = Map<Int, Range>.new()
+  let ranges = Array<Range>.new()
   let mut at = 0
   for ins in code {
     if ins.masked { extend(ranges, at, -1) }
     at = at + 1
   }
-  ranges.values()
+  ranges.to_list()
 }
 
 /// Add one instruction to the last range, or begin a new one.
-fn extend(ranges: Map<Int, Range>, at: Int, handler: Int) -> Unit {
+fn extend(ranges: Array<Range>, at: Int, handler: Int) -> Unit {
   let last = ranges.len() - 1
   match ranges.get(last) {
     Some(range) => if range.end == at && range.handler == handler {
-      ranges.set(last, Range(start = range.start, end = at + 1, handler = handler))
+      ranges[last] = Range(start = range.start, end = at + 1, handler = handler)
       return
     }
     None => {}
   }
-  ranges.set(ranges.len(), Range(start = at, end = at + 1, handler = handler))
+  ranges.push(Range(start = at, end = at + 1, handler = handler))
 }
 
 // ---- emitting
 
-fn cell(g: Gen, of: Cell) -> Int {
-  match g.cells.get(of) {
-    Some(value) => value
-    None => -1
+fn cell(g: Gen, of: Cell) -> Int { g.cells[cell_number(of)] }
+
+fn set_cell(g: Gen, of: Cell, value: Int) -> Unit { g.cells[cell_number(of)] = value }
+
+fn cell_number(of: Cell) -> Int {
+  match of {
+    Dead => 0
+    Marked => 1
+    Override => 2
+    Masking => 3
+    Imported => 4
+    Borrowed => 5
+    Awaited => 6
   }
 }
 
 fn is_dead(g: Gen) -> Bool { cell(g, Cell.Dead) == 1 }
 
-fn set_dead(g: Gen, dead: Bool) -> Unit { g.cells.set(Cell.Dead, if dead { 1 } else { 0 }) }
+fn set_dead(g: Gen, dead: Bool) -> Unit { set_cell(g, Cell.Dead, if dead { 1 } else { 0 }) }
 
-fn stack(g: Gen) -> List<Int> {
-  match g.stack.get(()) {
-    Some(types) => types
-    None => []
-  }
+fn stack(g: Gen) -> List<Int> { g.stack.to_list() }
+
+fn set_stack(g: Gen, types: List<Int>) -> Unit {
+  for _ in g.stack.len() { g.stack.pop(); }
+  for ty in types { g.stack.push(ty) }
 }
 
 /// The stack without its top `n`.
@@ -2601,8 +2611,8 @@ fn is_reference(ty: Int) -> Bool { ty > int_type() }
 /// for the reference stack, named with an R, which is picked here.
 fn op(g: Gen, name: String, with: Operand, pops: Int, pushed: Int) -> Unit {
   if is_dead(g) { return }
-  let types = stack(g)
-  let top = part_at(types, types.len() - 1)
+  let size = g.stack.len()
+  let top = if size > 0 { g.stack[size - 1] } else { none() }
   let push = if name == "DUP" { top } else { pushed }
   let decides = match name {
     "SET" => top
@@ -2614,20 +2624,17 @@ fn op(g: Gen, name: String, with: Operand, pops: Int, pushed: Int) -> Unit {
     "LIST_AT" => push
     _ => none()
   }
-  let rest = below(g, pops)
-  g.stack.set((), if push == none() { rest } else { rest.append(push) })
+  for _ in pops { g.stack.pop(); }
+  if push != none() { g.stack.push(push) }
   // A value pushed without side effects and dropped at once is no code at all,
   // and neither is dropping a Unit and pushing another. Not across a label, and
   // not where the two unwind differently.
   let last = g.code.len() - 1
-  let undone = match g.code.get(last) {
-    Some(before) =>
-      if cell(g, Cell.Marked) == last + 1 || before.handler != handler(g) || before.masked != is_masking(g) { false }
-      else if name == "DROP" { only_pushes(before.op) }
-      else { name == "UNIT" && before.unit }
-    None => false
+  if last >= 0 && (name == "DROP" || name == "UNIT") {
+    let before = g.code[last]
+    if (if name == "DROP" { only_pushes(before.op) } else { before.unit }) && cell(g, Cell.Marked) != last + 1 &&
+      before.handler == handler(g) && before.masked == is_masking(g) { g.code.pop(); return }
   }
-  if undone { g.code.remove(last); return }
   emit(g, if is_reference(decides) { "\(name)R" } else { name }, with, name == "DROP" && top == unit_type())
 }
 
@@ -2648,7 +2655,7 @@ fn only_pushes(op: String) -> Bool {
 }
 
 fn emit(g: Gen, op: String, with: Operand, unit: Bool) -> Unit {
-  g.code.set(g.code.len(), Instruction(op = op, with = with, handler = handler(g), masked = is_masking(g), unit = unit))
+  g.code.push(Instruction(op = op, with = with, handler = handler(g), masked = is_masking(g), unit = unit))
 }
 
 fn push_unit(g: Gen) -> Unit { op(g, "UNIT", Operand.Nothing, 0, unit_type()) }
@@ -2668,27 +2675,28 @@ fn call_target(g: Gen, target: Target) -> Unit {
 }
 
 fn new_label(g: Gen, back: Bool) -> Int {
-  g.labels.set(g.labels.len(), Label(refs = 0, at = -1, stack = None, back = back))
+  g.labels.push(Label(refs = 0, at = -1, stack = None, back = back))
   g.labels.len() - 1
 }
 
-fn label_at(g: Gen, label: Int) -> Label {
-  match g.labels.get(label) {
-    Some(found) => found
-    None => Label(refs = 0, at = -1, stack = None, back = false)
-  }
+/// Count a jump from here to a label.
+fn refer_here(g: Gen, label: Int) -> Unit {
+  refer(g, label, match g.labels[label].stack {
+    Some(types) => types
+    None => stack(g)
+  })
 }
 
 /// Count a jump to a label, which is entered with this stack.
 fn refer(g: Gen, label: Int, types: List<Int>) -> Unit {
-  let was = label_at(g, label)
+  let was = g.labels[label]
   let entered = if was.stack == None { Some(types) } else { was.stack }
-  g.labels.set(label, Label(refs = was.refs + 1, at = was.at, stack = entered, back = was.back))
+  g.labels[label] = Label(refs = was.refs + 1, at = was.at, stack = entered, back = was.back)
 }
 
 fn jump(g: Gen, label: Int) -> Unit {
   if is_dead(g) { return }
-  refer(g, label, stack(g))
+  refer_here(g, label)
   emit(g, "JMP", Operand.Jump(label), false)
   set_dead(g, true)
 }
@@ -2696,8 +2704,8 @@ fn jump(g: Gen, label: Int) -> Unit {
 /// Jump on the Bool on top of the stack: `op` is JTRUE or JFALSE.
 fn branch(g: Gen, op: String, label: Int) -> Unit {
   if is_dead(g) { return }
-  g.stack.set((), below(g, 1))
-  refer(g, label, stack(g))
+  g.stack.pop()
+  refer_here(g, label)
   emit(g, op, Operand.Jump(label), false)
 }
 
@@ -2707,42 +2715,42 @@ fn place(g: Gen, label: Int) -> Unit {
   let last = g.code.len() - 1
   match g.code.get(last) {
     Some(before) => if before.op == "JMP" && before.with == Operand.Jump(label) && cell(g, Cell.Marked) != last + 1 {
-      g.code.remove(last)
-      let was = label_at(g, label)
-      g.labels.set(label, Label(refs = was.refs - 1, at = was.at, stack = was.stack, back = was.back))
+      g.code.pop()
+      let was = g.labels[label]
+      g.labels[label] = Label(refs = was.refs - 1, at = was.at, stack = was.stack, back = was.back)
       set_dead(g, false)
       enter(g, was.stack)
     }
     None => {}
   }
-  let was = label_at(g, label)
+  let was = g.labels[label]
   if was.refs > 0 {
     set_dead(g, false)
     enter(g, was.stack)
   }
   let types = if was.refs == 0 && !is_dead(g) { Some(stack(g)) } else { was.stack }
-  g.labels.set(label, Label(refs = was.refs, at = g.code.len(), stack = types, back = was.back))
+  g.labels[label] = Label(refs = was.refs, at = g.code.len(), stack = types, back = was.back)
   // A label that nothing jumps to yet is a jump target only if it is the head of a loop.
   if was.refs > 0 || was.back { mark(g) }
 }
 
 fn enter(g: Gen, types: Option<List<Int>>) -> Unit {
   match types {
-    Some(types) => g.stack.set((), types)
+    Some(types) => set_stack(g, types)
     None => {}
   }
 }
 
-fn mark(g: Gen) -> Unit { g.cells.set(Cell.Marked, g.code.len()) }
+fn mark(g: Gen) -> Unit { set_cell(g, Cell.Marked, g.code.len()) }
 
 /// A task may suspend only with nothing on the stacks. Move what is below the
 /// top `keep` into slots, and return those with their types, for `unspill`.
 fn spill(g: Gen, keep: Int) -> List<(Int, Int)> {
   let types = stack(g)
   if is_dead(g) || types.len() == keep { return [] }
-  let all = Map<Int, (Int, Int)>.new()
-  for ty in types { all.set(all.len(), (new_slot(g, ty), ty)) }
-  let saved = all.values()
+  let all = Array<(Int, Int)>.new()
+  for ty in types { all.push((new_slot(g, ty), ty)) }
+  let saved = all.to_list()
   for each in saved by -1 {
     let (slot, _) = each
     store(g, slot)
@@ -2770,7 +2778,7 @@ fn unspill(g: Gen, saved: List<(Int, Int)>, result: Int) -> Unit {
 /// Return the value on top of the stack, without what is beneath it.
 fn gen_return(g: Gen) -> Unit {
   if is_dead(g) { return }
-  if stack(g).len() > 1 {
+  if g.stack.len() > 1 {
     let slot = new_slot(g, g.result)
     store(g, slot)
     for _ in stack(g) { drop(g) }
@@ -2800,22 +2808,15 @@ fn trap(g: Gen, message: String) -> Unit {
 // ---- scopes and locals
 
 fn new_slot(g: Gen, ty: Int) -> Int {
-  g.slots.set(g.slots.len(), ty)
+  g.slots.push(ty)
   g.slots.len() - 1
 }
 
 fn open_scope(g: Gen) -> Unit {
-  g.scopes.set(g.scopes.len(), Scope(names = Map<String, Local>.new(), defers = Map<Int, Deferred>.new()))
+  g.scopes.push(Scope(names = Map<String, Local>.new(), defers = Array<Deferred>.new()))
 }
 
-fn scope_at(g: Gen, depth: Int) -> Scope {
-  match g.scopes.get(depth) {
-    Some(scope) => scope
-    None => Scope(names = Map<String, Local>.new(), defers = Map<Int, Deferred>.new())
-  }
-}
-
-fn top_scope(g: Gen) -> Scope { scope_at(g, g.scopes.len() - 1) }
+fn top_scope(g: Gen) -> Scope { g.scopes[g.scopes.len() - 1] }
 
 /// Leave a scope. A handle that a `let` owns must be closed in its block, or
 /// handed on: used other than as the receiver of a method or a wait's source.
@@ -2828,7 +2829,7 @@ fn end_scope(g: Gen) -> Result<Unit, CompileError> {
       None => {}
     }
   }
-  g.scopes.remove(g.scopes.len() - 1)
+  g.scopes.pop()
   Ok(())
 }
 
@@ -2848,7 +2849,7 @@ fn bind_to(g: Gen, slot: Int, name: String, ty: Int, mutable: Bool, pos: Pos) ->
 
 fn lookup(g: Gen, name: String) -> Option<Local> {
   for depth in g.scopes.len() by -1 {
-    let found = scope_at(g, depth).names.get(name)
+    let found = g.scopes[depth].names.get(name)
     if found != None { return found }
   }
   None
@@ -2866,21 +2867,16 @@ fn lookup(g: Gen, name: String) -> Option<Local> {
 
 /// The landing pad for a trap here, or -1.
 fn handler(g: Gen) -> Int {
-  match g.cells.get(Cell.Override) {
-    Some(pad) => if pad > -2 { return pad }
-    None => {}
-  }
+  let pad = cell(g, Cell.Override)
+  if pad > -2 { return pad }
   handler_below(g, g.scopes.len())
 }
 
 /// The landing pad for a trap outside the scopes from `depth` up.
 fn handler_below(g: Gen, depth: Int) -> Int {
   for i in depth by -1 {
-    let defers = scope_at(g, i).defers
-    match defers.get(defers.len() - 1) {
-      Some(deferred) => return deferred.pad
-      None => {}
-    }
+    let defers = g.scopes[i].defers
+    if defers.len() > 0 { return defers[defers.len() - 1].pad }
   }
   -1
 }
@@ -2889,19 +2885,16 @@ fn is_masking(g: Gen) -> Bool { cell(g, Cell.Masking) == 1 }
 
 /// Emit under this handler from here on. Returns what to `restore`.
 fn under(g: Gen, handler: Int, masking: Bool) -> (Int, Int) {
-  let was = (match g.cells.get(Cell.Override) {
-    Some(pad) => pad
-    None => -2
-  }, cell(g, Cell.Masking))
-  g.cells.set(Cell.Override, handler)
-  g.cells.set(Cell.Masking, if masking { 1 } else { 0 })
+  let was = (cell(g, Cell.Override), cell(g, Cell.Masking))
+  set_cell(g, Cell.Override, handler)
+  set_cell(g, Cell.Masking, if masking { 1 } else { 0 })
   was
 }
 
 fn restore(g: Gen, was: (Int, Int)) -> Unit {
   let (pad, masking) = was
-  g.cells.set(Cell.Override, pad)
-  g.cells.set(Cell.Masking, masking)
+  set_cell(g, Cell.Override, pad)
+  set_cell(g, Cell.Masking, masking)
 }
 
 fn load_arguments(g: Gen, deferred: Deferred) -> Unit {
@@ -2914,10 +2907,7 @@ fn load_arguments(g: Gen, deferred: Deferred) -> Unit {
 
 /// The handler once defer `k` of a scope is done: the one before it, or that outside.
 fn pad_before(g: Gen, depth: Int, k: Int) -> Int {
-  match scope_at(g, depth).defers.get(k - 1) {
-    Some(deferred) => deferred.pad
-    None => handler_below(g, depth)
-  }
+  if k > 0 { g.scopes[depth].defers[k - 1].pad } else { handler_below(g, depth) }
 }
 
 /// Make the pending calls of every scope from `depth` up, innermost first. What
@@ -2926,20 +2916,16 @@ fn run_defers(g: Gen, depth: Int) -> Unit {
   if is_dead(g) { return }
   for i in g.scopes.len() by -1 {
     if i < depth { return }
-    let defers = scope_at(g, i).defers
+    let defers = g.scopes[i].defers
     for k in defers.len() by -1 {
-      match defers.get(k) {
-        Some(deferred) => {
-          // Until it is called a trap goes to its own pad, and from then on to the rest.
-          let was = under(g, deferred.pad, true)
-          load_arguments(g, deferred)
-          under(g, pad_before(g, i, k), true)
-          call_target(g, deferred.target)
-          drop(g)
-          restore(g, was)
-        }
-        None => {}
-      }
+      let deferred = defers[k]
+      // Until it is called a trap goes to its own pad, and from then on to the rest.
+      let was = under(g, deferred.pad, true)
+      load_arguments(g, deferred)
+      under(g, pad_before(g, i, k), true)
+      call_target(g, deferred.target)
+      drop(g)
+      restore(g, was)
     }
   }
 }
@@ -2947,7 +2933,7 @@ fn run_defers(g: Gen, depth: Int) -> Unit {
 /// The end of a block: make its deferred calls, and emit its landing pad.
 fn end_defers(g: Gen) -> Unit {
   let depth = g.scopes.len() - 1
-  let defers = scope_at(g, depth).defers
+  let defers = g.scopes[depth].defers
   if defers.len() == 0 { return }
   let after = new_label(g, false)
   let outside = handler_below(g, depth)
@@ -2955,19 +2941,15 @@ fn end_defers(g: Gen) -> Unit {
   let was = under(g, outside, false)
   jump(g, after)
   set_dead(g, false)
-  g.stack.set((), [])
+  set_stack(g, [])
   for k in defers.len() by -1 {
-    match defers.get(k) {
-      Some(deferred) => {
-        g.labels.set(deferred.pad, Label(refs = 0, at = g.code.len(), stack = None, back = false))
-        mark(g)
-        under(g, pad_before(g, depth, k), false)
-        load_arguments(g, deferred)
-        call_target(g, deferred.target)
-        drop(g)
-      }
-      None => {}
-    }
+    let deferred = defers[k]
+    g.labels[deferred.pad] = Label(refs = 0, at = g.code.len(), stack = None, back = false)
+    mark(g)
+    under(g, pad_before(g, depth, k), false)
+    load_arguments(g, deferred)
+    call_target(g, deferred.target)
+    drop(g)
   }
   under(g, outside, false)
   op(g, "RESUME", Operand.Nothing, 0, none())
@@ -3039,15 +3021,26 @@ fn gen_item(g: Gen, e: Expr, last: Bool, exp: Int, rest: List<Expr>) -> Result<I
       }
       None => return Err(problem(e.pos, "unknown variable \(name)"))
     }
+    Put(of, at, value) => {
+      let (ty, item) = gen_indexed(g, of, at, e.pos)?
+      match type_at(g.c.types, ty) {
+        Built("Array", _, _) => {}
+        _ => return Err(problem(e.pos, "only the items of an Array can be replaced, not those of \(shown(g, ty))"))
+      }
+      let made = gen_value(g, value, item)?
+      must(g, made, item, value.pos, "expression")?
+      gen_native(g, "core.index.set", [ty, int_type(), item], unit_type())?
+      drop(g)
+    }
     Defer(call) => {
       not_in_predicates(g, e.pos, "defer")?
       let target = deferred_target(g, call, e.pos)?
       if is_dead(g) { return Ok(none()) }
-      let slots = Map<Int, Int>.new()
-      for param in target.params { slots.set(slots.len(), new_slot(g, param)) }
-      for slot in slots.values() by -1 { store(g, slot) }
+      let slots = Array<Int>.new()
+      for param in target.params { slots.push(new_slot(g, param)) }
+      for slot in slots by -1 { store(g, slot) }
       let defers = top_scope(g).defers
-      defers.set(defers.len(), Deferred(target = target, slots = slots.values(), pad = new_label(g, false)))
+      defers.push(Deferred(target = target, slots = slots.to_list(), pad = new_label(g, false)))
     }
     _ => {
       let ty = gen_expr(g, e, if last { exp } else { none() })?
@@ -3096,12 +3089,13 @@ fn gen_let(g: Gen, e: Expr, rest: List<Expr>) -> Result<Unit, CompileError> {
     }
     (Some(name), None) => {
       if is_call && !mutable && awaits(g, name, ty, rest) {
-        g.cells.set(Cell.Awaited, ty) // the wait that follows takes over the UV instruction just emitted
+        set_cell(g, Cell.Awaited, ty) // the wait that follows takes over the UV instruction just emitted
         return Ok(())
       }
       let view = is_call && cell(g, Cell.Imported) == g.code.len() && cell(g, Cell.Borrowed) == 1
       let is_name = match value.node {
         Name(_, _) => true
+        Index(_, _) => true
         _ => false
       }
       let slot = bind(g, name, ty, mutable, e.pos)?
@@ -3125,7 +3119,7 @@ fn awaits(g: Gen, name: String, ty: Int, rest: List<Expr>) -> Bool {
     Some(ins) => ins.op == "UV"
     None => false
   }
-  if !submits || cell(g, Cell.Marked) == last + 1 || stack(g).len() != 1 { return false }
+  if !submits || cell(g, Cell.Marked) == last + 1 || g.stack.len() != 1 { return false }
   if top_scope(g).names.get(name) != None { return false }
   let next = match rest.get(0) {
     Some(next) => match next.node {
@@ -3222,9 +3216,14 @@ fn gen(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
         _ => false
       }
       if items.len() == 0 && !fits { return Err(problem(e.pos, "an empty list needs a type annotation")) }
-      let args = Map<Int, Arg>.new()
-      for item in items { args.set(args.len(), Arg(name = None, value = item)) }
-      call_operation(g, "core.list.new", args.values(), exp, e.pos, none())
+      let args = Array<Arg>.new()
+      for item in items { args.push(Arg(name = None, value = item)) }
+      call_operation(g, "core.list.new", args.to_list(), exp, e.pos, none())
+    }
+    Index(of, at) => {
+      let (ty, item) = gen_indexed(g, of, at, e.pos)?
+      item_at(g, ty, item)?
+      Ok(item)
     }
     Unary("!", value) => {
       gen_bool(g, value)?
@@ -3273,6 +3272,7 @@ fn gen(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
     Continue => gen_leave(g, false, e.pos)
     Let(_, _, _, _) => Err(problem(e.pos, "let is not an expression"))
     Assign(_, _) => Err(problem(e.pos, "assign is not an expression"))
+    Put(_, _, _) => Err(problem(e.pos, "put is not an expression"))
     Defer(_) => Err(problem(e.pos, "defer is not an expression"))
   }
 }
@@ -3282,7 +3282,7 @@ fn gen_leave(g: Gen, breaks: Bool, pos: Pos) -> Result<Int, CompileError> {
   match g.loops.get(g.loops.len() - 1) {
     Some(inner) => {
       if is_dead(g) { return Ok(never()) }
-      for _ in stack(g).len() - inner.depth { drop(g) }
+      for _ in g.stack.len() - inner.depth { drop(g) }
       run_defers(g, inner.scopes)
       let was = under(g, handler_below(g, inner.scopes), false)
       jump(g, if breaks { inner.done } else { inner.next })
@@ -3323,25 +3323,25 @@ fn decimal(number: String) -> String {
   let negative = byte(number.bytes(), 0) == 45 // '-'
   let src = if negative { number.bytes().slice(1, number.bytes().len()) } else { number.bytes() }
   let hex = src.slice(0, 2) == b"0x"
-  let digits = Map<Int, Int>.new() // the last comes first
+  let digits = Array<Int>.new() // the last comes first
   for digit in (if hex { src.slice(2, src.len()) } else { src }).to_list() {
     let mut carry = hex_digit(digit.to_int())
     for i in digits.len() {
-      let value = number_at(digits, i) * (if hex { 16 } else { 10 }) + carry
-      digits.set(i, value % 10)
+      let value = digits[i] * (if hex { 16 } else { 10 }) + carry
+      digits[i] = value % 10
       carry = value / 10
     }
     loop {
       if carry == 0 { break }
-      digits.set(digits.len(), carry % 10)
+      digits.push(carry % 10)
       carry = carry / 10
     }
   }
   if digits.len() == 0 { return "0" }
-  let parts = Map<Int, String>.new()
-  if negative { parts.set(0, "-") }
-  for digit in digits.values() by -1 { parts.set(parts.len(), digit.to_string()) }
-  String.join(parts.values(), "")
+  let parts = Array<String>.new()
+  if negative { parts.push("-") }
+  for digit in digits by -1 { parts.push(digit.to_string()) }
+  String.join(parts.to_list(), "")
 }
 
 fn gen_text(g: Gen, pieces: List<Piece>) -> Result<Int, CompileError> {
@@ -3527,9 +3527,9 @@ fn gen_loop(g: Gen, body: Expr, pos: Pos) -> Result<Int, CompileError> {
 }
 
 fn gen_body(g: Gen, body: Expr, done: Int, next: Int) -> Result<Unit, CompileError> {
-  g.loops.set(g.loops.len(), Loop(done = done, next = next, depth = stack(g).len(), scopes = g.scopes.len()))
+  g.loops.push(Loop(done = done, next = next, depth = g.stack.len(), scopes = g.scopes.len()))
   if gen_expr(g, body, none())? != never() { drop(g) }
-  g.loops.remove(g.loops.len() - 1)
+  g.loops.pop()
   Ok(())
 }
 
@@ -3537,13 +3537,43 @@ fn gen_body(g: Gen, body: Expr, done: Int, next: Int) -> Result<Unit, CompileErr
 /// leaves out. `by` says how far to move each time: less than 0 starts at the
 /// last item or number. Counting down, the index is one more than the position,
 /// so the loop goes on while it is over 0.
+/// Push what an index is of and where. Returns its type, and its items'.
+fn gen_indexed(g: Gen, of: Expr, at: Expr, pos: Pos) -> Result<(Int, Int), CompileError> {
+  not_in_predicates(g, pos, "indexing")?
+  let ty = gen_value(g, of, none())?
+  let item = match type_at(g.c.types, ty) {
+    Built("List", item, _) => item
+    Built("Array", item, _) => item
+    Built("Map", _, _) =>
+      return Err(problem(pos, "\(shown(g, ty)) cannot be indexed; use get, since a key may be missing"))
+    _ => {
+      if ty != bytes_type() { return Err(problem(pos, "\(shown(g, ty)) cannot be indexed")) }
+      byte_type()
+    }
+  }
+  let made = gen_value(g, at, int_type())?
+  must(g, made, int_type(), at.pos, "index")?
+  Ok((ty, item))
+}
+
+/// Load an item, with what holds it and where on the stack. Traps if there is none.
+fn item_at(g: Gen, ty: Int, item: Int) -> Result<Unit, CompileError> {
+  match type_at(g.c.types, ty) {
+    Built("List", _, _) => { op(g, "LIST_AT", Operand.Nothing, 2, item); Ok(()) }
+    Built(_, _, _) => gen_native(g, "core.index.array", [ty, int_type()], item)
+    _ => gen_native(g, "core.index.bytes", [ty, int_type()], item)
+  }
+}
+
 fn gen_for(g: Gen, name: String, over: Expr, by: Option<Step>, body: Expr, pos: Pos) -> Result<Int, CompileError> {
   let ty = gen_value(g, over, none())?
   let counts = ty == int_type()
+  let mut grows = false
   let element = match type_at(g.c.types, ty) {
     Built("List", element, _) => element
+    Built("Array", element, _) => { grows = true; element }
     _ => {
-      if !counts { return Err(problem(over.pos, "for needs a List or an Int, found \(shown(g, ty))")) }
+      if !counts { return Err(problem(over.pos, "for needs a List, an Array or an Int, found \(shown(g, ty))")) }
       not_in_predicates(g, over.pos, "counting")?
       ty
     }
@@ -3558,14 +3588,23 @@ fn gen_for(g: Gen, name: String, over: Expr, by: Option<Step>, body: Expr, pos: 
   }
   let down = step < 0
   let (items, index) = (new_slot(g, ty), new_slot(g, int_type()))
+  // An array's length is read once: what the loop adds is not visited, and an
+  // item that is gone by its turn traps.
+  let size = if grows { new_slot(g, int_type()) } else { items }
+  let size_type = if grows { int_type() } else { ty }
   let (head, next) = (new_label(g, true), new_label(g, false))
   let end = new_label(g, false)
   store(g, items)
-  if down { load_length(g, items, ty) } else { push_int(g, 0) }
+  if grows {
+    load(g, items, ty)
+    gen_native(g, "core.array.len", [ty], int_type())?
+    store(g, size)
+  }
+  if down { load_length(g, size, size_type) } else { push_int(g, 0) }
   store(g, index)
   place(g, head)
   load(g, index, int_type())
-  if down { push_int(g, 0) } else { load_length(g, items, ty) }
+  if down { push_int(g, 0) } else { load_length(g, size, size_type) }
   op(g, if down { "IGT" } else { "ILT" }, Operand.Nothing, 2, bool_type())
   branch(g, "JFALSE", end)
   open_scope(g)
@@ -3578,7 +3617,7 @@ fn gen_for(g: Gen, name: String, over: Expr, by: Option<Step>, body: Expr, pos: 
       push_int(g, 1)
       op(g, "ISUB", Operand.Nothing, 2, int_type())
     }
-    if !counts { op(g, "LIST_AT", Operand.Nothing, 2, element) } // in range: the index was just compared with the length
+    if !counts { item_at(g, ty, element)? } // a list's is in range: the index was just compared with the length
     store(g, bind(g, name, element, false, pos)?)
   }
   gen_body(g, body, end, next)?
@@ -3586,7 +3625,7 @@ fn gen_for(g: Gen, name: String, over: Expr, by: Option<Step>, body: Expr, pos: 
   place(g, next)
   if counts && step > 1 {
     // The next number may not fit an Int: stop if that is as far as n, or further.
-    load_length(g, items, ty)
+    load_length(g, size, size_type)
     load(g, index, int_type())
     op(g, "ISUB", Operand.Nothing, 2, int_type())
     push_int(g, step)
@@ -3715,9 +3754,9 @@ fn case_number(cases: List<Case>, name: String) -> Int {
 fn makers_of(t: Types, ty: Int) -> Option<List<Maker>> {
   match cases_of(t, ty) {
     Some(cases) => {
-      let makers = Map<Int, Maker>.new()
-      for case in cases { makers.set(makers.len(), Maker(name = case.name, parts = case.fields)) }
-      return Some(makers.values())
+      let makers = Array<Maker>.new()
+      for case in cases { makers.push(Maker(name = case.name, parts = case.fields)) }
+      return Some(makers.to_list())
     }
     None => {}
   }
@@ -3746,11 +3785,11 @@ fn is_useful(t: Types, rows: List<List<Form>>, forms: List<Form>, types: List<In
     Any => {}
   }
   let present = Set<String>.new()
-  let open = Map<Int, List<Form>>.new()
+  let open = Array<List<Form>>.new()
   for row in rows {
     match row.get(0) {
       Some(Made(name, _)) => present.insert(name)
-      _ => open.set(open.len(), row.slice(1, row.len()))
+      _ => open.push(row.slice(1, row.len()))
     }
   }
   let mut covered = makers != None
@@ -3759,7 +3798,7 @@ fn is_useful(t: Types, rows: List<List<Form>>, forms: List<Form>, types: List<In
     for maker in all_makers(makers) { if is_useful_as(t, rows, forms, types, maker) { return true } }
     return false
   }
-  is_useful(t, open.values(), forms.slice(1, forms.len()), types.slice(1, types.len()))
+  is_useful(t, open.to_list(), forms.slice(1, forms.len()), types.slice(1, types.len()))
 }
 
 fn all_makers(makers: Option<List<Maker>>) -> List<Maker> {
@@ -3771,17 +3810,17 @@ fn all_makers(makers: Option<List<Maker>>) -> List<Maker> {
 
 /// The same question, for values whose first is made by `maker`.
 fn is_useful_as(t: Types, rows: List<List<Form>>, forms: List<Form>, types: List<Int>, maker: Maker) -> Bool {
-  let opened = Map<Int, List<Form>>.new()
+  let opened = Array<List<Form>>.new()
   for row in rows {
     match open_form(row, maker) {
-      Some(row) => opened.set(opened.len(), row)
+      Some(row) => opened.push(row)
       None => {}
     }
   }
   let mut all = maker.parts
   for ty in types.slice(1, types.len()) { all = all.append(ty) }
   match open_form(forms, maker) {
-    Some(forms) => is_useful(t, opened.values(), forms, all)
+    Some(forms) => is_useful(t, opened.to_list(), forms, all)
     None => false
   }
 }
@@ -3850,9 +3889,9 @@ fn check_pattern(g: Gen, p: Pattern, ty: Int, names: Set<String>) -> Result<Form
           if args.len() != case.fields.len() {
             return Err(problem(p.pos, "\(name) has \(case.fields.len()) field(s), the pattern has \(args.len())"))
           }
-          let forms = Map<Int, Form>.new()
-          for arg in args { forms.set(forms.len(), check_pattern(g, arg, part_at(case.fields, forms.len()), names)?) }
-          Ok(Form.Made(name, forms.values()))
+          let forms = Array<Form>.new()
+          for arg in args { forms.push(check_pattern(g, arg, part_at(case.fields, forms.len()), names)?) }
+          Ok(Form.Made(name, forms.to_list()))
         }
         None => Err(problem(p.pos, "\(shown(g, ty)) has no case \(name)"))
       }
@@ -3893,31 +3932,31 @@ fn gen_pattern(g: Gen, p: Pattern, ty: Int, miss: Int) -> Result<Unit, CompileEr
         None => []
       }
       // SWITCH replaces the value with the fields of whichever case it holds.
-      let labels = Map<Int, Int>.new()
-      for _ in cases { labels.set(labels.len(), new_label(g, false)) }
+      let labels = Array<Int>.new()
+      for _ in cases { labels.push(new_label(g, false)) }
       if !is_dead(g) {
         let rest = below(g, 1)
         let mut i = 0
         for case in cases {
           let mut entered = rest
           for field in case.fields { entered = entered.append(field) }
-          refer(g, number_at(labels, i), entered)
+          refer(g, labels[i], entered)
           i = i + 1
         }
-        emit(g, "SWITCH", Operand.Cases(type_id(g.c, ty), labels.values()), false)
+        emit(g, "SWITCH", Operand.Cases(type_id(g.c, ty), labels.to_list()), false)
         set_dead(g, true)
       }
       let wanted = case_number(cases, name)
       let mut i = 0
       for case in cases {
         if i != wanted {
-          place(g, number_at(labels, i))
+          place(g, labels[i])
           for _ in case.fields { drop(g) }
           jump(g, miss)
         }
         i = i + 1
       }
-      place(g, number_at(labels, wanted))
+      place(g, labels[wanted])
       match cases.get(wanted) {
         Some(case) => gen_fields(g, args, case.fields, miss)?
         None => {}
@@ -3964,15 +4003,15 @@ fn gen_fields(g: Gen, patterns: List<Pattern>, types: List<Int>, miss: Int) -> R
 
 fn gen_match(g: Gen, subject: Expr, arms: List<Arm>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
   let ty = gen_value(g, subject, none())?
-  let rows = Map<Int, List<Form>>.new()
+  let rows = Array<List<Form>>.new()
   for arm in arms {
     let row = [check_pattern(g, arm.pattern, ty, Set<String>.new())?]
-    if !is_useful(g.c.types, rows.values(), row, [ty]) {
+    if !is_useful(g.c.types, rows.to_list(), row, [ty]) {
       return Err(problem(arm.pos, "this arm can never match; earlier arms cover it"))
     }
-    rows.set(rows.len(), row)
+    rows.push(row)
   }
-  if is_useful(g.c.types, rows.values(), [Form.Any], [ty]) {
+  if is_useful(g.c.types, rows.to_list(), [Form.Any], [ty]) {
     return Err(problem(pos, "match on \(shown(g, ty)) is not exhaustive"))
   }
   let (slot, end) = (new_slot(g, ty), new_label(g, false))
@@ -4019,10 +4058,10 @@ record Awaiting { arm: WaitArm; event: Event; fields: List<Int> }
 
 fn gen_wait(g: Gen, arms: List<WaitArm>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
   let taken = cell(g, Cell.Awaited)
-  g.cells.set(Cell.Awaited, -1)
+  set_cell(g, Cell.Awaited, -1)
   task_only(g, pos, "wait")?
   let seen = Set<(String, String)>.new()
-  let resolved = Map<Int, Awaiting>.new()
+  let resolved = Array<Awaiting>.new()
   for arm in arms {
     let (slot, ty) = if taken >= 0 { (-1, taken) } else {
       match lookup(g, arm.source) {
@@ -4044,14 +4083,14 @@ fn gen_wait(g: Gen, arms: List<WaitArm>, exp: Int, pos: Pos) -> Result<Int, Comp
     }
     seen.insert((arm.source, arm.kind))
     let event = Event(slot = slot, kind = number, to = new_label(g, false))
-    resolved.set(resolved.len(), Awaiting(arm = arm, event = event, fields = fields))
+    resolved.push(Awaiting(arm = arm, event = event, fields = fields))
   }
-  if taken >= 0 { gen_await(g, resolved.values()) }
+  if taken >= 0 { gen_await(g, resolved.to_list()) }
   let saved = spill(g, 0)
   if !is_dead(g) {
     // Each target starts with exactly the fields of its kind of event on the stack.
     let events = Map<Int, Event>.new()
-    for each in resolved.values() {
+    for each in resolved {
       refer(g, each.event.to, each.fields)
       events.set(events.len(), each.event)
     }
@@ -4060,7 +4099,7 @@ fn gen_wait(g: Gen, arms: List<WaitArm>, exp: Int, pos: Pos) -> Result<Int, Comp
   }
   let end = new_label(g, false)
   let mut result = never()
-  for each in resolved.values() {
+  for each in resolved {
     let arm = each.arm
     place(g, each.event.to)
     open_scope(g)
@@ -4092,18 +4131,18 @@ fn gen_await(g: Gen, arms: List<Awaiting>) -> Unit {
     }
     None => -1
   }
-  g.code.remove(last)
-  g.stack.set((), below(g, 1))
-  let targets = Map<Int, Int>.new()
+  g.code.pop()
+  g.stack.pop()
+  let targets = Array<Int>.new()
   for number in arms.len() {
     for each in arms {
       if each.event.kind == number {
         refer(g, each.event.to, each.fields)
-        targets.set(number, each.event.to)
+        targets.push(each.event.to)
       }
     }
   }
-  emit(g, "AWAIT", Operand.Cases(submitted, targets.values()), false)
+  emit(g, "AWAIT", Operand.Cases(submitted, targets.to_list()), false)
   set_dead(g, true)
 }
 
@@ -4123,6 +4162,13 @@ fn type_of_name(c: Compiler, e: Expr) -> Result<Int, CompileError> {
       resolve(c, TypeExpr(kind = TypeKind.Named(name, args), pos = e.pos))
     }
     _ => Ok(none())
+  }
+}
+
+fn is_bare_array(e: Expr) -> Bool {
+  match e.node {
+    Name("Array", None) => true
+    _ => false
   }
 }
 
@@ -4209,16 +4255,16 @@ fn construct(g: Gen, name: String, of: Int, args: List<Arg>, exp: Int, pos: Pos)
 
 /// Every enum that declares a case with this name.
 fn enums_with(c: Compiler, name: String) -> List<Int> {
-  let found = Map<Int, Int>.new()
+  let found = Array<Int>.new()
   for types in [c.user_types.values(), c.standard.values()] {
     for ty in types {
       match declared_at(c.types, ty).shape {
-        Cases(cases) => if case_number(cases, name) >= 0 { found.set(found.len(), ty) }
+        Cases(cases) => if case_number(cases, name) >= 0 { found.push(ty) }
         _ => {}
       }
     }
   }
-  found.values()
+  found.to_list()
 }
 
 fn gen_arguments(g: Gen, args: List<Arg>, params: List<Int>, pos: Pos) -> Result<Unit, CompileError> {
@@ -4270,6 +4316,9 @@ fn gen_call(g: Gen, callee: Expr, args: List<Arg>, exp: Int, pos: Pos) -> Result
     }
     Member(of, name) => {
       if is_free_name(g, of) {
+        if name == "from_list" && is_bare_array(of) { // the list says what is in it
+          return call_operation(g, "core.array.from_list", args, exp, pos, none())
+        }
         let ty = type_of_name(g.c, of)?
         if ty != none() { return gen_static(g, ty, name, args, exp, pos) }
         let target = operation_target(g, of, name, args, exp, pos)?
@@ -4373,6 +4422,7 @@ fn family(t: Types, ty: Int) -> String {
     "Byte" => "core.byte"
     "Int" => "core.int"
     "List" => "core.list"
+    "Array" => "core.array"
     "Map" => "core.map"
     "Set" => "core.set"
     _ => ""
@@ -4386,7 +4436,8 @@ fn gen_static(g: Gen, ty: Int, name: String, args: List<Arg>, exp: Int, pos: Pos
     None => {}
   }
   let family = family(g.c.types, ty)
-  if name == "new" && (family == "core.map" || family == "core.set") {
+  if name == "from_list" && family == "core.array" { return call_operation(g, "core.array.from_list", args, ty, pos, none()) }
+  if name == "new" && (family == "core.map" || family == "core.set" || family == "core.array") {
     return call_operation(g, "\(family).new", args, ty, pos, none())
   }
   if name == "decode" || name == "decode_json" {
@@ -4527,7 +4578,7 @@ fn deferred_target(g: Gen, call: Expr, pos: Pos) -> Result<Target, CompileError>
       prepare(g, builtin(name), args, none(), call.pos, none())?
     }
     Member(of, name) => if is_free_name(g, of) {
-      if type_of_name(g.c, of)? != none() { return Err(not_deferred(call.pos, "a type operation")) }
+      if (name == "from_list" && is_bare_array(of)) || type_of_name(g.c, of)? != none() { return Err(not_deferred(call.pos, "a type operation")) }
       operation_target(g, of, name, args, none(), call.pos)?
     } else {
       let ty = gen_receiver(g, of, name)?
@@ -4576,7 +4627,7 @@ fn call_operation(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, rece
 
 fn finish_operation(g: Gen, target: Target) -> Unit {
   call_target(g, target)
-  g.cells.set(Cell.Imported, g.code.len())
+  set_cell(g, Cell.Imported, g.code.len())
 }
 
 /// Generate the arguments of an operation, and pick its overload by their types.
@@ -4621,11 +4672,11 @@ fn prepare(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, receiver: I
         None => none()
       }
     }
-    let fitting = Map<Int, Candidate>.new()
+    let fitting = Array<Candidate>.new()
     for candidate in candidates {
-      if unify(types, part_at(candidate.params, i), ty, candidate.binds) { fitting.set(fitting.len(), candidate) }
+      if unify(types, part_at(candidate.params, i), ty, candidate.binds) { fitting.push(candidate) }
     }
-    candidates = fitting.values()
+    candidates = fitting.to_list()
     if candidates.len() == 0 {
       return Err(problem(pos, "\(key) does not accept \(shown(g, ty)) as argument \(i + 1)"))
     }
@@ -4640,10 +4691,10 @@ fn prepare(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, receiver: I
       if result == none() { return Err(problem(pos, "cannot infer the result type of \(key); add a type annotation")) }
       let pure = is_pure(types, operation, chosen.binds)
       if g.is_pure && !pure { return Err(problem(pos, "\(key) is not allowed in validator code")) }
-      let params = Map<Int, Int>.new()
-      for param in chosen.params { params.set(params.len(), substitute(types, param, chosen.binds)) }
-      let made = Import(host = operation.host, key = key, params = params.values(), result = result, pure = pure)
-      g.cells.set(Cell.Borrowed, if borrows(key) { 1 } else { 0 })
+      let params = Array<Int>.new()
+      for param in chosen.params { params.push(substitute(types, param, chosen.binds)) }
+      let made = Import(host = operation.host, key = key, params = params.to_list(), result = result, pure = pure)
+      set_cell(g, Cell.Borrowed, if borrows(key) { 1 } else { 0 })
       Ok(Target(op = operation_op(operation), index = import_id(g.c, made), params = made.params, result = result))
     }
     _ => Err(problem(pos, "call to \(key) is ambiguous"))
@@ -4689,20 +4740,20 @@ fn optimise(function: Function) -> Function {
 /// One round of rewrites, or None if there is nothing to do.
 fn improve(function: Function) -> Option<Function> {
   let mut now = function
-  let mut code = numbered(now.code)
+  let mut code = Array.from_list(now.code)
   let mut changed = thread_jumps(code)
   if remove_unreached(code, now.cleanups) {
     now = compact(now, code)
-    code = numbered(now.code)
+    code = Array.from_list(now.code)
     changed = true
   }
   if remove_dead_stores(code, now.cleanups) {
     now = compact(now, code)
-    code = numbered(now.code)
+    code = Array.from_list(now.code)
     changed = true
   }
   let targeted = Set<Int>.new()
-  for ins in code.values() { for to in targets(ins) { targeted.insert(to) } }
+  for ins in code { for to in targets(ins) { targeted.insert(to) } }
   for range in now.cleanups {
     targeted.insert(range.start)
     targeted.insert(range.end)
@@ -4716,11 +4767,6 @@ fn improve(function: Function) -> Option<Function> {
   if changed { Some(compact(now, code)) } else { None }
 }
 
-fn numbered(code: List<Instruction>) -> Map<Int, Instruction> {
-  let made = Map<Int, Instruction>.new()
-  for ins in code { made.set(made.len(), ins) }
-  made
-}
 
 fn instruction(op: String, with: Operand) -> Instruction {
   Instruction(op = op, with = with, handler = -1, masked = false, unit = false)
@@ -4728,11 +4774,9 @@ fn instruction(op: String, with: Operand) -> Instruction {
 
 fn gone() -> Instruction { instruction("", Operand.Nothing) }
 
-fn instruction_at(code: Map<Int, Instruction>, i: Int) -> Instruction {
-  match code.get(i) {
-    Some(ins) => ins
-    None => gone()
-  }
+/// The instruction at `i`, or one that is gone where there is none.
+fn instruction_at(code: Array<Instruction>, i: Int) -> Instruction {
+  if i >= 0 && i < code.len() { code[i] } else { gone() }
 }
 
 /// Where an instruction can jump to.
@@ -4741,29 +4785,29 @@ fn targets(ins: Instruction) -> List<Int> {
     Jump(to) => [to]
     Cases(_, all) => all
     Events(events) => {
-      let all = Map<Int, Int>.new()
-      for event in events { all.set(all.len(), event.to) }
-      all.values()
+      let all = Array<Int>.new()
+      for event in events { all.push(event.to) }
+      all.to_list()
     }
     _ => []
   }
 }
 
 /// The instruction with each target replaced by what `moved` has for it.
-fn retarget(ins: Instruction, moved: Map<Int, Int>) -> Instruction {
+fn retarget(ins: Instruction, moved: Array<Int>) -> Instruction {
   match ins.with {
-    Jump(to) => instruction(ins.op, Operand.Jump(number_at(moved, to)))
+    Jump(to) => instruction(ins.op, Operand.Jump(moved[to]))
     Cases(of, all) => {
-      let made = Map<Int, Int>.new()
-      for to in all { made.set(made.len(), number_at(moved, to)) }
-      instruction(ins.op, Operand.Cases(of, made.values()))
+      let made = Array<Int>.new()
+      for to in all { made.push(moved[to]) }
+      instruction(ins.op, Operand.Cases(of, made.to_list()))
     }
     Events(events) => {
-      let made = Map<Int, Event>.new()
+      let made = Array<Event>.new()
       for event in events {
-        made.set(made.len(), Event(slot = event.slot, kind = event.kind, to = number_at(moved, event.to)))
+        made.push(Event(slot = event.slot, kind = event.kind, to = moved[event.to]))
       }
-      instruction(ins.op, Operand.Events(made.values()))
+      instruction(ins.op, Operand.Events(made.to_list()))
     }
     _ => ins
   }
@@ -4787,54 +4831,56 @@ fn ends(op: String) -> Bool {
 
 /// Leave out the instructions that are gone. A jump to one goes to the next
 /// that stays, and a range that lost all of its own goes too.
-fn compact(function: Function, code: Map<Int, Instruction>) -> Function {
-  let moved = Map<Int, Int>.new()
-  let kept = Map<Int, Instruction>.new()
+fn compact(function: Function, code: Array<Instruction>) -> Function {
+  let moved = Array<Int>.new()
+  let kept = Array<Instruction>.new()
   for i in code.len() {
-    moved.set(i, kept.len())
-    let ins = instruction_at(code, i)
-    if !ins.op.is_empty() { kept.set(kept.len(), ins) }
+    moved.push(kept.len())
+    let ins = code[i]
+    if !ins.op.is_empty() { kept.push(ins) }
   }
-  moved.set(code.len(), kept.len())
-  let made = Map<Int, Instruction>.new()
-  for ins in kept.values() { made.set(made.len(), retarget(ins, moved)) }
+  moved.push(kept.len())
+  let made = Array<Instruction>.new()
+  for ins in kept { made.push(retarget(ins, moved)) }
   Function(
     name = function.name, mode = function.mode, params = function.params, result = function.result,
-    slots = function.slots, code = made.values(), cleanups = moved_ranges(function.cleanups, moved),
+    slots = function.slots, code = made.to_list(), cleanups = moved_ranges(function.cleanups, moved),
     masked = moved_ranges(function.masked, moved)
   )
 }
 
-fn moved_ranges(ranges: List<Range>, moved: Map<Int, Int>) -> List<Range> {
-  let made = Map<Int, Range>.new()
+fn moved_ranges(ranges: List<Range>, moved: Array<Int>) -> List<Range> {
+  let made = Array<Range>.new()
   for range in ranges {
-    let (start, end) = (number_at(moved, range.start), number_at(moved, range.end))
-    if start < end { made.set(made.len(), Range(start = start, end = end, handler = number_at(moved, range.handler))) }
+    let (start, end) = (moved[range.start], moved[range.end])
+    let handler = if range.handler < 0 { -1 } else { moved[range.handler] } // a masked range has none
+    if start < end { made.push(Range(start = start, end = end, handler = handler)) }
   }
-  made.values()
+  made.to_list()
 }
 
 /// A jump to a JMP goes straight to where that one goes.
-fn thread_jumps(code: Map<Int, Instruction>) -> Bool {
+fn thread_jumps(code: Array<Instruction>) -> Bool {
   let mut changed = false
+  let moved = Array<Int>.new() // only what the instruction at hand jumps to
+  for _ in code.len() { moved.push(-1) }
   for i in code.len() {
-    let ins = instruction_at(code, i)
-    let moved = Map<Int, Int>.new()
+    let ins = code[i]
     let mut differs = false
     for to in targets(ins) {
       let end = follow(code, to)
-      moved.set(to, end)
+      moved[to] = end
       if end != to { differs = true }
     }
     if differs {
-      code.set(i, retarget(ins, moved))
+      code[i] = retarget(ins, moved)
       changed = true
     }
   }
   changed
 }
 
-fn follow(code: Map<Int, Instruction>, from: Int) -> Int {
+fn follow(code: Array<Instruction>, from: Int) -> Int {
   let mut at = from
   let mut hops = 0
   loop {
@@ -4853,16 +4899,16 @@ fn jump_target(ins: Instruction) -> Int {
   }
 }
 
-fn remove_unreached(code: Map<Int, Instruction>, cleanups: List<Range>) -> Bool {
+fn remove_unreached(code: Array<Instruction>, cleanups: List<Range>) -> Bool {
   let reached = Set<Int>.new()
-  let queue = Map<Int, Int>.new()
+  let queue = Array<Int>.new()
   visit(0, reached, queue)
   for range in cleanups { visit(range.handler, reached, queue) }
   let mut next = 0
   loop {
     if next >= queue.len() { break }
-    let i = number_at(queue, next)
-    let ins = instruction_at(code, i)
+    let i = queue[next]
+    let ins = code[i]
     for to in targets(ins) { visit(to, reached, queue) }
     if !ends(ins.op) && i + 1 < code.len() { visit(i + 1, reached, queue) }
     next = next + 1
@@ -4870,7 +4916,7 @@ fn remove_unreached(code: Map<Int, Instruction>, cleanups: List<Range>) -> Bool 
   let mut changed = false
   for i in code.len() {
     if !reached.contains(i) {
-      code.set(i, gone())
+      code[i] = gone()
       changed = true
     }
   }
@@ -4878,18 +4924,18 @@ fn remove_unreached(code: Map<Int, Instruction>, cleanups: List<Range>) -> Bool 
 }
 
 /// Put a number in the queue, the first time it is met.
-fn visit(number: Int, met: Set<Int>, queue: Map<Int, Int>) -> Unit {
+fn visit(number: Int, met: Set<Int>, queue: Array<Int>) -> Unit {
   if met.contains(number) { return }
   met.insert(number)
-  queue.set(queue.len(), number)
+  queue.push(number)
 }
 
 /// Try each rewrite on the instructions that begin at `i`.
-fn rewrite(code: Map<Int, Instruction>, targeted: Set<Int>, i: Int) -> Bool {
-  let a = instruction_at(code, i)
+fn rewrite(code: Array<Instruction>, targeted: Set<Int>, i: Int) -> Bool {
+  let a = code[i]
   if a.op.is_empty() { return false }
   if a.op == "JMP" && jump_target(a) == i + 1 {
-    code.set(i, gone())
+    code[i] = gone()
     return true
   }
   let b = instruction_at(code, i + 1)
@@ -4911,7 +4957,7 @@ fn rewrite(code: Map<Int, Instruction>, targeted: Set<Int>, i: Int) -> Bool {
     if b.op == "JMP" && alone && instruction_at(code, jump_target(b)).op == undo {
       let after = jump_target(b) + 1
       targeted.insert(after)
-      code.set(i, gone())
+      code[i] = gone()
       return fuse(code, i + 1, 1, instruction("JMP", Operand.Jump(after)))
     }
   }
@@ -4943,8 +4989,8 @@ fn rewrite(code: Map<Int, Instruction>, targeted: Set<Int>, i: Int) -> Bool {
 }
 
 /// Put one instruction in the place of `count`.
-fn fuse(code: Map<Int, Instruction>, i: Int, count: Int, with: Instruction) -> Bool {
-  for k in count { code.set(i + k, if k == 0 { with } else { gone() }) }
+fn fuse(code: Array<Instruction>, i: Int, count: Int, with: Instruction) -> Bool {
+  for k in count { code[i + k] = if k == 0 { with } else { gone() } }
   true
 }
 
@@ -5003,9 +5049,9 @@ fn reads(ins: Instruction) -> List<Int> {
     One(slot) => if ins.op == "GET" || ins.op == "GETR" { [slot] } else { [] }
     Two(slot, _) => if ins.op == "INC" { [slot] } else { [] } // it can trap, so it always stays
     Events(events) => {
-      let slots = Map<Int, Int>.new()
-      for event in events { slots.set(slots.len(), event.slot) }
-      slots.values()
+      let slots = Array<Int>.new()
+      for event in events { slots.push(event.slot) }
+      slots.to_list()
     }
     _ => []
   }
@@ -5023,18 +5069,24 @@ fn writes(ins: Instruction) -> Int {
 fn is_store(op: String) -> Bool { op == "SET" || op == "SETR" || op == "TEE" || op == "TEER" }
 
 /// The instructions that can come after instruction `i`, unless it traps.
-fn successors(code: Map<Int, Instruction>, i: Int) -> List<Int> {
-  let ins = instruction_at(code, i)
+fn successors(code: Array<Instruction>, i: Int) -> List<Int> {
+  let ins = code[i]
   if ends(ins.op) || i + 1 >= code.len() { targets(ins) } else { targets(ins).append(i + 1) }
 }
 
-/// What is live after each instruction that writes a slot, and which stores
-/// write one that is not.
-record Live { after: Map<Int, List<Int>>; dead: List<Int> }
+/// Each instruction that writes a slot with what is live after it, and the stores
+/// that write one that is not.
+record Live { after: List<Written>; dead: List<Int> }
+
+record Written { at: Int; live: List<Int> }
+
+/// The instructions from `start` up to `end`, which run in order. `live` and
+/// `written` are slots: those live at the start, and those that it writes.
+record Straight { start: Int; end: Int; live: Set<Int>; written: Set<Int>; before: Array<Straight>; guarded: Array<Straight> }
 
 /// Where control can come in, or a range of a table begins or ends: from each
 /// of these to the next, instructions run in order and unwind to one place.
-fn block_starts(code: Map<Int, Instruction>, cleanups: List<Range>) -> List<Int> {
+fn block_starts(code: Array<Instruction>, cleanups: List<Range>) -> List<Int> {
   let starts = Set<Int>.new()
   starts.insert(0)
   for range in cleanups {
@@ -5043,130 +5095,95 @@ fn block_starts(code: Map<Int, Instruction>, cleanups: List<Range>) -> List<Int>
     starts.insert(range.handler)
   }
   let mut i = 0
-  for ins in code.values() {
+  for ins in code {
     i = i + 1
     let to = targets(ins)
     for start in to { starts.insert(start) }
     if to.len() > 0 || ends(ins.op) { starts.insert(i) }
   }
-  let made = Map<Int, Int>.new()
-  for at in code.len() { if starts.contains(at) { made.set(made.len(), at) } }
-  made.values()
+  let made = Array<Int>.new()
+  for at in code.len() { if starts.contains(at) { made.push(at) } }
+  made.to_list()
 }
 
 /// This finds what is live at the start of each block first, going back from
 /// the blocks that read a slot to those that do not write it, and then goes
 /// back through the instructions of each.
-fn liveness(code: Map<Int, Instruction>, cleanups: List<Range>) -> Live {
+fn liveness(code: Array<Instruction>, cleanups: List<Range>) -> Live {
   let starts = block_starts(code, cleanups)
-  let live = Map<Int, Set<Int>>.new()
-  let written = Map<Int, Set<Int>>.new()
-  let before = Map<Int, List<Int>>.new() // the blocks that can go on to this one
-  let guarded = Map<Int, List<Int>>.new() // the blocks that unwind to this one
-  let queue = Map<Int, (Int, Int)>.new()
-  let mut number = 0
-  for start in starts {
-    number = number + 1
-    let end = end_of(starts, number, code)
-    let writing = Set<Int>.new()
-    live.set(start, Set<Int>.new())
-    written.set(start, writing)
-    let mut i = start
-    loop {
-      let ins = instruction_at(code, i)
-      for slot in reads(ins) { if !writing.contains(slot) { make_live(live, queue, start, slot) } }
+  let blocks = Array<Straight>.new()
+  let number = Array<Int>.new() // of the block that an instruction is in
+  for k in starts.len() {
+    let end = if k + 1 < starts.len() { starts[k + 1] } else { code.len() }
+    blocks.push(Straight(
+      start = starts[k], end = end, live = Set<Int>.new(), written = Set<Int>.new(),
+      before = Array<Straight>.new(), guarded = Array<Straight>.new() // the blocks that go on to this one, or unwind to it
+    ))
+    for _ in end - starts[k] { number.push(k) }
+  }
+  let queue = Array<(Straight, Int)>.new()
+  for block in blocks {
+    for at in block.end - block.start {
+      let ins = code[block.start + at]
+      for slot in reads(ins) { if !block.written.contains(slot) { make_live(queue, block, slot) } }
       let slot = writes(ins)
-      if slot >= 0 { writing.insert(slot) }
-      i = i + 1
-      if i >= end { break }
+      if slot >= 0 { block.written.insert(slot) }
     }
-    for next in successors(code, end - 1) { before.set(next, list_at(before, next).append(start)) }
+    for next in successors(code, block.end - 1) { blocks[number[next]].before.push(block) }
     for range in cleanups {
-      if range.start <= start && start < range.end {
-        guarded.set(range.handler, list_at(guarded, range.handler).append(start))
-      }
+      if range.start <= block.start && block.start < range.end { blocks[number[range.handler]].guarded.push(block) }
     }
   }
   let mut next = 0
   loop {
-    let (at, slot) = match queue.get(next) {
-      Some(pair) => pair
-      None => break
-    }
-    for from in list_at(before, at) { if !slots_at(written, from).contains(slot) { make_live(live, queue, from, slot) } }
-    for from in list_at(guarded, at) { make_live(live, queue, from, slot) }
+    if next == queue.len() { break }
+    let (block, slot) = queue[next]
+    for from in block.before { if !from.written.contains(slot) { make_live(queue, from, slot) } }
+    for from in block.guarded { make_live(queue, from, slot) }
     next = next + 1
   }
-  let after = Map<Int, List<Int>>.new()
-  let dead = Map<Int, Int>.new()
-  number = 0
-  for start in starts {
-    number = number + 1
-    let end = end_of(starts, number, code)
+  let after = Array<Written>.new()
+  let dead = Array<Int>.new()
+  for block in blocks {
     let now = Set<Int>.new()
     let held = Set<Int>.new() // live all through, for the handler
-    for next in successors(code, end - 1) { for slot in slots_at(live, next).values() { now.insert(slot) } }
+    for next in successors(code, block.end - 1) { for slot in blocks[number[next]].live.values() { now.insert(slot) } }
     for range in cleanups {
-      if range.start <= start && start < range.end {
-        for slot in slots_at(live, range.handler).values() { held.insert(slot) }
+      if range.start <= block.start && block.start < range.end {
+        for slot in blocks[number[range.handler]].live.values() { held.insert(slot) }
       }
     }
-    let mut i = end - 1
-    loop {
-      let ins = instruction_at(code, i)
+    for at in block.end - block.start by -1 {
+      let i = block.start + at
+      let ins = code[i]
       let slot = writes(ins)
-      if is_store(ins.op) && !now.contains(slot) { dead.set(dead.len(), i) }
-      if i == end - 1 { for kept in held.values() { now.insert(kept) } }
+      if is_store(ins.op) && !now.contains(slot) { dead.push(i) }
+      if i == block.end - 1 { for kept in held.values() { now.insert(kept) } }
       if slot >= 0 {
-        after.set(i, now.values())
+        after.push(Written(at = i, live = now.values()))
         if !held.contains(slot) { now.remove(slot) }
       }
       for read in reads(ins) { now.insert(read) }
-      if i == start { break }
-      i = i - 1
     }
   }
-  Live(after = after, dead = dead.values())
+  Live(after = after.to_list(), dead = dead.to_list())
 }
 
-/// Where the block before number `next` ends.
-fn end_of(starts: List<Int>, next: Int, code: Map<Int, Instruction>) -> Int {
-  match starts.get(next) {
-    Some(start) => start
-    None => code.len()
-  }
-}
-
-fn list_at(lists: Map<Int, List<Int>>, i: Int) -> List<Int> {
-  match lists.get(i) {
-    Some(list) => list
-    None => []
-  }
-}
-
-fn make_live(live: Map<Int, Set<Int>>, queue: Map<Int, (Int, Int)>, at: Int, slot: Int) -> Unit {
-  let slots = slots_at(live, at)
-  if slots.contains(slot) { return }
-  slots.insert(slot)
-  queue.set(queue.len(), (at, slot))
-}
-
-fn slots_at(slots: Map<Int, Set<Int>>, i: Int) -> Set<Int> {
-  match slots.get(i) {
-    Some(all) => all
-    None => Set<Int>.new()
-  }
+fn make_live(queue: Array<(Straight, Int)>, block: Straight, slot: Int) -> Unit {
+  if block.live.contains(slot) { return }
+  block.live.insert(slot)
+  queue.push((block, slot))
 }
 
 /// A store that nothing reads again only drops its value.
-fn remove_dead_stores(code: Map<Int, Instruction>, cleanups: List<Range>) -> Bool {
+fn remove_dead_stores(code: Array<Instruction>, cleanups: List<Range>) -> Bool {
   let dead = liveness(code, cleanups).dead
   for i in dead {
-    code.set(i, match instruction_at(code, i).op {
+    code[i] = match code[i].op {
       "SET" => instruction("DROP", Operand.Nothing)
       "SETR" => instruction("DROPR", Operand.Nothing)
       _ => gone()
-    })
+    }
   }
   dead.len() > 0
 }
@@ -5175,7 +5192,7 @@ fn remove_dead_stores(code: Map<Int, Instruction>, cleanups: List<Range>) -> Boo
 /// time, and leave out those that nothing names. Parameters keep their slots,
 /// which a later local can share.
 fn share_slots(function: Function) -> Function {
-  let code = numbered(function.code)
+  let code = Array.from_list(function.code)
   let width = function.slots.len()
   let clashes = Set<Int>.new() // one is written while the other is live, as slot * width + other
   let named = Set<Int>.new()
@@ -5183,60 +5200,62 @@ fn share_slots(function: Function) -> Function {
     for slot in reads(ins) { named.insert(slot) }
     if writes(ins) >= 0 { named.insert(writes(ins)) }
   }
-  let live = liveness(code, function.cleanups).after
-  for i in live.keys() {
-    let slot = writes(instruction_at(code, i))
-    for other in list_at(live, i) {
+  for each in liveness(code, function.cleanups).after {
+    let slot = writes(code[each.at])
+    for other in each.live {
       clashes.insert(slot * width + other)
       clashes.insert(other * width + slot)
     }
   }
-  let moved = Map<Int, Int>.new()
-  let sharing = Map<Int, List<Int>>.new() // the locals of each new slot
-  let types = Map<Int, Int>.new()
+  let moved = Array<Int>.new()
+  let sharing = Array<Array<Int>>.new() // the locals of each new slot
+  let types = Array<Int>.new()
   let mut slot = 0
   for ty in function.slots {
     if slot < function.params || named.contains(slot) {
       let mut to = sharing.len()
       if slot >= function.params {
         for i in sharing.len() {
-          if number_at(types, i) == ty && fits_with(clashes, slot * width, list_at(sharing, i)) {
+          if types[i] == ty && fits_with(clashes, slot * width, sharing[i]) {
             to = i
             break
           }
         }
       }
-      types.set(to, ty)
-      sharing.set(to, list_at(sharing, to).append(slot))
-      moved.set(slot, to)
-    }
+      if to == sharing.len() {
+        types.push(ty)
+        sharing.push(Array<Int>.new())
+      }
+      sharing[to].push(slot)
+      moved.push(to)
+    } else { moved.push(-1) }
     slot = slot + 1
   }
-  let made = Map<Int, Instruction>.new()
-  for ins in function.code { made.set(made.len(), move_slots(ins, moved)) }
+  let made = Array<Instruction>.new()
+  for ins in function.code { made.push(move_slots(ins, moved)) }
   Function(
     name = function.name, mode = function.mode, params = function.params, result = function.result,
-    slots = types.values(), code = made.values(), cleanups = function.cleanups, masked = function.masked
+    slots = types.to_list(), code = made.to_list(), cleanups = function.cleanups, masked = function.masked
   )
 }
 
-fn fits_with(clashes: Set<Int>, slot: Int, others: List<Int>) -> Bool {
+fn fits_with(clashes: Set<Int>, slot: Int, others: Array<Int>) -> Bool {
   for other in others { if clashes.contains(slot + other) { return false } }
   true
 }
 
-fn move_slots(ins: Instruction, moved: Map<Int, Int>) -> Instruction {
+fn move_slots(ins: Instruction, moved: Array<Int>) -> Instruction {
   match (ins.op, ins.with) {
-    ("INC", Two(slot, value)) => instruction(ins.op, Operand.Two(number_at(moved, slot), value))
+    ("INC", Two(slot, value)) => instruction(ins.op, Operand.Two(moved[slot], value))
     ("WAIT_EVENT", Events(events)) => {
-      let made = Map<Int, Event>.new()
+      let made = Array<Event>.new()
       for event in events {
-        made.set(made.len(), Event(slot = number_at(moved, event.slot), kind = event.kind, to = event.to))
+        made.push(Event(slot = moved[event.slot], kind = event.kind, to = event.to))
       }
-      instruction(ins.op, Operand.Events(made.values()))
+      instruction(ins.op, Operand.Events(made.to_list()))
     }
     (_, One(slot)) => if is_store(ins.op) || ins.op == "GET" || ins.op == "GETR" {
-      instruction(ins.op, Operand.One(number_at(moved, slot)))
+      instruction(ins.op, Operand.One(moved[slot]))
     } else { ins }
     _ => ins
   }
@@ -5245,11 +5264,11 @@ fn move_slots(ins: Instruction, moved: Map<Int, Int>) -> Instruction {
 // ---- writing the module
 
 /// The bytes of a section, and the pool of strings that all sections share.
-record Writer { bytes: Map<Int, Byte>; pool: Map<String, Int> }
+record Writer { bytes: Array<Byte>; pool: Map<String, Int> }
 
-fn section(pool: Map<String, Int>) -> Writer { Writer(bytes = Map<Int, Byte>.new(), pool = pool) }
+fn section(pool: Map<String, Int>) -> Writer { Writer(bytes = Array<Byte>.new(), pool = pool) }
 
-fn put(w: Writer, byte: Int) -> Unit { w.bytes.set(w.bytes.len(), byte.low_byte()) }
+fn put(w: Writer, byte: Int) -> Unit { w.bytes.push(byte.low_byte()) }
 
 /// A number from 0 up, seven bits to a byte.
 fn put_number(w: Writer, number: Int) -> Unit {
@@ -5278,7 +5297,7 @@ fn put_signed(w: Writer, number: Int) -> Unit {
 
 fn put_bytes(w: Writer, bytes: Bytes) -> Unit {
   put_number(w, bytes.len())
-  for byte in bytes.to_list() { w.bytes.set(w.bytes.len(), byte) }
+  for byte in bytes.to_list() { w.bytes.push(byte) }
 }
 
 fn put_text(w: Writer, chars: String) -> Unit {
@@ -5303,10 +5322,10 @@ fn encode_module(c: Compiler, functions: List<Function>) -> Bytes {
   let pool = Map<String, Int>.new()
   let types = section(pool)
   put_number(types, c.module.types.len())
-  for def in c.module.types.values() { put_type(types, def) }
+  for def in c.module.types { put_type(types, def) }
   let imports = section(pool)
   put_number(imports, c.module.imports.len())
-  for made in c.module.imports.values() {
+  for made in c.module.imports {
     put_flag(imports, made.host)
     put_text(imports, made.key)
     put_numbers(imports, made.params)
@@ -5338,10 +5357,10 @@ fn encode_module(c: Compiler, functions: List<Function>) -> Bytes {
   let mut number = 1
   for each in [strings, types, imports, headers, bodies, entry] {
     put(all, number)
-    put_bytes(all, Bytes.from_list(each.bytes.values()))
+    put_bytes(all, Bytes.from_list(each.bytes.to_list()))
     number = number + 1
   }
-  Bytes.concat([b"UVSB\x00\x04", Bytes.from_list(all.bytes.values())])
+  Bytes.concat([b"UVSB\x00\x04", Bytes.from_list(all.bytes.to_list())])
 }
 
 fn put_type(w: Writer, def: TypeDef) -> Unit {
@@ -5460,7 +5479,7 @@ fn show_code(c: Compiler, functions: List<Function>) -> Unit {
       at = at + 1
     }
   }
-  for made in c.module.imports.values() {
+  for made in c.module.imports {
     print("import \(made.host) \(made.key)(\(numbers_text(made.params))) \(made.result) \(made.pure)")
   }
   show_type_table(c)
@@ -5476,9 +5495,9 @@ fn operand_text(with: Operand) -> String {
     Jump(to) => " \(to)"
     Cases(of, targets) => " \(of) \(numbers_text(targets))"
     Events(events) => {
-      let parts = Map<Int, String>.new()
-      for event in events { parts.set(parts.len(), " \(event.slot).\(event.kind):\(event.to)") }
-      String.join(parts.values(), "")
+      let parts = Array<String>.new()
+      for event in events { parts.push(" \(event.slot).\(event.kind):\(event.to)") }
+      String.join(parts.to_list(), "")
     }
   }
 }
@@ -5553,6 +5572,16 @@ fn catalog() -> List<String> {
     "import core core.map.keys(Map<$K,$V>) -> List<$K> = map_keys",
     "import core core.map.values(Map<$K,$V>) -> List<$V> = map_values",
     "import core core.map.len(Map<$K,$V>) -> Int = map_len",
+    "import core core.array.new() -> Array<$T> = array_new",
+    "import core core.array.from_list(List<$T>) -> Array<$T> = array_from_list",
+    "import core core.array.push(Array<$T>,$T) -> Unit = array_push",
+    "import core core.array.pop(Array<$T>) -> Option<$T> = array_pop",
+    "import core core.array.get(Array<$T>,Int) -> Option<$T> = array_get",
+    "import core core.array.len(Array<$T>) -> Int = array_len",
+    "import core core.array.to_list(Array<$T>) -> List<$T> = array_to_list",
+    "import core core.index.array(Array<$T>,Int) -> $T = index_array",
+    "import core core.index.bytes(Bytes,Int) -> Byte = index_bytes",
+    "import core core.index.set(Array<$T>,Int,$T) -> Unit = index_set",
     "import core core.set.new() -> Set<$T> = set_new",
     "import core core.set.insert(Set<$T>,$T) -> Unit = set_insert",
     "import core core.set.remove(Set<$T>,$T) -> Unit = set_remove",
@@ -5684,10 +5713,10 @@ task main() -> Unit {
     show_code(c, functions)
     return
   }
-  let done = Map<Int, Function>.new()
-  for function in functions { done.set(done.len(), share_slots(optimise(function))) }
+  let done = Array<Function>.new()
+  for function in functions { done.push(share_slots(optimise(function))) }
   match given.get(2) {
-    Some(out) => write(out, encode_module(c, done.values()))
+    Some(out) => write(out, encode_module(c, done.to_list()))
     None => usage()
   }
 }
@@ -5715,16 +5744,16 @@ task read(path: String) -> Bytes {
     opening.Error(err) => { log(err); exit(1) }
   }
   defer file.close()
-  let chunks = Map<Int, Bytes>.new()
+  let chunks = Array<Bytes>.new()
   loop {
     let reading = file.read(1048576)
     wait {
-      reading.Data(chunk) => chunks.set(chunks.len(), chunk)
+      reading.Data(chunk) => chunks.push(chunk)
       reading.Eof => break
       reading.Error(err) => { log(err); exit(1) }
     }
   }
-  Bytes.concat(chunks.values())
+  Bytes.concat(chunks.to_list())
 }
 
 /// Make a file with these bytes, or replace what it holds.
