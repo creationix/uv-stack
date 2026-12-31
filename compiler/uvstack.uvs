@@ -1331,6 +1331,7 @@ record Types {
   all: Array<Type>
   known: Map<Type, Int>
   declared: Map<Int, Declared>
+  plain: Array<Bool> // is it an enum none of whose cases has a field
 }
 
 enum Type {
@@ -1365,7 +1366,7 @@ fn bool_type() -> Int { 1 }
 fn string_type() -> Int { 4 }
 
 fn new_types() -> Types {
-  let t = Types(all = Array<Type>.new(), known = Map<Type, Int>.new(), declared = Map<Int, Declared>.new())
+  let t = Types(all = Array<Type>.new(), known = Map<Type, Int>.new(), declared = Map<Int, Declared>.new(), plain = Array<Bool>.new())
   for name in basic_types() { type_number(t, Type.Basic(name)) }
   t
 }
@@ -1376,6 +1377,7 @@ fn type_number(t: Types, type: Type) -> Int {
     None => {
       let number = t.all.len()
       t.all.push(type)
+      t.plain.push(false)
       t.known.set(type, number)
       number
     }
@@ -1390,7 +1392,16 @@ fn type_at(t: Types, ty: Int) -> Type {
 fn declare_type(t: Types, declared: Declared) -> Int {
   let ty = type_number(t, Type.Nominal(declared.key))
   t.declared.set(ty, declared)
+  t.plain[ty] = match declared.shape {
+    Cases(cases) => has_no_fields(cases)
+    _ => false
+  }
   ty
+}
+
+fn has_no_fields(cases: List<Case>) -> Bool {
+  for case in cases { if case.fields.len() > 0 { return false } }
+  true
 }
 
 fn declared_at(t: Types, ty: Int) -> Declared {
@@ -2604,7 +2615,9 @@ fn below(g: Gen, n: Int) -> List<Int> {
   types.slice(0, types.len() - n)
 }
 
-fn is_reference(ty: Int) -> Bool { ty > int_type() }
+/// The scalars live on a stack of their own. A plain enum is one: its values are the
+/// ordinals of its cases, where any other enum's are objects.
+fn is_reference(t: Types, ty: Int) -> Bool { ty > int_type() && !t.plain[ty] }
 
 /// Emit an instruction that takes `pops` values off the stack, and then pushes
 /// one of type `pushed`, unless that is `none()`. Some instructions have a twin
@@ -2635,7 +2648,7 @@ fn op(g: Gen, name: String, with: Operand, pops: Int, pushed: Int) -> Unit {
     if (if name == "DROP" { only_pushes(before.op) } else { before.unit }) && cell(g, Cell.Marked) != last + 1 &&
       before.handler == handler(g) && before.masked == is_masking(g) { g.code.pop(); return }
   }
-  emit(g, if is_reference(decides) { "\(name)R" } else { name }, with, name == "DROP" && top == unit_type())
+  emit(g, if is_reference(g.c.types, decides) { "\(name)R" } else { name }, with, name == "DROP" && top == unit_type())
 }
 
 fn only_pushes(op: String) -> Bool {
@@ -3450,6 +3463,15 @@ fn gen_binary(g: Gen, name: String, left: Expr, right: Expr, pos: Pos) -> Result
     return Ok(int_type())
   }
   let ty = gen_value(g, left, none())?
+  if name == "==" || name == "!=" {
+    // Which case a value holds is asked of the value itself; none is made to compare it with.
+    let ordinal = bare_case(g, right, ty)?
+    if ordinal >= 0 {
+      op(g, "IS", Operand.Two(type_id(g.c, ty), ordinal), 1, bool_type())
+      if name == "!=" { op(g, "NOT", Operand.Nothing, 1, bool_type()) }
+      return Ok(bool_type())
+    }
+  }
   gen_as(g, right, ty, "right operand")?
   if name == "==" || name == "!=" {
     let equals = equality(g.c.types, ty)
@@ -3474,14 +3496,13 @@ fn gen_binary(g: Gen, name: String, left: Expr, right: Expr, pos: Pos) -> Result
 /// The instruction that compares two values of a type, or "" if it takes `core.equal`.
 fn equality(t: Types, ty: Int) -> String {
   match type_at(t, ty) {
-    Basic("Int") => "EQ_INT"
-    Basic("Bool") => "EQ_BOOL"
-    Basic("Byte") => "EQ_BYTE"
+    Basic("Unit") => ""
     Basic("String") => "EQ_BYTES"
     Basic("Bytes") => "EQ_BYTES"
+    Basic(_) => "EQ"
     Nominal(_) => match declared_at(t, ty).shape {
       Checked(_) => "EQ_BYTES"
-      _ => ""
+      _ => if is_reference(t, ty) { "" } else { "EQ" }
     }
     _ => ""
   }
@@ -3899,138 +3920,341 @@ fn check_pattern(g: Gen, p: Pattern, ty: Int, names: Set<String>) -> Result<Form
   }
 }
 
-/// Take the value on top of the stack. Bind what the pattern names, or jump to
-/// `miss` if it does not match.
-fn gen_pattern(g: Gen, p: Pattern, ty: Int, miss: Int) -> Result<Unit, CompileError> {
-  match p.test {
-    Anything => drop(g)
-    UnitValue => drop(g)
-    Bind(name) => store(g, bind(g, name, ty, false, p.pos)?)
-    Literal(lit) => {
-      gen_literal(g, lit, ty, p.pos)?
-      op(g, equality(g.c.types, ty), Operand.Nothing, 2, bool_type())
-      branch(g, "JFALSE", miss)
-    }
-    Pair(first, second) => {
-      let slot = new_slot(g, ty)
-      let id = type_id(g.c, ty)
-      store(g, slot)
-      let mut i = 0
-      for part in [first, second] {
-        if part.test != Test.Anything {
-          let of = part_at(parts_of(g.c.types, ty), i)
-          load(g, slot, ty)
-          field_of(g, id, i, of)
-          gen_pattern(g, part, of, miss)?
-        }
-        i = i + 1
-      }
-    }
-    Case(_, name, args) => {
-      let cases = match cases_of(g.c.types, ty) {
-        Some(cases) => cases
-        None => []
-      }
-      // SWITCH replaces the value with the fields of whichever case it holds.
-      let labels = Array<Int>.new()
-      for _ in cases { labels.push(new_label(g, false)) }
-      if !is_dead(g) {
-        let rest = below(g, 1)
-        let mut i = 0
-        for case in cases {
-          let mut entered = rest
-          for field in case.fields { entered = entered.append(field) }
-          refer(g, labels[i], entered)
-          i = i + 1
-        }
-        emit(g, "SWITCH", Operand.Cases(type_id(g.c, ty), labels.to_list()), false)
-        set_dead(g, true)
-      }
-      let wanted = case_number(cases, name)
-      let mut i = 0
-      for case in cases {
-        if i != wanted {
-          place(g, labels[i])
-          for _ in case.fields { drop(g) }
-          jump(g, miss)
-        }
-        i = i + 1
-      }
-      place(g, labels[wanted])
-      match cases.get(wanted) {
-        Some(case) => gen_fields(g, args, case.fields, miss)?
-        None => {}
-      }
-    }
-  }
-  Ok(())
+// A match runs each test once, however many arms ask it. Its arms become rows, each with the
+// tests its pattern makes, in order, and the names it binds. The first row's first test is made
+// for all the rows from there on that make one of the same place: one SWITCH, or one comparison,
+// sends each value on to the rows it leaves. Rows after those are tried when these fail. No row
+// is ever in two groups, so the code is no longer than the patterns, and as each group begins
+// with its first arm, the arms stay in order.
+
+/// Where a match finds a value: a slot, or with `of` 0 or more, item `at` of the pair at that place.
+record Spot { ty: Int; of: Int; at: Int }
+
+/// What a pattern asks of the value at a place.
+record Ask { spot: Int; pattern: Pattern }
+
+record Row { arm: Int; tests: List<Ask>; binds: List<Ask> }
+
+/// The rows left to try from a label, entered with the fields of a case on the stack. Those that a
+/// row looks at go into `slots`, and the others, which have -1, are dropped.
+record Later { rows: List<Row>; miss: Int; label: Int; slots: List<Int> }
+
+record Match {
+  places: Array<Spot>
+  items: Map<Int, Int> // the place of the first item of a pair, whose second follows it
+  later: Map<Int, Later> // by the arm of the first row
 }
 
-/// Match the fields that a SWITCH left on the stack, with the last on top.
-fn gen_fields(g: Gen, patterns: List<Pattern>, types: List<Int>, miss: Int) -> Result<Unit, CompileError> {
-  // Clear the stack first, so that a pattern that fails can jump to `miss` with nothing left
-  // behind: names are bound directly, and what can fail goes through a slot.
-  let waiting = Map<Int, Int>.new()
-  for i in types.len() by -1 {
-    match patterns.get(i) {
-      Some(p) => match p.test {
-        Anything => drop(g)
-        UnitValue => drop(g)
-        Bind(name) => store(g, bind(g, name, part_at(types, i), false, p.pos)?)
-        _ => {
-          if types.len() == 1 { return gen_pattern(g, p, part_at(types, i), miss) }
-          let slot = new_slot(g, part_at(types, i))
-          store(g, slot)
-          waiting.set(i, slot)
+fn add_place(m: Match, ty: Int, of: Int, at: Int) -> Int {
+  m.places.push(Spot(ty = ty, of = of, at = at))
+  m.places.len() - 1
+}
+
+/// Push the value at a place.
+fn look(g: Gen, m: Match, at: Int) -> Unit {
+  let spot = m.places[at]
+  if spot.of < 0 { load(g, spot.at, spot.ty); return }
+  look(g, m, spot.of)
+  field_of(g, type_id(g.c, m.places[spot.of].ty), spot.at, spot.ty)
+}
+
+/// Add what a pattern asks of the value at `spot` to a row's tests and names.
+fn ask(g: Gen, m: Match, spot: Int, pattern: Pattern, tests: Array<Ask>, binds: Array<Ask>) -> Unit {
+  match pattern.test {
+    Anything => {}
+    UnitValue => {}
+    Bind(_) => binds.push(Ask(spot = spot, pattern = pattern))
+    Pair(first, second) => {
+      let one = match m.items.get(spot) {
+        Some(one) => one
+        None => {
+          let parts = parts_of(g.c.types, m.places[spot].ty)
+          let one = add_place(m, parts[0], spot, 0)
+          add_place(m, parts[1], spot, 1);
+          m.items.set(spot, one)
+          one
         }
       }
-      None => {}
+      ask(g, m, one, first, tests, binds)
+      ask(g, m, one + 1, second, tests, binds)
+    }
+    _ => tests.push(Ask(spot = spot, pattern = pattern))
+  }
+}
+
+/// The test that a row makes of a place, if any.
+fn test_of(row: Row, spot: Int) -> Option<Test> {
+  for test in row.tests { if test.spot == spot { return Some(test.pattern.test) } }
+  None
+}
+
+/// A row once its test of `spot` has passed, which leaves `more` to ask.
+fn passed(g: Gen, m: Match, row: Row, spot: Int, more: List<Ask>) -> Row {
+  let tests = Array<Ask>.new()
+  let binds = Array.from_list(row.binds)
+  let mut found = false
+  for test in row.tests {
+    if found || test.spot != spot { tests.push(test) }
+    else {
+      found = true
+      for each in more { ask(g, m, each.spot, each.pattern, tests, binds) }
     }
   }
-  let mut i = 0
-  for p in patterns {
-    match waiting.get(i) {
-      Some(slot) => {
-        load(g, slot, part_at(types, i))
-        gen_pattern(g, p, part_at(types, i), miss)?
+  Row(arm = row.arm, tests = tests.to_list(), binds = binds.to_list())
+}
+
+/// Leave rows for later, and return the label to jump to for them.
+fn leave(g: Gen, m: Match, rows: List<Row>, miss: Int, slots: List<Int>) -> Int {
+  let label = new_label(g, false)
+  m.later.set(rows[0].arm, Later(rows = rows, miss = miss, label = label, slots = slots))
+  label
+}
+
+/// Begin the rows that were left for `arm`. Returns the names it binds, once it is the one that matches.
+fn arrive(g: Gen, m: Match, arm: Int) -> Result<List<Ask>, CompileError> {
+  match m.later.get(arm) {
+    Some(later) => {
+      place(g, later.label)
+      for slot in later.slots by -1 { if slot >= 0 { store(g, slot) } else { drop(g) } }
+      decide(g, m, later.rows, later.miss)
+    }
+    None => Ok([])
+  }
+}
+
+/// Find the arm that `rows` give for a value, and go to it, or to `miss`. Ends where the first
+/// row matches, and leaves for later the groups that begin with another.
+fn decide(g: Gen, m: Match, rows: List<Row>, miss: Int) -> Result<List<Ask>, CompileError> {
+  if rows[0].tests.len() == 0 { return Ok(rows[0].binds) }
+  let test = rows[0].tests[0]
+  let spot = test.spot
+  let mut end = 0
+  for row in rows {
+    if test_of(row, spot) == None { break }
+    end = end + 1
+  }
+  let miss = if end < rows.len() { leave(g, m, rows.slice(end, rows.len()), miss, []) } else { miss }
+  let own = rows.slice(0, end)
+  match test.pattern.test {
+    Literal(lit) => decide_literal(g, m, own, spot, lit, miss, test.pattern.pos)
+    Case(_, name, _) => decide_case(g, m, own, spot, name, miss)
+    _ => Ok([])
+  }
+}
+
+fn decide_literal(g: Gen, m: Match, rows: List<Row>, spot: Int, lit: Lit, miss: Int, pos: Pos) -> Result<List<Ask>, CompileError> {
+  let same = Array<Row>.new()
+  let others = Array<Row>.new()
+  let of_bool = match lit {
+    Truth(_) => true
+    _ => false
+  }
+  for row in rows {
+    let found = match test_of(row, spot) {
+      Some(Literal(other)) => is_same(lit, other)
+      _ => false
+    }
+    if found { same.push(passed(g, m, row, spot, [])) }
+    // A Bool that is not the one is the other.
+    else { others.push(if of_bool { passed(g, m, row, spot, []) } else { row }) }
+  }
+  let other = if others.len() > 0 { leave(g, m, others.to_list(), miss, []) } else { miss }
+  let ty = m.places[spot].ty
+  look(g, m, spot)
+  if of_bool { if lit == Lit.Truth(false) { op(g, "NOT", Operand.Nothing, 1, bool_type()) } }
+  else {
+    gen_literal(g, lit, ty, pos)?
+    op(g, equality(g.c.types, ty), Operand.Nothing, 2, bool_type())
+  }
+  branch(g, "JFALSE", other)
+  decide(g, m, same.to_list(), miss)
+}
+
+fn is_same(a: Lit, b: Lit) -> Bool {
+  match (a, b) {
+    (Number(a), Number(b)) => decimal(a) == decimal(b)
+    _ => a == b
+  }
+}
+
+fn decide_case(g: Gen, m: Match, rows: List<Row>, spot: Int, name: String, miss: Int) -> Result<List<Ask>, CompileError> {
+  let ty = m.places[spot].ty
+  let cases = match cases_of(g.c.types, ty) {
+    Some(cases) => cases
+    None => []
+  }
+  let by_case = Array<Array<Row>>.new()
+  for _ in cases { by_case.push(Array<Row>.new()) }
+  for row in rows {
+    match test_of(row, spot) {
+      Some(Case(_, name, _)) => by_case[case_number(cases, name)].push(row)
+      _ => {}
+    }
+  }
+  let first = case_number(cases, name)
+  look(g, m, spot)
+  if cases[first].fields.len() == 0 && by_case[first].len() == rows.len() {
+    op(g, "IS", Operand.Two(type_id(g.c, ty), first), 1, bool_type())
+    branch(g, "JFALSE", miss)
+    let left = Array<Row>.new()
+    for row in rows { left.push(passed(g, m, row, spot, [])) }
+    return decide(g, m, left.to_list(), miss)
+  }
+  // SWITCH replaces the value with the fields of whichever case it holds.
+  let labels = Array<Int>.new()
+  for i in cases.len() {
+    let fields = cases[i].fields
+    labels.push(if by_case[i].len() > 0 { leave_case(g, m, by_case[i].to_list(), spot, fields, miss) }
+      else if fields.len() > 0 { new_label(g, false) } else { miss })
+  }
+  if !is_dead(g) {
+    let rest = below(g, 1)
+    for i in cases.len() {
+      let mut entered = rest
+      for field in cases[i].fields { entered = entered.append(field) }
+      refer(g, labels[i], entered)
+    }
+    emit(g, "SWITCH", Operand.Cases(type_id(g.c, ty), labels.to_list()), false)
+    set_dead(g, true)
+  }
+  for i in cases.len() {
+    if cases[i].fields.len() > 0 && by_case[i].len() == 0 {
+      place(g, labels[i])
+      for _ in cases[i].fields { drop(g) }
+      jump(g, miss)
+    }
+  }
+  arrive(g, m, rows[0].arm)
+}
+
+/// Leave the rows for one case, with a slot for each field that some row looks at.
+fn leave_case(g: Gen, m: Match, rows: List<Row>, spot: Int, fields: List<Int>, miss: Int) -> Int {
+  let slots = Array<Int>.new()
+  let places = Array<Int>.new()
+  for i in fields.len() {
+    let mut used = false
+    for row in rows { used = used || looks(case_patterns(row, spot)[i]) }
+    slots.push(if used { new_slot(g, fields[i]) } else { -1 })
+    places.push(if used { add_place(m, fields[i], -1, slots[i]) } else { -1 })
+  }
+  let left = Array<Row>.new()
+  for row in rows {
+    let more = Array<Ask>.new()
+    let mut i = 0
+    for p in case_patterns(row, spot) {
+      if places[i] >= 0 { more.push(Ask(spot = places[i], pattern = p)) }
+      i = i + 1
+    }
+    left.push(passed(g, m, row, spot, more.to_list()))
+  }
+  leave(g, m, left.to_list(), miss, slots.to_list())
+}
+
+/// Does a pattern look at the value it is given?
+fn looks(p: Pattern) -> Bool { p.test != Test.Anything && p.test != Test.UnitValue }
+
+/// What a row asks of the fields of the case it tests a place for.
+fn case_patterns(row: Row, spot: Int) -> List<Pattern> {
+  match test_of(row, spot) {
+    Some(Case(_, _, patterns)) => patterns
+    _ => []
+  }
+}
+
+/// Generate the value that a match looks at, and return where it is and its type.
+fn gen_subject(g: Gen, m: Match, subject: Expr, arms: List<Arm>) -> Result<(Int, Int), CompileError> {
+  match subject.node {
+    Pair(first, second) => {
+      // A pair that is only taken apart is never made.
+      let mut apart = true
+      for arm in arms {
+        match arm.pattern.test {
+          Bind(_) => { apart = false }
+          _ => {}
+        }
+      }
+      if apart {
+        let one = gen_value(g, first, none())?
+        let two = gen_value(g, second, none())?
+        let ty = type_number(g.c.types, Type.Tuple(one, two))
+        let whole = add_place(m, ty, -1, -1)
+        m.items.set(whole, whole + 1)
+        for of in [one, two] { add_place(m, of, -1, new_slot(g, of)); }
+        store(g, m.places[whole + 2].at)
+        store(g, m.places[whole + 1].at)
+        return Ok((whole, ty))
+      }
+    }
+    Name(name, None) => match lookup(g, name) {
+      // What it holds never changes, so it is looked at where it is.
+      Some(local) => if !local.mutable && g.owned.get(local.slot) == None {
+        return Ok((add_place(m, local.ty, -1, local.slot), local.ty))
       }
       None => {}
     }
-    i = i + 1
+    _ => {}
   }
-  Ok(())
+  let ty = gen_value(g, subject, none())?
+  let slot = new_slot(g, ty)
+  store(g, slot)
+  Ok((add_place(m, ty, -1, slot), ty))
 }
 
 fn gen_match(g: Gen, subject: Expr, arms: List<Arm>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
-  let ty = gen_value(g, subject, none())?
-  let rows = Array<List<Form>>.new()
+  let m = Match(places = Array<Spot>.new(), items = Map<Int, Int>.new(), later = Map<Int, Later>.new())
+  let (at, ty) = gen_subject(g, m, subject, arms)?
+  let forms = Array<List<Form>>.new()
   for arm in arms {
     let row = [check_pattern(g, arm.pattern, ty, Set<String>.new())?]
-    if !is_useful(g.c.types, rows.to_list(), row, [ty]) {
+    if !is_useful(g.c.types, forms.to_list(), row, [ty]) {
       return Err(problem(arm.pos, "this arm can never match; earlier arms cover it"))
     }
-    rows.push(row)
+    forms.push(row)
   }
-  if is_useful(g.c.types, rows.to_list(), [Form.Any], [ty]) {
+  if is_useful(g.c.types, forms.to_list(), [Form.Any], [ty]) {
     return Err(problem(pos, "match on \(shown(g, ty)) is not exhaustive"))
   }
-  let (slot, end) = (new_slot(g, ty), new_label(g, false))
-  store(g, slot)
-  let mut result = never()
+  let rows = Array<Row>.new()
   for arm in arms {
-    let miss = new_label(g, false)
+    let tests = Array<Ask>.new()
+    let binds = Array<Ask>.new()
+    ask(g, m, at, arm.pattern, tests, binds)
+    rows.push(Row(arm = rows.len(), tests = tests.to_list(), binds = binds.to_list()))
+  }
+  let (miss, end) = (new_label(g, false), new_label(g, false))
+  let mut result = never()
+  let mut number = 0
+  for arm in arms {
+    let binds = if number == 0 { decide(g, m, rows.to_list(), miss)? } else { arrive(g, m, number)? }
     open_scope(g)
-    load(g, slot, ty)
-    gen_pattern(g, arm.pattern, ty, miss)?
+    for each in binds { bind_place(g, m, each)? }
     let made = gen_expr(g, arm.body, expected_type(exp, result))?
     result = join(g, result, made, arm.pos)?
     end_scope(g)?
     jump(g, end)
-    place(g, miss)
+    number = number + 1
   }
+  place(g, miss)
   trap(g, "no match arm applies") // never reached: the arms are exhaustive
   place(g, end)
   Ok(result)
+}
+
+/// Name what is at a place. What a slot of a match holds never changes, so the name stands for the slot.
+fn bind_place(g: Gen, m: Match, each: Ask) -> Result<Unit, CompileError> {
+  let at = m.places[each.spot]
+  let p = each.pattern
+  match p.test {
+    Bind(name) => {
+      if at.of < 0 && at.at >= 0 { bind_to(g, at.at, name, at.ty, false, p.pos)?; }
+      else {
+        look(g, m, each.spot)
+        store(g, bind(g, name, at.ty, false, p.pos)?)
+      }
+    }
+    _ => {}
+  }
+  Ok(())
 }
 
 // ---- waits
@@ -4200,6 +4424,22 @@ fn gen_member(g: Gen, of: Expr, name: String, exp: Int, pos: Pos) -> Result<Int,
     _ => {}
   }
   Err(problem(pos, "\(shown(g, ty)) has no field \(name)"))
+}
+
+/// The number of the case of `ty` that `e` names, if that is all it does and the case has no fields, or -1.
+fn bare_case(g: Gen, e: Expr, ty: Int) -> Result<Int, CompileError> {
+  let name = match e.node {
+    Name(name, None) => name
+    Member(of, name) => if is_upper(name) && is_free_name(g, of) && type_of_name(g.c, of)? == ty { name } else { "" }
+    _ => ""
+  }
+  if name.is_empty() || !is_upper(name) { return Ok(-1) }
+  let cases = match cases_of(g.c.types, ty) {
+    Some(cases) => cases
+    None => return Ok(-1)
+  }
+  let number = case_number(cases, name)
+  Ok(if number >= 0 && cases[number].fields.len() == 0 { number } else { -1 })
 }
 
 /// Make a case of an enum, an Option or a Result. `of` is its type, if written.
@@ -5003,8 +5243,8 @@ fn inverse(op: String) -> String {
     "JIGE" => "JILT"
     "JIGT" => "JILE"
     "JILE" => "JIGT"
-    "JIEQ" => "JINE"
-    "JINE" => "JIEQ"
+    "JEQ" => "JNE"
+    "JNE" => "JEQ"
     _ => ""
   }
 }
@@ -5031,7 +5271,7 @@ fn compare_and_jump(op: String, holds: Bool) -> String {
     "IGT" => "JIGT"
     "ILE" => "JILE"
     "IGE" => "JIGE"
-    "EQ_INT" => "JIEQ"
+    "EQ" => "JEQ"
     _ => ""
   }
   if holds { jump } else { inverse(jump) }
@@ -5360,7 +5600,7 @@ fn encode_module(c: Compiler, functions: List<Function>) -> Bytes {
     put_bytes(all, Bytes.from_list(each.bytes.to_list()))
     number = number + 1
   }
-  Bytes.concat([b"UVSB\x00\x04", Bytes.from_list(all.bytes.to_list())])
+  Bytes.concat([b"UVSB\x00\x05", Bytes.from_list(all.bytes.to_list())])
 }
 
 fn put_type(w: Writer, def: TypeDef) -> Unit {
@@ -5451,10 +5691,10 @@ fn opcodes() -> Map<String, Int> {
   for row in [
     "UNIT BOOL BYTE INT STRING BYTES GET SET DROP DUP SWAP GETR SETR DROPR DUPR SWAPR",
     "IADD ISUB IMUL IDIV IREM NOT - - ILT IGT ILE IGE BLT BGT BLE BGE",
-    "EQ_INT EQ_BOOL EQ_BYTE EQ_BYTES - - - - JMP JTRUE JFALSE SWITCH - - - -",
-    "RECORD FIELD CASE LIST_LEN LIST_AT FIELDR LIST_ATR - REFINE BASE ENCODE DECODE ENCODE_JSON DECODE_JSON - -",
+    "EQ - - EQ_BYTES - - - - JMP JTRUE JFALSE SWITCH - - - -",
+    "RECORD FIELD CASE LIST_LEN LIST_AT FIELDR LIST_ATR IS REFINE BASE ENCODE DECODE ENCODE_JSON DECODE_JSON - -",
     "CALL SPAWN RET FAIL RESUME - CANCEL UV NATIVE WAIT_EVENT RETR AWAIT - - - -",
-    "TEE TEER IADDI INC RET_UNIT - - - JILT JIGT JILE JIGE JIEQ JINE - -"
+    "TEE TEER IADDI INC RET_UNIT - - - JILT JIGT JILE JIGE JEQ JNE - -"
   ] {
     for name in split(row.bytes(), 32) {
       if name != b"-" { codes.set(text(name), code) }

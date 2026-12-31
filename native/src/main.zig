@@ -104,7 +104,7 @@ fn codec(rt: *vm.Runtime, store: *types.Store, argv: []const []const u8) u8 {
         const result = (if (is_json) json.decode(rt, ty, packet) else wire.decode(rt, ty, packet)) catch break :blk null;
         const r = result.variant();
         if (r.tag == 1) {
-            print(1, "err {s}", .{store.find("core.DecodeError").?.cases[r.fields()[0].variant().tag].name});
+            print(1, "err {s}", .{store.find("core.DecodeError").?.cases[@intCast(r.fields()[0].int)].name});
             return 0;
         }
         const binary = wire.encode(rt, ty, r.fields()[0]) catch break :blk null;

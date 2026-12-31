@@ -938,6 +938,11 @@ pub const Runtime = struct {
                 ip += 1;
                 continue :sw ip[0].op;
             },
+            .is => {
+                s[ip[0].a] = Value.of(r[ip[0].b].variant().tag == ip[0].c);
+                ip += 1;
+                continue :sw ip[0].op;
+            },
 
             // ---- control
             .jmp => {
@@ -1007,12 +1012,20 @@ pub const Runtime = struct {
                 ip = if (s[ip[0].a].int >= r[ip[0].b].array().len) frame.code.ins.ptr + ip[0].c else ip + 1;
                 continue :sw ip[0].op;
             },
+            inline .jis, .jisnt => |op| {
+                ip = if ((r[ip[0].a].variant().tag == ip[0].b) == (op == .jis)) frame.code.ins.ptr + ip[0].c else ip + 1;
+                continue :sw ip[0].op;
+            },
             inline .jempty, .jfull => |op| {
                 ip = if ((r[ip[0].a].blob().len == 0) == (op == .jempty)) frame.code.ins.ptr + ip[0].c else ip + 1;
                 continue :sw ip[0].op;
             },
             .@"switch" => {
                 ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + r[ip[0].a].variant().tag];
+                continue :sw ip[0].op;
+            },
+            .switchi => {
+                ip = frame.code.ins.ptr + frame.code.targets[ip[0].b + @as(usize, @intCast(s[ip[0].a].int))];
                 continue :sw ip[0].op;
             },
             .part => {

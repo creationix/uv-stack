@@ -12,11 +12,11 @@
 
 import { ENDS, targetsOf, deadStores } from './liveness.js';
 
-const INVERT = { JTRUE: 'JFALSE', JFALSE: 'JTRUE', JILT: 'JIGE', JIGE: 'JILT', JIGT: 'JILE', JILE: 'JIGT', JIEQ: 'JINE', JINE: 'JIEQ' };
+const INVERT = { JTRUE: 'JFALSE', JFALSE: 'JTRUE', JILT: 'JIGE', JIGE: 'JILT', JIGT: 'JILE', JILE: 'JIGT', JEQ: 'JNE', JNE: 'JEQ' };
 const JUMPS = new Set(['JMP', ...Object.keys(INVERT)]);
 /** A comparison followed by JTRUE or JFALSE is one compare-and-branch. */
 const FUSED = {
-  ILT: ['JILT', 'JIGE'], IGT: ['JIGT', 'JILE'], ILE: ['JILE', 'JIGT'], IGE: ['JIGE', 'JILT'], EQ_INT: ['JIEQ', 'JINE'],
+  ILT: ['JILT', 'JIGE'], IGT: ['JIGT', 'JILE'], ILE: ['JILE', 'JIGT'], IGE: ['JIGE', 'JILT'], EQ: ['JEQ', 'JNE'],
 };
 /** Pushes without side effects, and the drop that undoes each. */
 const PURE = { UNIT: 'DROP', BOOL: 'DROP', BYTE: 'DROP', INT: 'DROP', GET: 'DROP', STRING: 'DROPR', BYTES: 'DROPR', GETR: 'DROPR' };

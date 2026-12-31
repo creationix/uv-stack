@@ -26,6 +26,7 @@ const types = @import("types.zig");
 const module = @import("module.zig");
 const verify = @import("verify.zig");
 const value = @import("value.zig");
+const corelib = @import("corelib.zig");
 const Value = value.Value;
 
 /// `a`, `b` and `c` are slots unless a comment says otherwise. A name that ends in `r` works on
@@ -49,6 +50,7 @@ pub const Op = enum(u8) {
     le,
     eq,
     eqs, // the same bytes
+    is, // whether b holds case c
     jmp, // to a
     /// To a, which is at or before this; `b` is how much fuel the loop took.
     loop,
@@ -72,9 +74,12 @@ pub const Op = enum(u8) {
     jeqk, // to c if a has the bytes of constant b
     jnek,
     jgelen, // to c if a >= the length of list b
+    jis, // to c if a holds case b
+    jisnt,
     jempty, // to c if a has no bytes
     jfull,
     @"switch", // to targets[b + the tag of a]
+    switchi, // to targets[b + a]
     part, // a = field c of the case b
     partr,
     record, // a = type b of args[c]
@@ -669,13 +674,12 @@ const Lowering = struct {
 
     fn native(l: *Lowering, index: u32) void {
         const imp = &l.p.imports[index];
-        const T = types.Kind;
         const by_string = struct {
-            fn of(k: T) ?bool {
-                return switch (k) {
-                    .int => false,
-                    .string, .bytes, .newtype => true,
-                    else => null,
+            fn of(ty: *const types.Ty) ?bool {
+                return switch (corelib.keysOf(ty)) {
+                    .scalar => false,
+                    .bytes => true,
+                    .other => null,
                 };
             }
         }.of;
@@ -736,13 +740,13 @@ const Lowering = struct {
                 const x = l.pop(true);
                 return l.find(.list_get, .list_get_to, ref, .{ .op = .ext, .b = x, .c = i, .d = @bitCast(Keyed{ .string = false, .ref = ref }) });
             },
-            .map_get => if (by_string(imp.binds.get('K').kind)) |string| {
+            .map_get => if (by_string(imp.binds.get('K'))) |string| {
                 const ref = imp.binds.get('V').isRef();
                 const k = l.pop(string);
                 const m = l.pop(true);
                 return l.find(.map_get, .map_get_to, ref, .{ .op = .ext, .b = m, .c = k, .d = @bitCast(Keyed{ .string = string, .ref = ref }) });
             },
-            .map_set => if (by_string(imp.binds.get('K').kind)) |string| {
+            .map_set => if (by_string(imp.binds.get('K'))) |string| {
                 const ref = imp.binds.get('V').isRef();
                 const v = l.pop(ref);
                 const k = l.pop(string);
@@ -750,12 +754,12 @@ const Lowering = struct {
                 l.emit(.{ .op = .map_set, .a = m, .b = k, .c = v, .d = @bitCast(Keyed{ .string = string, .ref = ref }) });
                 return l.push(false, .{ .int = 0 });
             },
-            .set_contains => if (by_string(imp.binds.get('T').kind)) |string| {
+            .set_contains => if (by_string(imp.binds.get('T'))) |string| {
                 const k = l.pop(string);
                 const m = l.pop(true);
                 return l.result(false, .{ .op = .set_has, .b = m, .c = k, .d = @bitCast(Keyed{ .string = string, .ref = false }) });
             },
-            .set_insert => if (by_string(imp.binds.get('T').kind)) |string| {
+            .set_insert => if (by_string(imp.binds.get('T'))) |string| {
                 const k = l.pop(string);
                 const m = l.pop(true);
                 l.emit(.{ .op = .set_add, .a = m, .b = k, .d = @bitCast(Keyed{ .string = string, .ref = false }) });
@@ -845,13 +849,13 @@ const Lowering = struct {
             .igt, .bgt => l.compare(.gt),
             .ile, .ble => l.compare(.le),
             .ige, .bge => l.compare(.ge),
-            .eq_int, .eq_bool, .eq_byte => l.compare(.eq),
+            .eq => l.compare(.eq),
             .jilt => l.compareTo(.lt, ins.a),
             .jigt => l.compareTo(.gt, ins.a),
             .jile => l.compareTo(.le, ins.a),
             .jige => l.compareTo(.ge, ins.a),
-            .jieq => l.compareTo(.eq, ins.a),
-            .jine => l.compareTo(.ne, ins.a),
+            .jeq => l.compareTo(.eq, ins.a),
+            .jne => l.compareTo(.ne, ins.a),
             .eq_bytes => {
                 var y = l.r.pop();
                 const y_slot = l.r.own(l.r.depth);
@@ -879,7 +883,8 @@ const Lowering = struct {
                 l.compareTo(if (ins.op == .jtrue) .ne else .eq, ins.a);
             },
             .@"switch" => {
-                const src = l.pop(true);
+                const plain = l.p.tys[ins.a].plain;
+                const src = l.pop(!plain);
                 l.settleAll();
                 const table = l.x.targets.len();
                 for (l.p.tys[ins.a].cases, l.f.tables[ins.b]) |c, target| {
@@ -889,7 +894,7 @@ const Lowering = struct {
                         l.x.targets.push(l.base + target);
                     } else l.x.targets.push(l.arrive(target, if (c.fields.len > 0) sp else null));
                 }
-                l.emit(.{ .op = .@"switch", .a = src, .b = @intCast(table) });
+                l.emit(.{ .op = if (plain) .switchi else .@"switch", .a = src, .b = @intCast(table) });
                 return false;
             },
             .record => {
@@ -898,6 +903,10 @@ const Lowering = struct {
             },
             .case => {
                 const fields = l.p.tys[ins.a].cases[ins.b].fields;
+                if (l.p.tys[ins.a].plain) {
+                    l.push(false, .{ .int = ins.b });
+                    return true;
+                }
                 if (fields.len == 0) {
                     l.result(true, .{ .op = .empty, .c = ins.b });
                     return true;
@@ -906,6 +915,15 @@ const Lowering = struct {
                 // The ordinal goes after the slots.
                 l.x.args.push(ins.b);
                 l.result(true, .{ .op = .case, .b = ins.a, .c = args });
+            },
+            .is => {
+                if (l.p.tys[ins.a].plain) {
+                    l.push(false, .{ .int = ins.b });
+                    l.compare(.eq);
+                    return true;
+                }
+                const x = l.pop(true);
+                if (l.branch()) |b| l.test_(b, .jis, .jisnt, x, ins.b) else l.result(false, .{ .op = .is, .b = x, .c = ins.b });
             },
             .field, .fieldr => {
                 const x = l.pop(true);
@@ -1039,7 +1057,7 @@ const Lowering = struct {
         const s0 = l.s.own(l.s.depth);
         const r0 = l.r.own(l.r.depth);
         const dropped = if (l.after(at)) |next| next.op == if (ref) module.Op.dropr else .drop else false;
-        const late = !dropped and f.result.kind != .unit and simple(f);
+        const late = !dropped and f.result.kind != .unit and simple(l.p, f);
         if (dropped) l.pc += 1 else if (f.result.kind == .unit) l.push(false, .{ .int = 0 }) else if (!late) site.to = l.dest(ref);
 
         const x = l.x;
@@ -1138,7 +1156,7 @@ fn sized(p: *const verify.Program, seen: []bool, index: u32, depth: u32) u32 {
     if (f.mode == 1 or f.cleanups.len > 0 or f.masked.len > 0 or f.code.len > max_inlined) return 0;
     var n: u32 = @intCast(f.code.len);
     for (f.code, 0..) |ins, pc| switch (ins.op) {
-        .jmp, .jtrue, .jfalse, .jilt, .jigt, .jile, .jige, .jieq, .jine => if (ins.a <= pc) return 0,
+        .jmp, .jtrue, .jfalse, .jilt, .jigt, .jile, .jige, .jeq, .jne => if (ins.a <= pc) return 0,
         .@"switch" => for (f.tables[ins.b]) |t| if (t <= pc) return 0,
         .spawn, .cancel, .wait_event, .await, .uv, .@"resume" => return 0,
         .call => {
@@ -1162,7 +1180,7 @@ fn writes(f: *const verify.Function, ref: bool, x: u32) bool {
     return false;
 }
 /// Whether all that `f` does last is return a constant or a local, and nowhere else.
-fn simple(f: *const verify.Function) bool {
+fn simple(p: *const verify.Program, f: *const verify.Function) bool {
     const n = f.code.len;
     if (n < 2) return false;
     for (f.code[0 .. n - 1]) |ins| switch (ins.op) {
@@ -1172,6 +1190,7 @@ fn simple(f: *const verify.Function) bool {
     return switch (f.code[n - 1].op) {
         .ret, .retr => switch (f.code[n - 2].op) {
             .int, .boolean, .byte, .string, .bytes, .get, .getr => true,
+            .case => p.tys[f.code[n - 2].a].plain,
             else => false,
         },
         else => false,
@@ -1185,7 +1204,7 @@ fn leaders(f: *const verify.Function) []bool {
     leader[0] = true;
     for (f.code, 0..) |ins, pc| switch (ins.op) {
         .jmp => leader[ins.a] = true,
-        .jtrue, .jfalse, .jilt, .jigt, .jile, .jige, .jieq, .jine => {
+        .jtrue, .jfalse, .jilt, .jigt, .jile, .jige, .jeq, .jne => {
             leader[ins.a] = true;
             leader[pc + 1] = true;
         },
@@ -1261,7 +1280,7 @@ pub fn lower(p: *const verify.Program, codes: []const Code, c: *Code) void {
                 else => {},
             }
         },
-        .jlt, .jle, .jeq, .jne, .jlti, .jlei, .jgti, .jgei, .jeqi, .jnei, .jeqs, .jnes, .jeqk, .jnek, .jgelen, .jempty, .jfull => find.find(&ins.c),
+        .jlt, .jle, .jeq, .jne, .jlti, .jlei, .jgti, .jgei, .jeqi, .jnei, .jeqs, .jnes, .jeqk, .jnek, .jgelen, .jis, .jisnt, .jempty, .jfull => find.find(&ins.c),
         .map_get_to, .bytes_get_to, .list_get_to => {
             find.find(&l.x.out.slice()[i + 1].a);
             find.find(&l.x.out.slice()[i + 1].b);

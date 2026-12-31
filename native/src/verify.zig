@@ -211,7 +211,10 @@ const TypeResolver = struct {
             if (d.tag != tag.record and d.tag != tag.enumeration) continue;
             // A key that is reserved or already taken is only compared with the one known.
             if (r.store.find(d.key) != null or isReserved(d.key)) continue;
-            const p = r.store.reserve(if (d.tag == tag.record) .record else .enumeration, d.key, d.flags == 1);
+            const plain = d.tag == tag.enumeration and for (d.cases) |c| {
+                if (c.fields.len > 0) break false;
+            } else true;
+            const p = r.store.reserve(if (d.tag == tag.record) .record else .enumeration, d.key, d.flags == 1, plain);
             r.own[id] = p;
             r.declare(id, p) catch unreachable;
         }
@@ -739,6 +742,12 @@ const Body = struct {
         const got = if (want.isRef()) try b.popRef() else try b.popScalar();
         if (got != want) return b.err("expected {s} on the stack, found {s}", .{ want.written(), got.written() });
     }
+    /// Pop two scalars of one type that can be compared.
+    fn sameScalars(b: *Body, comptime op: []const u8) Invalid!void {
+        const t = try b.popScalar();
+        if (t.kind == .unit) return b.err(op ++ " is not defined for Unit", .{});
+        try b.expect(t);
+    }
     /// Push without flowing on.
     fn put(b: *Body, t: *const Ty) void {
         b.operands.push(if (t.isRef()) &b.rs else &b.ss, t);
@@ -862,7 +871,12 @@ const Body = struct {
                 try b.initialized(ins.a);
                 try b.next();
             },
-            .jilt, .jigt, .jile, .jige, .jieq, .jine => {
+            .jeq, .jne => {
+                try b.sameScalars("JEQ");
+                try b.flow(ins.a);
+                try b.next();
+            },
+            .jilt, .jigt, .jile, .jige => {
                 try b.expect(&T.int_t);
                 try b.expect(&T.int_t);
                 try b.flow(ins.a);
@@ -918,19 +932,8 @@ const Body = struct {
                 try b.expect(&T.byte_t);
                 try b.push(&T.bool_t);
             },
-            .eq_int => {
-                try b.expect(&T.int_t);
-                try b.expect(&T.int_t);
-                try b.push(&T.bool_t);
-            },
-            .eq_bool => {
-                try b.expect(&T.bool_t);
-                try b.expect(&T.bool_t);
-                try b.push(&T.bool_t);
-            },
-            .eq_byte => {
-                try b.expect(&T.byte_t);
-                try b.expect(&T.byte_t);
+            .eq => {
+                try b.sameScalars("EQ");
                 try b.push(&T.bool_t);
             },
             .eq_bytes => {
@@ -971,6 +974,13 @@ const Body = struct {
                 if (ins.b >= t.cases.len) return b.err("case ordinal {d} is out of range", .{ins.b});
                 try b.popArgs(t.cases[ins.b].fields);
                 try b.push(t);
+            },
+            .is => {
+                const t = try b.ty(ins.a);
+                if (!t.isSum()) return b.err("{s} is not a sum type", .{t.written()});
+                if (ins.b >= t.cases.len) return b.err("case ordinal {d} is out of range", .{ins.b});
+                try b.expect(t);
+                try b.push(&T.bool_t);
             },
             .@"switch" => {
                 const t = try b.ty(ins.a);

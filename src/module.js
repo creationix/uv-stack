@@ -16,7 +16,7 @@
 
 export class FormatError extends Error {}
 
-export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x04];
+export const MAGIC = [0x55, 0x56, 0x53, 0x42, 0x00, 0x05];
 export const MODES = ['fn', 'task', 'pure'];
 export const TAG = {
   RECORD: 0x10, ENUM: 0x11, NEWTYPE: 0x12, OPAQUE: 0x13, OPTION: 0x14, RESULT: 0x15,
@@ -36,13 +36,13 @@ export const OPS = {
   IADD: [0x10], ISUB: [0x11], IMUL: [0x12], IDIV: [0x13], IREM: [0x14], NOT: [0x15],
   // ordered comparison of Int and of Byte
   ILT: [0x18], IGT: [0x19], ILE: [0x1a], IGE: [0x1b], BLT: [0x1c], BGT: [0x1d], BLE: [0x1e], BGE: [0x1f],
-  // equality; EQ_BYTES also compares String and refinement values
-  EQ_INT: [0x20], EQ_BOOL: [0x21], EQ_BYTE: [0x22], EQ_BYTES: [0x23],
+  // equality of scalars, and of String, Bytes and refinement values
+  EQ: [0x20], EQ_BYTES: [0x23],
   // control
   JMP: [0x28, 'u'], JTRUE: [0x29, 'u'], JFALSE: [0x2a, 'u'], SWITCH: [0x2b, 'u', 'vu'],
   // aggregates
   RECORD: [0x30, 'u'], FIELD: [0x31, 'u', 'u'], CASE: [0x32, 'u', 'u'], LIST_LEN: [0x33], LIST_AT: [0x34],
-  FIELDR: [0x35, 'u', 'u'], LIST_ATR: [0x36],
+  FIELDR: [0x35, 'u', 'u'], LIST_ATR: [0x36], IS: [0x37, 'u', 'u'],
   // refinements and codecs
   REFINE: [0x38, 'u'], BASE: [0x39, 'u'], ENCODE: [0x3a, 'u'], DECODE: [0x3b, 'u'],
   ENCODE_JSON: [0x3c, 'u'], DECODE_JSON: [0x3d, 'u'],
@@ -51,7 +51,7 @@ export const OPS = {
   CANCEL: [0x46], UV: [0x47, 'u'], NATIVE: [0x48, 'u'], WAIT_EVENT: [0x49, 'arms'], RETR: [0x4a], AWAIT: [0x4b, 'u', 'vu'],
   // fused forms of common sequences
   TEE: [0x50, 'u'], TEER: [0x51, 'u'], IADDI: [0x52, 'i'], INC: [0x53, 'u', 'i'], RET_UNIT: [0x54],
-  JILT: [0x58, 'u'], JIGT: [0x59, 'u'], JILE: [0x5a, 'u'], JIGE: [0x5b, 'u'], JIEQ: [0x5c, 'u'], JINE: [0x5d, 'u'],
+  JILT: [0x58, 'u'], JIGT: [0x59, 'u'], JILE: [0x5a, 'u'], JIGE: [0x5b, 'u'], JEQ: [0x5c, 'u'], JNE: [0x5d, 'u'],
 };
 const BY_CODE = new Map(Object.entries(OPS).map(([name, [code, ...kinds]]) => [code, { name, kinds }]));
 
@@ -200,7 +200,7 @@ class Reader {
 }
 
 export function decodeModule(bytes) {
-  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.4 module');
+  if (bytes.length < 6 || MAGIC.some((b, i) => bytes[i] !== b)) throw new FormatError('not a UVSB 0.5 module');
   const top = new Reader(bytes, 6, bytes.length);
   const sections = [];
   for (let id = 1; id <= 6; id++) {

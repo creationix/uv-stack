@@ -7,7 +7,7 @@ export class AsmError extends Error {
   constructor(message, line) { super(line ? `line ${line}: ${message}` : message); }
 }
 
-const JUMPS = new Set(['JMP', 'JTRUE', 'JFALSE', 'JILT', 'JIGT', 'JILE', 'JIGE', 'JIEQ', 'JINE']);
+const JUMPS = new Set(['JMP', 'JTRUE', 'JFALSE', 'JILT', 'JIGT', 'JILE', 'JIGE', 'JEQ', 'JNE']);
 const LOCAL_OPS = new Set(['GET', 'SET', 'GETR', 'SETR', 'TEE', 'TEER']);
 const TAG_ARITY = { [TAG.OPTION]: 1, [TAG.RESULT]: 2, [TAG.LIST]: 1, [TAG.MAP]: 2, [TAG.SET]: 1, [TAG.TASK]: 1, [TAG.SOURCE]: 1, [TAG.ARRAY]: 1 };
 
@@ -25,7 +25,7 @@ export function assemble(text) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     if (!sawModule) {
-      if (line !== '.module 0.4') err('a module must begin with ".module 0.4"');
+      if (line !== '.module 0.5') err('a module must begin with ".module 0.5"');
       sawModule = true;
       continue;
     }
@@ -191,7 +191,7 @@ export function assemble(text) {
 
 /** Render a module as assembly that `assemble` accepts. */
 export function disassemble(mod) {
-  const out = ['.module 0.4'];
+  const out = ['.module 0.5'];
   const J = JSON.stringify;
   for (const t of mod.types) {
     let a;

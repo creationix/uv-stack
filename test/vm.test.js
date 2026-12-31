@@ -1202,6 +1202,91 @@ task main() -> Unit {
 }`), ['40', 'index', 'value', '5']);
 });
 
+test('an enum with no fields is a number wherever a value can be', async () => {
+  const out = await runSource(`
+enum Color { Red; Green; Blue }
+@wire enum Level { Low = 7; High = 300 }
+@wire record Reading { level: Level; more: List<Level>; last: Option<Level>; pair: (Level, Int) }
+record Car { color: Color; name: String; spare: Option<Color> }
+enum Job { Paint(Color, Car, Color); Wait }
+fn shown(c: Color) -> String { match c { Red => "red"; Green => "green"; Blue => "blue" } }
+fn next(c: Color) -> Color { match c { Red => Green; Green => Blue; Blue => Red } }
+fn of(level: Level) -> String { if level == High { "high" } else { "low" } }
+fn painted(job: Job) -> Car {
+  match job {
+    Paint(from, car, to) => Car(color = if car.color == from { to } else { car.color }, name = car.name, spare = Some(from))
+    Wait => Car(color = Red, name = "none", spare = None)
+  }
+}
+task later(c: Color) -> Color { next(c) }
+task main() -> Unit {
+  let car = Car(color = Red, name = "a", spare = None)
+  let blue = painted(Job.Paint(Red, car, Blue))
+  print("\\(shown(blue.color)) \\(blue.spare == Some(Red)) \\(blue == car) \\(blue == Car(color = Blue, name = "a", spare = Some(Red)))")
+  let all = [Color.Red, Green, Blue]
+  print("\\(all[1] == Green) \\(all == [Red, Green]) \\(all.append(Red).len()) \\(all.get(5) == None) \\(all.get(2) == Some(Blue))")
+  let changing = Array.from_list(all)
+  changing[0] = Blue
+  changing.push(next(Blue))
+  for c in changing { print(shown(c)) }
+  let count = Map<Color, Int>.new()
+  for c in changing { count.set(c, match count.get(c) { Some(n) => n + 1; None => 1 }) }
+  for c in count.keys() { print("\\(shown(c)) \\(count.get(c) == Some(2))") }
+  count.remove(Blue)
+  let seen = Set<Color>.new()
+  seen.insert(Green)
+  print("\\(count.len()) \\(count.get(Blue) == None) \\(seen.contains(Green)) \\(seen.contains(Red))")
+  let named = Map<Int, Color>.new()
+  named.set(4, Blue)
+  named.set(9, Green)
+  print("\\(named.values() == [Blue, Green]) \\(named.get(4) == Some(Blue)) \\(named.get(5) == None)")
+  let pairs = Map<(Color, Bool), String>.new()
+  pairs.set((Red, true), "yes")
+  print("\\(pairs.get((Red, true)) == Some("yes")) \\(pairs.get((Green, true)) == None) \\(pairs.get((Red, false)) == None)")
+  let reading = Reading(level = High, more = [Low, High], last = Some(Low), pair = (High, 5))
+  match String.from_utf8(reading.encode_json()) { Some(json) => print(json); None => {} }
+  print("\\(reading.encode() == Bytes.from_list([172, 2, 2, 7, 172, 2, 1, 7, 172, 2, 10])) \\(Reading.decode(reading.encode()) == Ok(reading))")
+  print("\\(Reading.decode_json(reading.encode_json()) == Ok(reading)) \\(Reading.decode(b"\\x08")  == Err(InvalidTag))")
+  match Level.decode(b"") { Ok(level) => print(of(level)); Err(why) => print("\\(why == UnexpectedEnd) \\(why == InvalidTag)") }
+  print(shown(later(Green)))
+  let task_of = spawn later(Blue)
+  wait { task_of.Done(c) => print(shown(c)); task_of.Error(e) => log(e) }
+}`);
+  assert.deepEqual(out, ['blue true false true', 'true false 4 true true', 'blue', 'green', 'blue', 'red', 'blue true', 'green false', 'red false', '2 true true false', 'true true true', 'true true true',
+    '{"level":"High","more":["Low","High"],"last":{"Some":"Low"},"pair":["High","5"]}', 'true true', 'true true', 'true false', 'blue', 'red']);
+});
+
+test('a match tests a value once and takes the first arm that fits', async () => {
+  const out = await runSource(`
+enum Op { Add; Push(Int); Jump(Int, Bool); Call(String, List<Int>); Nop }
+fn name(op: Op) -> String {
+  match op {
+    Jump(0, _) => "start"
+    Push(0) => "zero"
+    Jump(to, true) => "back \\(to)"
+    Push(n) => if n < 0 { "minus" } else { "push" }
+    Call("print", args) => "print \\(args.len())"
+    Add => "add"
+    Jump(_, back) => "on \\(back)"
+
+    other => if other == Op.Nop { "nop" } else { "call" }
+  }
+}
+task main() -> Unit {
+  for op in [Op.Add, Op.Push(0), Op.Push(3), Op.Push(-1), Op.Jump(0, true), Op.Jump(2, true), Op.Jump(2, false), Op.Call("print", [1, 2]), Op.Call("f", []), Op.Nop] { print(name(op)) }
+}`);
+  assert.deepEqual(out, ['add', 'zero', 'push', 'minus', 'start', 'back 2', 'on false', 'print 2', 'call', 'nop']);
+  // Sixty arms, and one switch between them.
+  const cases = Array.from({ length: 60 }, (_, i) => `C${i}`);
+  const module = compile(`enum Big { ${cases.map((c, i) => (i % 2 ? c : `${c}(Int)`)).join('; ')} }
+fn at(b: Big) -> Int { match b { ${cases.map((c, i) => (i % 2 ? `${c} => ${i}` : `${c}(n) => n + ${i}`)).join('; ')} } }
+task main() -> Unit { print("\\(at(Big.C59)) \\(at(Big.C10(5)))") }`);
+  assert.equal(module.functions[0].code.filter((ins) => ins[0] === 'SWITCH').length, 1);
+  // A pair that is only taken apart is never made.
+  const pair = compile('fn f(a: Int, b: Option<Int>) -> Int { match (a, b) { (0, Some(n)) => n; (_, None) => 1; (n, _) => n } }\ntask main() -> Unit { f(1, None); }');
+  assert.ok(!pair.functions[0].code.some((ins) => ins[0] === 'RECORD'));
+});
+
 test('continue can be the last thing in a loop', async () => {
   assert.deepEqual(await runSource(`task main() -> Unit {
   for x in [1, 2, 3] { print("\\(x)"); if x == 2 { continue } }

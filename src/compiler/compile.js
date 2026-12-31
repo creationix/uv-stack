@@ -20,8 +20,8 @@ const BORROWS = new Set(['io.stdin', 'io.stdout', 'io.stderr', 'fs.reader', 'fs.
 const VALUE_METHODS = { String: 'core.string', Bytes: 'core.bytes', Byte: 'core.byte', Int: 'core.int', List: 'core.list', Array: 'core.array', Map: 'core.map', Set: 'core.set' };
 const TAG_OF = { Option: TAG.OPTION, Result: TAG.RESULT, List: TAG.LIST, Array: TAG.ARRAY, Map: TAG.MAP, Set: TAG.SET, Task: TAG.TASK, Source: TAG.SOURCE };
 const PURE_PUSH = new Set(['UNIT', 'BOOL', 'BYTE', 'INT', 'STRING', 'BYTES', 'GET', 'DUP', 'GETR', 'DUPR']);
-/** Scalars live on the scalar stack; every other value is a reference. */
-const isRef = (ty) => !(ty === Unit || ty === Bool || ty === Byte || ty === Int);
+/** Scalars, plain enums among them, live on the scalar stack; every other value is a reference. */
+const isRef = (ty) => !(ty === Unit || ty === Bool || ty === Byte || ty === Int || T.isPlain(ty));
 // Instructions with a reference-stack twin. The emitter picks the twin from
 // the type on top of the stack, or from the type the instruction pushes.
 const TWIN_BY_TOP = new Set(['SET', 'DROP', 'DUP', 'RET']);
@@ -31,12 +31,12 @@ const PUSHES = {
   UNIT: Unit, BOOL: Bool, BYTE: Byte, INT: Int, STRING: Str, BYTES: Bytes,
   IADD: Int, ISUB: Int, IMUL: Int, IDIV: Int, IREM: Int, NOT: Bool, LIST_LEN: Int, CANCEL: Unit,
   ILT: Bool, IGT: Bool, ILE: Bool, IGE: Bool, BLT: Bool, BGT: Bool, BLE: Bool, BGE: Bool,
-  EQ_INT: Bool, EQ_BOOL: Bool, EQ_BYTE: Bool, EQ_BYTES: Bool, ENCODE: Bytes, ENCODE_JSON: Bytes, BASE: Str,
+  EQ: Bool, EQ_BYTES: Bool, IS: Bool, ENCODE: Bytes, ENCODE_JSON: Bytes, BASE: Str,
 };
 const PUSHES_NOTHING = new Set(['SET', 'DROP', 'RET', 'FAIL', 'RESUME']);
 const isUpper = (s) => /^[A-Z]/.test(s);
 /** The equality opcode for a type, or null when it needs the structural core.equal. */
-const eqOp = (ty) => ({ Int: 'EQ_INT', Bool: 'EQ_BOOL', Byte: 'EQ_BYTE', String: 'EQ_BYTES', Bytes: 'EQ_BYTES', newtype: 'EQ_BYTES' }[ty.k] ?? null);
+const eqOp = (ty) => (ty === Str || ty === Bytes || ty.k === 'newtype' ? 'EQ_BYTES' : isRef(ty) || ty === Unit ? null : 'EQ');
 const ORDER = { '<': 'LT', '>': 'GT', '<=': 'LE', '>=': 'GE' };
 const fail = (msg, node) => { throw new CompileError(msg, node?.pos ?? node); };
 
@@ -297,6 +297,7 @@ function keyReason(ty, seen = new Set()) {
 // --------------------------------------------------- pattern exhaustiveness
 
 const WILD = { w: true };
+const sameLiteral = (a, b) => (a.lit === 'bytes' ? toHex(a.v) === toHex(b.v) : a.v === b.v);
 function ctorsOf(ty) {
   const cases = T.casesOf(ty);
   if (cases) return cases.map((c, i) => ({ id: i, tys: c.fields }));
@@ -857,6 +858,15 @@ export class FnGen {
       return Int;
     }
     const lt = this.value(n.left);
+    if (op === '==' || op === '!=') {
+      // Which case a value holds is asked of the value itself; none is made to compare it with.
+      const ord = this.bareCase(n.right, lt);
+      if (ord >= 0) {
+        this.op(['IS', this.b.tid(lt), ord], 0);
+        if (op === '!=') this.op(['NOT'], 0);
+        return Bool;
+      }
+    }
     const rt = this.value(n.right, lt);
     this.must(rt, lt, n.right, 'right operand');
     if (op === '==' || op === '!=') {
@@ -1044,71 +1054,132 @@ export class FnGen {
     return fail('invalid pattern', p);
   }
 
-  /** Consume the value on top of the stack; bind on success, jump to `miss` otherwise. */
-  pattern(p, ty, miss) {
-    switch (p.k) {
-      case 'wild': case 'unit': this.op(['DROP'], -1); return;
-      case 'bind': this.op(['SET', this.declare(p.name, ty, false, p)], -1); return;
-      case 'lit':
-        if (p.lit === 'int') this.intLit(p.v, ty, p);
-        else this.op([{ bool: 'BOOL', str: 'STRING', bytes: 'BYTES' }[p.lit], p.lit === 'bool' ? +p.v : p.v], 1);
-        this.op([eqOp(ty)], -1);
-        this.jfalse(miss);
-        return;
-      case 'tuple': this.fields(p.args, ty, miss); return;
-      case 'case': {
-        // SWITCH replaces the value with the fields of whichever case it holds.
-        const cases = T.casesOf(ty), labels = cases.map(() => this.label());
-        if (!this.dead) {
-          const below = this.st.slice(0, -1);
-          this.emit(['SWITCH', this.b.tid(ty), labels.map((L, i) => this.ref(L, [...below, ...cases[i].fields]))]);
-          this.dead = true;
+  // A match runs each test once, however many arms ask it. Its arms become rows, each with
+  // the tests its pattern makes, in order, and the names it binds; a test or a name goes with
+  // the place whose value it takes: a slot, or an item of a pair in another place. The first
+  // row's first test is made for all the rows from there on that make one of the same place:
+  // one SWITCH, or one comparison, sends each value on to the rows it leaves. Rows after
+  // those are tried when these fail. No row is ever in two groups, so the code is no longer
+  // than the patterns, and as each group begins with its first arm, the arms stay in order.
+
+  /** A row for `arm`, from patterns with the places they look at. */
+  row(arm, asks) {
+    const row = { arm, tests: [], binds: [] };
+    const ask = (place, p) => {
+      if (p.k === 'bind') row.binds.push([place, p]);
+      else if (p.k === 'tuple') p.args.forEach((a, i) => ask(this.itemOf(place, i), a));
+      else if (p.k === 'lit' || p.k === 'case') row.tests.push([place, p]);
+    };
+    for (const [place, p] of asks) ask(place, p);
+    return row;
+  }
+  itemOf(place, i) {
+    place.items ??= place.ty.items.map((ty, at) => ({ ty, of: place, at }));
+    return place.items[i];
+  }
+  /** Push the value at a place. */
+  look(place) {
+    if (!place.of) { this.op(['GET', place.slot], 1, place.ty); return; }
+    this.look(place.of);
+    this.op(['FIELD', this.b.tid(place.of.ty), place.at], 0, place.ty);
+  }
+  /**
+   * Find the arm that `rows` give for a value, and go to it, or to `miss`. Ends where the
+   * first row matches; the groups that begin with a later one are left in `later`, by arm.
+   */
+  decide(rows, miss, later) {
+    while (rows[0].tests.length) {
+      const [place, p] = rows[0].tests[0];
+      const testOf = (row) => row.tests.find((t) => t[0] === place);
+      const without = (row, more = []) => {
+        const added = this.row(row.arm, more);
+        const at = row.tests.findIndex((t) => t[0] === place);
+        return { arm: row.arm, tests: row.tests.toSpliced(at, 1, ...added.tests), binds: [...row.binds, ...added.binds] };
+      };
+      const group = (its, to, fields = []) => {
+        const label = this.label();
+        later[its[0].arm] = { rows: its, miss: to, label, fields };
+        return label;
+      };
+      const end = rows.findIndex((row) => !testOf(row));
+      if (end >= 0) miss = group(rows.slice(end), miss);
+      const own = end >= 0 ? rows.slice(0, end) : rows;
+
+      if (p.k === 'lit') {
+        const same = own.filter((row) => sameLiteral(testOf(row)[1], p));
+        const others = own.filter((row) => !same.includes(row));
+        // A Bool that is not the one is the other.
+        const other = others.length ? group(p.lit === 'bool' ? others.map((row) => without(row)) : others, miss) : miss;
+        this.look(place);
+        if (p.lit === 'bool') { if (!p.v) this.op(['NOT'], 0); } else {
+          if (p.lit === 'int') this.intLit(p.v, place.ty, p);
+          else this.op([p.lit === 'str' ? 'STRING' : 'BYTES', p.v], 1);
+          this.op([eqOp(place.ty)], -1);
         }
-        cases.forEach((c, i) => {
-          if (i === p.ord) return;
-          this.place(labels[i]);
-          for (const _ of c.fields) this.op(['DROP'], -1);
-          this.jmp(miss);
-        });
-        this.place(labels[p.ord]);
-        this.caseFields(p.args, cases[p.ord].fields, miss);
+        this.jfalse(other);
+        rows = same.map((row) => without(row));
+        continue;
       }
-    }
-  }
-  /** Match the fields a SWITCH left on the stack (the last field is on top). */
-  caseFields(pats, tys, miss) {
-    if (tys.length === 1) return this.pattern(pats[0], tys[0], miss);
-    // Clear the stack first, so a failing sub-pattern can jump to `miss` with nothing left behind:
-    // bindings are stored directly, and anything that can fail goes through a temporary.
-    const later = [];
-    for (let i = tys.length - 1; i >= 0; i--) {
-      const p = pats[i];
-      if (p.k === 'wild' || p.k === 'unit') this.op(['DROP'], -1);
-      else if (p.k === 'bind') this.op(['SET', this.declare(p.name, tys[i], false, p)], -1);
-      else {
-        const tmp = this.temp(tys[i]);
-        this.op(['SET', tmp], -1);
-        later.unshift([p, tys[i], tmp]);
+
+      const cases = T.casesOf(place.ty);
+      this.look(place);
+      if (cases[p.ord].fields.length === 0 && own.every((row) => testOf(row)[1].ord === p.ord)) {
+        this.op(['IS', this.b.tid(place.ty), p.ord], 0);
+        this.jfalse(miss);
+        rows = own.map((row) => without(row));
+        continue;
       }
+      // SWITCH replaces the value with the fields of whichever case it holds.
+      const below = this.st.slice(0, -1);
+      const byCase = cases.map(() => []);
+      for (const row of own) byCase[testOf(row)[1].ord].push(row);
+      const labels = cases.map((c, ord) => {
+        const its = byCase[ord];
+        if (!its.length) return c.fields.length ? this.label() : miss;
+        // A field that some row looks at is stored; the others are dropped.
+        const fields = c.fields.map((ty, i) => (its.some((row) => !['wild', 'unit'].includes(testOf(row)[1].args[i].k)) ? { ty, slot: this.temp(ty) } : null));
+        const next = its.map((row) => without(row, testOf(row)[1].args.flatMap((a, i) => (fields[i] ? [[fields[i], a]] : []))));
+        return group(next, miss, fields);
+      });
+      if (!this.dead) {
+        this.emit(['SWITCH', this.b.tid(place.ty), labels.map((L, i) => this.ref(L, [...below, ...cases[i].fields]))]);
+        this.dead = true;
+      }
+      cases.forEach((c, i) => {
+        if (!c.fields.length || byCase[i].length) return;
+        this.place(labels[i]);
+        for (const _ of c.fields) this.op(['DROP'], -1);
+        this.jmp(miss);
+      });
+      ({ rows, miss } = this.arrive(later, rows[0].arm));
     }
-    for (const [p, t, tmp] of later) {
-      this.op(['GET', tmp], 1, t);
-      this.pattern(p, t, miss);
-    }
+    return rows[0];
   }
-  fields(pats, tupleTy, miss) {
-    const tmp = this.temp(tupleTy), id = this.b.tid(tupleTy);
-    this.op(['SET', tmp], -1);
-    pats.forEach((p, i) => {
-      if (p.k === 'wild') return;
-      this.op(['GET', tmp], 1, tupleTy);
-      this.op(['FIELD', id, i], 0, tupleTy.items[i]);
-      this.pattern(p, tupleTy.items[i], miss);
-    });
+  /** Begin the group that was left for `arm`, with the fields a SWITCH put on the stack. */
+  arrive(later, arm) {
+    const { label, fields, ...group } = later[arm];
+    this.place(label);
+    for (const field of fields.toReversed()) this.op(field ? ['SET', field.slot] : ['DROP'], -1);
+    return group;
   }
 
   match(n, exp) {
-    const subject = this.value(n.subject);
+    // A pair that is only taken apart is never made.
+    const apart = n.subject.k === 'pair' && n.arms.every((arm) => arm.pattern.k !== 'bind');
+    const known = n.subject.k === 'name' && !n.subject.targs ? this.lookup(n.subject.name) : null;
+    let place;
+    if (apart) {
+      const items = [this.value(n.subject.a), this.value(n.subject.b)];
+      place = { ty: T.Tuple(items), items: items.map((ty) => ({ ty, slot: this.temp(ty) })) };
+      for (const item of place.items.toReversed()) this.op(['SET', item.slot], -1);
+    } else if (known && !known.mut && !known.owned) {
+      place = { ty: known.ty, slot: known.slot };
+    } else {
+      const ty = this.value(n.subject);
+      place = { ty, slot: this.temp(ty) };
+      this.op(['SET', place.slot], -1);
+    }
+    const subject = place.ty;
     const rows = [];
     n.arms.forEach((arm) => {
       const row = [this.checkPattern(arm.pattern, subject, new Set())];
@@ -1117,25 +1188,28 @@ export class FnGen {
     });
     if (useful(rows, [WILD], [subject])) fail(`match on ${T.show(subject)} is not exhaustive`, n);
 
-    const tmp = this.temp(subject), end = this.label();
-    this.op(['SET', tmp], -1);
+    const miss = this.label(), end = this.label(), later = [];
+    later[0] = { rows: n.arms.map((arm, i) => this.row(i, [[place, arm.pattern]])), miss };
     let result = Never;
-    for (const arm of n.arms) {
-      const miss = this.label();
+    n.arms.forEach((arm, i) => {
+      const group = i > 0 ? this.arrive(later, i) : later[0];
+      const { binds } = this.decide(group.rows, group.miss, later);
       this.scoped(() => {
-        this.op(['GET', tmp], 1, subject);
-        this.pattern(arm.pattern, subject, miss);
+        for (const [from, p] of binds) {
+          // What a slot of the match holds never changes, so the name stands for the slot.
+          if (!from.of) { this.declare(p.name, from.ty, false, p, from.slot); continue; }
+          this.look(from);
+          this.op(['SET', this.declare(p.name, from.ty, false, p)], -1);
+        }
         result = this.join(result, this.expr(arm.body, exp ?? (result === Never ? undefined : result)), arm);
       });
       this.jmp(end);
-      this.place(miss);
-    }
-    this.trap('no match arm applies'); // unreachable when the arms are exhaustive
+    });
+    this.place(miss);
+    this.trap('no match arm applies'); // unreachable: the arms are exhaustive
     this.place(end);
     return result;
   }
-
-  // ---- wait
 
   wait(n, exp) {
     this.taskOnly(n, 'wait');
@@ -1182,6 +1256,13 @@ export class FnGen {
   }
 
   // ---- members, constructors and calls
+
+  /** The ordinal of the case of `ty` that `n` names, if that is all it does and the case has no fields, or -1. */
+  bareCase(n, ty) {
+    if (n.targs || !isUpper(n.name ?? '')) return -1;
+    if (n.k === 'member' ? n.obj.k !== 'name' || this.lookup(n.obj.name) || this.c.typeOfName(n.obj) !== ty : n.k !== 'name') return -1;
+    return T.casesOf(ty)?.findIndex((c) => c.name === n.name && c.fields.length === 0) ?? -1;
+  }
 
   member(n, exp) {
     const ty = n.obj.k === 'name' && !this.lookup(n.obj.name) ? this.c.typeOfName(n.obj) : null;

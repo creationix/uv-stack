@@ -69,6 +69,12 @@ export const enumT = (key, wire, cases) => ({
 export const newtype = (key, wire, base, validator) => ({ k: 'newtype', key, wire: !!wire, base, validator });
 export const opaque = (key) => ({ k: 'opaque', key });
 
+/**
+ * An enum none of whose cases has a field. Its values are the cases' ordinals: scalars,
+ * compared and matched as numbers, where a value of any other sum type is an object.
+ */
+export const isPlain = (ty) => ty.k === 'enum' && ty.cases.every((c) => c.fields.length === 0);
+
 const caseCache = new WeakMap();
 /** Uniform view of sum types: [{name, fields, tag}] or null. */
 export function casesOf(ty) {

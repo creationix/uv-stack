@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { assemble, disassemble, encodeModule, decodeModule, compile, FormatError } from '../src/index.js';
 import { hex, runSource, tempFile, check as checkBytes, VerifyError, LoadError } from './helpers.js';
 
-const MINIMAL = hex(`55 56 53 42 00 04  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00
+const MINIMAL = hex(`55 56 53 42 00 05  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00
   04 06 01 00 01 00 00 00  05 06 01 02 00 42 00 00  06 01 00`);
-const asm = (body, meta = '') => `.module 0.4\n${meta}\n${body}\n.entry main`;
+const asm = (body, meta = '') => `.module 0.5\n${meta}\n${body}\n.entry main`;
 const check = (text) => checkBytes(encodeModule(assemble(text)));
 
 test('minimal module from the specification', () => {
@@ -148,7 +148,7 @@ unguarded:
   INT 2
   INT 2
   IGE
-  EQ_BOOL
+  EQ
   JFALSE bad
   CONST "a"
   CONST "a"
@@ -207,7 +207,7 @@ done:
   DROP
   INT 2
   INT 2
-  JINE bad
+  JNE bad
   INT 3
   INT 2
   JILE bad
@@ -219,7 +219,7 @@ done:
   JILT bad
   INT 7
   INT 7
-  JIEQ good
+  JEQ good
 bad:
   CONST "bad"
   FAIL
@@ -235,7 +235,7 @@ good:
     'TEE of a reference': '  CONST "s"\n  TEE s\n  DROPR\n  RET_UNIT',
     'TEER without a value': '  TEER s\n  DROPR\n  RET_UNIT',
     'RET_UNIT with a value left over': '  INT 1\n  RET_UNIT',
-    'compare-and-branch on a Bool': '  BOOL 1\n  BOOL 1\n  JIEQ 0\n  RET_UNIT',
+    'compare-and-branch on a Bool and an Int': '  BOOL 1\n  INT 1\n  JEQ 0\n  RET_UNIT',
   })) assert.throws(() => check(program(body)), VerifyError, name);
   assert.throws(() => check(asm('.func task main [] -> 0 locals []\n UNIT\n RET\n.end\n.func fn f [] -> 3 locals []\n RET_UNIT\n.end')), VerifyError);
 });
@@ -257,7 +257,7 @@ test('the peephole pass threads jumps and fuses pairs without changing behavior'
   print("\\(acc) \\(i)")
 }`;
   const mod = compile(src), ops = mod.functions[0].code.map((ins) => ins[0]);
-  for (const op of ['INC', 'JIEQ', 'IADDI']) assert.ok(ops.includes(op), op);
+  for (const op of ['INC', 'JEQ', 'IADDI']) assert.ok(ops.includes(op), op);
   assert.ok(!ops.includes('UNIT'), 'no value is pushed just to be dropped');
   assert.deepEqual(await runSource(src), ['6 5']);
 });
@@ -380,6 +380,7 @@ test('the compiler turns a request and the wait on it into AWAIT', () => {
 
 test('verifier rejects invalid modules before execution', () => {
   const timer = '.type [19,"uv.Timer"]\n.import [1,"timer.start",[3,3],6,0]';
+  const plain = '.type [17,"app.Lamp",0,[["On",0,[]],["Off",1,[]]]]';
   const main = (body, locals = '[]') => `.func task main [] -> 0 locals ${locals}\n${body}\n.end`;
   const start = ' INT 1\n INT 0\n UV timer.start\n SETR t\n';
   const cases = {
@@ -409,6 +410,16 @@ test('verifier rejects invalid modules before execution', () => {
     'CASE with a field of the wrong type': asm(main(' CONST "x"\n CASE 6 1\n DROPR\n UNIT\n RET'), '.type [20,3]'),
     'SWITCH with too few targets': asm(main(' CASE 6 0\n SWITCH 6 a\na:\n UNIT\n RET'), '.type [20,3]'),
     'SWITCH target ignoring the fields': asm(main(' INT 1\n CASE 6 1\n SWITCH 6 a a\na:\n UNIT\n RET'), '.type [20,3]'),
+    'EQ on references': asm(main(' CONST "a"\n CONST "a"\n EQ\n DROP\n UNIT\n RET')),
+    'EQ on Units': asm(main(' UNIT\n UNIT\n EQ\n DROP\n UNIT\n RET')),
+    'EQ on a plain enum and an Int': asm(main(' CASE 6 1\n INT 1\n EQ\n DROP\n UNIT\n RET'), plain),
+    'JNE on two plain enums': asm(main(' CASE 6 1\n CASE 7 1\n JNE a\na:\n UNIT\n RET'), `${plain}\n${plain.replace('Lamp', 'Tap')}`),
+    'IS of a type with no cases': asm(main(' INT 1\n IS 3 0\n DROP\n UNIT\n RET')),
+    'IS of a case that is not there': asm(main(' CASE 6 1\n IS 6 2\n DROP\n UNIT\n RET'), plain),
+    'IS of another type': asm(main(' INT 1\n IS 6 1\n DROP\n UNIT\n RET'), plain),
+    'a plain enum on the reference stack': asm(main(' CASE 6 1\n DROPR\n UNIT\n RET'), plain),
+    'SETR of a plain enum': asm(main(' CASE 6 1\n SETR x\n UNIT\n RET', '[["x",6]]'), plain),
+    'SWITCH on an Int in place of a plain enum': asm(main(' INT 0\n SWITCH 6 a a\na:\n UNIT\n RET'), plain),
     'EQ_BYTES on integers': asm(main(' INT 1\n INT 2\n EQ_BYTES\n DROP\n UNIT\n RET')),
     'EQ_BYTES on a string and bytes': asm(main(' CONST "a"\n CONST b"a"\n EQ_BYTES\n DROP\n UNIT\n RET')),
     'ordering an Int against a Byte': asm(main(' INT 1\n BYTE 2\n ILT\n DROP\n UNIT\n RET')),

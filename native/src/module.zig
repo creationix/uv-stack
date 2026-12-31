@@ -39,10 +39,8 @@ pub const Op = enum(u8) {
     bgt = 0x1d,
     ble = 0x1e,
     bge = 0x1f,
-    // equality; eq_bytes also compares String and refinement values
-    eq_int = 0x20,
-    eq_bool = 0x21,
-    eq_byte = 0x22,
+    // equality of scalars, and of String, Bytes and refinement values
+    eq = 0x20,
     eq_bytes = 0x23,
     // control
     jmp = 0x28,
@@ -57,6 +55,7 @@ pub const Op = enum(u8) {
     list_at = 0x34,
     fieldr = 0x35,
     list_atr = 0x36,
+    is = 0x37,
     // refinements and codecs
     refine = 0x38,
     base = 0x39,
@@ -86,8 +85,8 @@ pub const Op = enum(u8) {
     jigt = 0x59,
     jile = 0x5a,
     jige = 0x5b,
-    jieq = 0x5c,
-    jine = 0x5d,
+    jeq = 0x5c,
+    jne = 0x5d,
     _,
 };
 
@@ -167,7 +166,7 @@ pub const Module = struct {
     entry: u32,
 };
 
-const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x04 };
+const magic = [_]u8{ 0x55, 0x56, 0x53, 0x42, 0x00, 0x05 };
 
 const Reader = struct {
     buf: []const u8,
@@ -364,7 +363,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
             switch (op) {
                 .unit, .drop, .dup, .swap, .dropr, .dupr, .swapr, .iadd, .isub, .imul, .idiv, .irem, .not => {},
                 .ilt, .igt, .ile, .ige, .blt, .bgt, .ble, .bge => {},
-                .eq_int, .eq_bool, .eq_byte, .eq_bytes, .list_len, .list_at, .list_atr, .ret, .retr, .ret_unit, .fail, .cancel, .@"resume" => {},
+                .eq, .eq_bytes, .list_len, .list_at, .list_atr, .ret, .retr, .ret_unit, .fail, .cancel, .@"resume" => {},
                 .boolean => ins.a = try rb.bit("BOOL operand"),
                 .byte => ins.a = try rb.byte(),
                 .int, .string, .bytes => {
@@ -375,7 +374,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                         else => .{ .bytes = try rb.blob() },
                     });
                 },
-                .get, .set, .getr, .setr, .tee, .teer, .jilt, .jigt, .jile, .jige, .jieq, .jine, .jmp, .jtrue, .jfalse, .record, .refine, .base => ins.a = try rb.uint(),
+                .get, .set, .getr, .setr, .tee, .teer, .jilt, .jigt, .jile, .jige, .jeq, .jne, .jmp, .jtrue, .jfalse, .record, .refine, .base => ins.a = try rb.uint(),
                 .encode, .decode, .encode_json, .decode_json => ins.a = try rb.uint(),
                 .call, .spawn, .uv, .native => ins.a = try rb.uint(),
                 .iaddi => {
@@ -387,7 +386,7 @@ pub fn decode(bytes: []const u8) Invalid!Module {
                     ins.b = @intCast(consts.len());
                     consts.push(.{ .int = try rb.sint() });
                 },
-                .field, .fieldr, .case => {
+                .field, .fieldr, .case, .is => {
                     ins.a = try rb.uint();
                     ins.b = try rb.uint();
                 },

@@ -92,7 +92,7 @@ pub const Value = extern union {
     byte: u8,
     obj: *Obj,
 
-    /// Bool and Byte leave the rest of the slot zero, so an Int comparison serves all three.
+    /// Bool and Byte leave the rest of the slot zero, so an Int comparison serves all scalars.
     pub fn of(x: anytype) Value {
         return .{ .int = if (@TypeOf(x) == bool) @intFromBool(x) else @as(u8, x) };
     }
@@ -299,12 +299,22 @@ pub const Heap = struct {
     pub fn err(h: *Heap, v: Value, is_ref: bool) Value {
         return h.variant(1, &.{v}, @intFromBool(is_ref));
     }
+    /// Case `ord` of a sum type: for a plain enum the ordinal itself.
+    pub fn case(h: *Heap, ty: *const Ty, ord: usize, fields: []const Value) Value {
+        if (ty.plain) return .{ .int = @intCast(ord) };
+        return h.variant(@intCast(ord), fields, ty.cases[ord].mask);
+    }
     /// core.Error record: (code, message, native: Option<Int>).
     pub fn errorValue(h: *Heap, code: []const u8, message: []const u8, native: ?i64) Value {
         const n = if (native) |x| h.some(.{ .int = x }, false) else h.none();
         return h.array(&.{ h.bytes(code), h.bytes(message), n }, 0b111);
     }
 };
+
+/// The ordinal of the case that a value of a sum type holds.
+pub fn ordinal(ty: *const Ty, v: Value) u32 {
+    return if (ty.plain) @intCast(v.int) else v.variant().tag;
+}
 
 pub fn equal(ty: *const Ty, a: Value, b: Value) bool {
     if (ty.recursive) return equalDeep(ty, a, b);
@@ -319,6 +329,7 @@ pub fn equal(ty: *const Ty, a: Value, b: Value) bool {
             return true;
         },
         .enumeration, .option, .result => {
+            if (ty.plain) return a.int == b.int;
             const x = a.variant();
             const y = b.variant();
             if (x.tag != y.tag) return false;
@@ -372,6 +383,10 @@ fn equalDeep(ty: *const Ty, a: Value, b: Value) bool {
         var i = f.next;
         while (i < xs.len) : (i += 1) {
             const t = if (f.ty.kind == .list) f.ty.a.? else tys[i];
+            if (t.plain) {
+                if (xs[i].int != ys[i].int) return false;
+                continue;
+            }
             switch (t.kind) {
                 .record, .tuple, .enumeration, .option, .result, .list => {},
                 else => {
@@ -402,6 +417,7 @@ pub fn writeKey(ty: *const Ty, v: Value, out: *util.Vec(u8)) void {
         },
         .record, .tuple => for (ty.items, v.array()) |t, x| writeKey(t, x, out),
         .enumeration, .option, .result => {
+            if (ty.plain) return out.pushSlice(std.mem.asBytes(&v.int));
             const x = v.variant();
             out.pushSlice(std.mem.asBytes(&x.tag));
             for (ty.cases[x.tag].fields, x.fields()) |t, f| writeKey(t, f, out);

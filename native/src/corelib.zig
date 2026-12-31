@@ -23,18 +23,27 @@ fn isAlnum(b: u8) bool {
     return (b >= '0' and b <= '9') or (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z');
 }
 
-fn find(m: *const map.Map, ty: *const types.Ty, k: Value) ?Value {
+/// How a map finds keys of a type. Every scalar is found as an Int is.
+const Keys = enum { scalar, bytes, other };
+pub fn keysOf(ty: *const types.Ty) Keys {
+    if (!ty.isRef()) return .scalar;
     return switch (ty.kind) {
-        .int => m.find(map.Int, .{}, k),
-        .string, .bytes, .newtype => m.find(map.Bytes, .{}, k),
-        else => m.find(map.Other, .{ .ty = ty }, k),
+        .string, .bytes, .newtype => .bytes,
+        else => .other,
+    };
+}
+fn find(m: *const map.Map, ty: *const types.Ty, k: Value) ?Value {
+    return switch (keysOf(ty)) {
+        .scalar => m.find(map.Int, .{}, k),
+        .bytes => m.find(map.Bytes, .{}, k),
+        .other => m.find(map.Other, .{ .ty = ty }, k),
     };
 }
 fn put(heap: *value.Heap, m: *map.Map, ty: *const types.Ty, k: Value, v: Value) void {
-    switch (ty.kind) {
-        .int => m.put(heap, map.Int, .{}, k, v),
-        .string, .bytes, .newtype => m.put(heap, map.Bytes, .{}, k, v),
-        else => m.put(heap, map.Other, .{ .ty = ty }, k, v),
+    switch (keysOf(ty)) {
+        .scalar => m.put(heap, map.Int, .{}, k, v),
+        .bytes => m.put(heap, map.Bytes, .{}, k, v),
+        .other => m.put(heap, map.Other, .{ .ty = ty }, k, v),
     }
 }
 
@@ -181,10 +190,10 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) vm.Trap!V
         .map_remove, .set_remove => {
             const ty = if (imp.op == .map_remove) imp.binds.get('K') else imp.binds.get('T');
             const m = a[0].map();
-            switch (ty.kind) {
-                .int => m.remove(heap, map.Int, .{}, a[1]),
-                .string, .bytes, .newtype => m.remove(heap, map.Bytes, .{}, a[1]),
-                else => m.remove(heap, map.Other, .{ .ty = ty }, a[1]),
+            switch (keysOf(ty)) {
+                .scalar => m.remove(heap, map.Int, .{}, a[1]),
+                .bytes => m.remove(heap, map.Bytes, .{}, a[1]),
+                .other => m.remove(heap, map.Other, .{ .ty = ty }, a[1]),
             }
             return .unit;
         },

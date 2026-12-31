@@ -318,7 +318,7 @@ const SchemaDecoder = struct {
                 };
                 const vals = try d.fields(c.fields, items, depth);
                 defer util.gpa.free(vals);
-                return heap.variant(@intCast(ord), vals, types.maskOf(c.fields));
+                return heap.case(ty, ord, vals);
             },
             else => unreachable,
         }
@@ -429,12 +429,12 @@ const Encoder = struct {
                 e.out.push('}');
             },
             .option, .result, .enumeration => {
-                const x = v.variant();
-                const c = &ty.cases[x.tag];
+                const c = &ty.cases[value.ordinal(ty, v)];
                 if (c.fields.len == 0) return e.quote(c.name);
                 e.out.push('{');
                 e.quote(c.name);
                 e.out.push(':');
+                const x = v.variant();
                 if (c.fields.len == 1) try e.enc(c.fields[0], x.fields()[0], depth + 1) else try e.list(c.fields, null, x.fields(), depth);
                 e.out.push('}');
             },

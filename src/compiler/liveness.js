@@ -9,7 +9,7 @@
 
 /** Instructions after which control never falls through. */
 export const ENDS = new Set(['JMP', 'RET', 'RETR', 'RET_UNIT', 'FAIL', 'SWITCH', 'AWAIT', 'WAIT_EVENT', 'RESUME']);
-const JUMPS = new Set(['JMP', 'JTRUE', 'JFALSE', 'JILT', 'JIGE', 'JIGT', 'JILE', 'JIEQ', 'JINE']);
+const JUMPS = new Set(['JMP', 'JTRUE', 'JFALSE', 'JILT', 'JIGE', 'JIGT', 'JILE', 'JEQ', 'JNE']);
 
 export const targetsOf = (ins) => {
   if (JUMPS.has(ins[0])) return [ins[1]];

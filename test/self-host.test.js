@@ -11,6 +11,7 @@ import { show } from '../src/types.js';
 import { CATALOG } from '../src/std.js';
 import { compile, decodeModule, encodeModule } from '../src/index.js';
 import { build, tempFile, vmSync } from './helpers.js';
+import { matches } from './matches.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const SELF = path.join(root, 'compiler/uvstack.uvs');
@@ -392,6 +393,14 @@ task main() -> Unit {}
     // what a predicate may do
     ...['true', 'ok(s)', 'main()', 'print(s); true', 'loop {}', '1 / 2 == 3', '1 % 2 == 3', '1 + 2 == 3', 'let t = timer.start(0, 1); true', 'N.from(s) == None', 'W.decode(s.bytes()) == W.decode(b"")', 's.encode() == b""', 'defer print(s); true', 'let m = Map<Int, Int>.new(); true', 'for b in s.bytes().to_list() { if !b.is_ascii_alnum() { return false } }; true', 'for i in 3 {}; true', 'for i in 3 by -1 {}; true', 'for b in s.bytes().to_list() by -1 { if !b.is_ascii_alnum() { return false } }; true', 'match s { "a" => true; "b" => false; _ => s == "c" }', '[1, 2] == [3]', 'args() == []', 'stop()', 'exit(1)', 'log(1); true',
       'match s.bytes().get(0) { Some(65) => true; Some(_) => false; None => true }', '"\\(1)\\(true)" == s', '[Map<Int, Int>.new()] == []', 'let xs: List<Map<Int, Int>> = []; xs == xs', 'spawn quiet(); true', 'wait { s.x => true }', 'xs', 'return "s"'].map(pure),
+    // enums with no fields, cases compared by name, and what a match looks at without making it
+    ...['E2.X == e', 'e == E2.X', 'e != X', 'k == K.On', 'On == k', 'k == k', 'e == e', 'E.A == E.B(1)', 'o == None', 'None == o', 'o != Some(1)', 'k == E.A', 'o == K.On', 'e == Nope', '[k] == [K.On]', 'k == On && e == X', 'if k == On { true } else { e != E2.X }', 'k < k', '() == ()']
+      .map((what) => `${decls}enum K { On; Off }\nfn f(k: K, e: E2, o: Option<Int>) -> Bool { ${what} }`),
+    ...['match k { On => 1; Off => 2 }', 'match k { Off => 1; _ => 2 }', 'match (k, o) { (On, Some(n)) => n; (_, None) => 1; (Off, _) => 2 }', 'match (k, o) { p => 1 }', 'match (k, o) { (On, _) => 1; p => 2 }', 'match (k, return 1) { (On, _) => 1; _ => 2 }',
+      'match o { Some(0) => 0; None => 5; Some(1) => 1; Some(n) => n }', 'match o { Some(n) => { let mut n2 = n; n2 = 3; n2 }; none => match none { Some(_) => 1; _ => 2 } }', 'let mut m = o; match m { None => 1; other => { m = None; match other { Some(n) => n; None => 0 } } }',
+      'match e { Y(1, 2) => 1; Y(a, 2) => a; X => 3; Y(_, b) => b }', 'match e { Y(1, _) => 1; Y(_, 2) => 2; _ => 3 }', 'match (e, (k, o)) { (X, (On, Some(3))) => 1; (Y(a, _), (_, Some(b))) => a + b; (_, (Off, _)) => 3; _ => 4 }', 'match (1, 2) { (1, _) => 1; (_, 2) => 2; (a, b) => a - b }', 'match (k, 1) { (On, 1) => 1 }', 'match k { On => 1; On => 2; Off => 3 }']
+      .map((what) => `${decls}enum K { On; Off }\nfn f(k: K, e: E2, o: Option<Int>) -> Int { ${what} }`),
+    task('let t = timer.start(0, 1); match t { x => x.close() }'), task('let t = timer.start(0, 1); match t { x => {} }; t.close()'), task('let t = timer.start(0, 1); match t { _ => {} }'),
     // declared types that a body is first to use
     `${decls}record A1 { b: Option<A2> }\nrecord A2 { a: List<A1> }\nfn f() -> Unit { let v = [A2(a = [])]; let w = (A1(b = None), v) }`, `${decls}enum Q { A }\nfn f() -> Unit { let v = A }`,
   ];
@@ -399,6 +408,14 @@ task main() -> Unit {}
     const message = source.slice(source.startsWith(decls) ? decls.length : 0);
     sameCode(source, message);
     if (typeof orError(() => compile(source)) !== 'string') sameModule(source, message); // else it is the error just compared
+  }
+});
+
+test('both compilers make the same of random matches', () => {
+  const seed = +(process.env.UVSTACK_TEST_SEED || 1);
+  for (let i = 0; i < 4; i++) {
+    const { source } = matches(seed * 100 + i, 40);
+    sameModule(source, `seed ${seed}, program ${i}`);
   }
 });
 

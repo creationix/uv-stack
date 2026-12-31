@@ -32,6 +32,9 @@ pub const Ty = struct {
     names: []const []const u8 = &.{},
     /// Cases of an enum; synthesized for Option and Result, and for a Task's event set.
     cases: []const Case = &.{},
+    /// An enum none of whose cases has a field: its values are the cases' ordinals, on the scalar
+    /// stack. Known before the type is resolved, since what holds the enum depends on it.
+    plain: bool = false,
     /// Function index of a newtype's validator.
     validator: u32 = 0,
     /// Record or tuple: bit i is set when item i is a reference (filled in when the type is interned).
@@ -57,10 +60,10 @@ pub const Ty = struct {
     pub fn isAggregate(self: *const Ty) bool {
         return self.kind == .record or self.kind == .tuple;
     }
-    /// Scalars (Unit, Bool, Byte, Int) live on the scalar stack; every other
-    /// value is a reference to a heap object and lives on the reference stack.
+    /// Scalars (Unit, Bool, Byte, Int and plain enums) live on the scalar stack; every
+    /// other value is a reference to a heap object and lives on the reference stack.
     pub fn isRef(self: *const Ty) bool {
-        return @backingInt(self.kind) > @backingInt(Kind.int);
+        return @backingInt(self.kind) > @backingInt(Kind.int) and !self.plain;
     }
 
     /// The type as a message writes it, such as `Map<String,(Int,app.Item)>`. One too long to
@@ -327,15 +330,19 @@ pub const Store = struct {
     /// Register a nominal type; null when its key is already taken.
     pub fn nominal(self: *Store, ty: Ty) ?*const Ty {
         if (self.by_name.contains(ty.name)) return null;
-        return self.named(ty);
+        var made = ty;
+        made.plain = ty.kind == .enumeration and for (ty.cases) |c| {
+            if (c.fields.len > 0) break false;
+        } else true;
+        return self.named(made);
     }
 
     /// Register a record or enum by its key before its fields are resolved,
     /// so that they can refer to it. `finish` fills it in; it stays `open`
     /// until the verifier knows which types contain themselves.
-    pub fn reserve(self: *Store, kind: Kind, key: []const u8, wire: bool) *Ty {
+    pub fn reserve(self: *Store, kind: Kind, key: []const u8, wire: bool, plain: bool) *Ty {
         const p = util.create(Ty);
-        p.* = .{ .kind = kind, .name = key, .wire = wire, .open = true };
+        p.* = .{ .kind = kind, .name = key, .wire = wire, .plain = plain, .open = true };
         self.by_name.put(util.gpa, key, p) catch util.oom();
         return p;
     }

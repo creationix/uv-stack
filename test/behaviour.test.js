@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { compile, encodeModule, CompileError } from '../src/index.js';
 import { parse } from '../src/compiler/parser.js';
 import { tempFile, vmSync } from './helpers.js';
+import { matches } from './matches.js';
 
 const PROGRAMS = 400;
 const MAX_STEPS = 3000; // a program that takes more is only verified
@@ -275,4 +276,19 @@ test('random programs do what an interpreter of their source does', { timeout: 1
     }
   }
   assert.ok(ran > PROGRAMS / 2, `only ${ran} of ${PROGRAMS} programs ran`);
+});
+
+test('a random match takes the first arm that fits, and binds what it names', { timeout: 120000 }, () => {
+  const seed = +(process.env.UVSTACK_TEST_SEED || 1);
+  for (let i = 0; i < 6; i++) {
+    const { source, expected } = matches(seed * 100 + i, 40);
+    const { status, stdout, stderr } = vmSync([tempFile(encodeModule(compile(source)))]);
+    assert.equal(status, 0, stderr);
+    const got = stdout.split('\n').slice(0, -1);
+    const wrong = expected.findIndex((line, k) => line !== got[k]);
+    if (wrong >= 0 || got.length !== expected.length) {
+      const call = source.slice(source.indexOf('task main')).split('\n')[wrong + 1];
+      assert.fail(`seed ${seed}: ${call} gave ${got[wrong]}, not ${expected[wrong]}\n${source.match(new RegExp(`fn ${call?.match(/m\\d+/)?.[0]}\\(.*`))?.[0]}`);
+    }
+  }
 });

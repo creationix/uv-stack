@@ -129,10 +129,10 @@ fn fromSockaddr(rt: *Runtime, sa: *const SockAddr) Value {
     const heap = &rt.heap;
     if (sa.any.sa_family == uv.AF_INET6) {
         const addr: *const [16]u8 = @ptrCast(&sa.in6.sin6_addr);
-        return heap.array(&.{ heap.variant(1, &.{}, 0), heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in6.sin6_port) }, .{ .int = sa.in6.sin6_scope_id } }, 0b0011);
+        return heap.array(&.{ .{ .int = 1 }, heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in6.sin6_port) }, .{ .int = sa.in6.sin6_scope_id } }, 0b0010);
     }
     const addr: *const [4]u8 = @ptrCast(&sa.in.sin_addr);
-    return heap.array(&.{ heap.variant(0, &.{}, 0), heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in.sin_port) }, .{ .int = 0 } }, 0b0011);
+    return heap.array(&.{ .{ .int = 0 }, heap.bytes(addr), .{ .int = std.mem.bigToNative(u16, sa.in.sin_port) }, .{ .int = 0 } }, 0b0010);
 }
 
 /// Validate an Endpoint record and convert it for libuv.
@@ -143,7 +143,7 @@ fn toSockaddr(rt: *Runtime, ep: Value, out: *SockAddr) Trap!void {
     const scope = f[3].int;
     var text: [64]u8 = undefined;
     out.* = std.mem.zeroes(SockAddr);
-    if (f[0].variant().tag == 0) {
+    if (f[0].int == 0) {
         if (addr.len != 4 or scope != 0) return invalid(rt, "malformed IPv4 endpoint", .{});
         const s = std.fmt.bufPrint(text[0..63], "{d}.{d}.{d}.{d}", .{ addr[0], addr[1], addr[2], addr[3] }) catch unreachable;
         text[s.len] = 0;
@@ -996,7 +996,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
         .udp_send => return Handle.of(a[0]).udpSend(a[1], a[2]),
 
         .fs_open => {
-            const flags: c_int = switch (a[1].variant().tag) {
+            const flags: c_int = switch (a[1].int) {
                 0 => uv.UV_FS_O_RDONLY,
                 1 => uv.UV_FS_O_WRONLY | uv.UV_FS_O_CREAT | uv.UV_FS_O_TRUNC,
                 else => uv.UV_FS_O_WRONLY | uv.UV_FS_O_CREAT | uv.UV_FS_O_APPEND,
