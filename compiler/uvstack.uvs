@@ -2370,22 +2370,69 @@ fn is_pure(t: Types, operation: Operation, binds: Map<Int, Int>) -> Bool {
 
 // ---- code
 
-/// `handler` is the label that a trap in the instruction unwinds to, or -1. A
-/// masked one runs while cancellation waits. `unit` marks a DROP of a Unit.
-record Instruction { op: String; with: Operand; handler: Int; masked: Bool; unit: Bool }
-
-/// A jump names a label while a function is generated, and an instruction by
-/// its index once it is done.
-enum Operand {
-  Nothing
-  One(Int)
-  Two(Int, Int)
+/// An instruction. A jump names a label while a function is generated, and an
+/// instruction by its index once it is done. Types, operations and functions
+/// are named by their IDs.
+enum Ins {
+  Unit
+  Truth(Bool)
+  Octet(Int)
+  Number(Int)
   Chars(String)
   Data(Bytes)
+  Get(Half, Int)
+  Set(Half, Int)
+  Tee(Half, Int) // a SET that keeps the value
+  Drop(Half)
+  Dup(Half)
+  Math(Operator)
+  AddNumber(Int)
+  Increase(Int, Int) // the local in a slot, by a number
+  Not
+  Compare(Cond) // two Ints, or two of any scalar to see if they are equal
+  CompareBytes(Cond) // two Bytes
+  SameText
   Jump(Int)
-  Cases(Int, List<Int>) // a type or an operation, and where each case goes
-  Events(List<Event>)
+  JumpIf(Bool, Int)
+  JumpWhen(Cond, Int) // a comparison and a jump
+  Switch(Int, List<Int>) // on a type, and where each case goes
+  Record(Int)
+  Field(Half, Int, Int)
+  Case(Int, Int)
+  Is(Int, Int)
+  Length
+  Item(Half)
+  Refine(Int)
+  Base(Int)
+  Codec(Coding, Int)
+  Call(Int)
+  Spawn(Int)
+  Native(Int)
+  Uv(Int)
+  Cancel
+  Return(Half)
+  ReturnUnit
+  Fail
+  Resume
+  Wait(List<Event>)
+  Await(Int, List<Int>) // an operation, and where each kind of event goes
+  Gone // left out by a rewrite
 }
+
+/// Which stack a value is on, for the instructions that have a form for each.
+enum Half { Scalar; Reference }
+
+enum Operator { Add; Subtract; Multiply; Divide; Remainder }
+
+/// In the order of their codes. The first four are of `<`, `>`, `<=` and `>=`.
+enum Cond { Less; Greater; AtMost; AtLeast; Equal; NotEqual }
+
+enum Coding { Encode; Decode; EncodeJson; DecodeJson }
+
+/// An instruction as it is generated. `handler` is the label that a trap in it
+/// unwinds to, or -1. A masked one runs while cancellation waits. `unit` marks
+/// a Drop of a Unit.
+record Emitted { ins: Ins; handler: Int; masked: Bool; unit: Bool }
 
 /// An arm of a wait: the local that holds its source, the event's number
 /// among those of the source, and where it goes.
@@ -2401,7 +2448,7 @@ record Function {
   params: Int
   result: Int
   slots: List<Int> // types by ID, of the parameters and then the other locals
-  code: List<Instruction>
+  code: List<Ins>
   cleanups: List<Range>
   masked: List<Range>
 }
@@ -2421,7 +2468,7 @@ record Gen {
   never: Bool
   is_task: Bool
   is_pure: Bool
-  code: Array<Instruction>
+  code: Array<Emitted>
   stack: Array<Int>
   labels: Array<Label>
   slots: Array<Int>
@@ -2457,7 +2504,7 @@ record Loop { done: Int; next: Int; depth: Int; scopes: Int }
 record Deferred { target: Target; slots: List<Int>; pad: Int }
 
 /// A resolved call, whose arguments are on the stack.
-record Target { op: String; index: Int; params: List<Int>; result: Int }
+record Target { ins: Ins; params: List<Int>; result: Int }
 
 /// The type of what never completes.
 fn never() -> Int { -1 }
@@ -2495,7 +2542,7 @@ fn generate_all(c: Compiler) -> Result<List<Function>, CompileError> {
 fn generate(c: Compiler, name: String, routine: Routine, signature: Signature) -> Result<Function, CompileError> {
   let g = Gen(
     c = c, name = name, result = signature.result, never = signature.never, is_task = routine.is_task,
-    is_pure = c.pure.contains(name), code = Array<Instruction>.new(), stack = Array<Int>.new(),
+    is_pure = c.pure.contains(name), code = Array<Emitted>.new(), stack = Array<Int>.new(),
     labels = Array<Label>.new(), slots = Array<Int>.new(), scopes = Array<Scope>.new(),
     loops = Array<Loop>.new(), owned = Map<Int, Owned>.new(), cells = Array.from_list([-1, -1, -2, -1, -1, -1, -1])
   )
@@ -2510,61 +2557,46 @@ fn generate(c: Compiler, name: String, routine: Routine, signature: Signature) -
     must(g, ty, signature.result, body.pos, "function body")?
     gen_return(g)
   }
-  let code = Array<Instruction>.new()
-  for ins in g.code {
-    let handler = if ins.handler < 0 { -1 } else { g.labels[ins.handler].at }
-    code.push(Instruction(
-      op = ins.op, with = placed(g, ins.with), handler = handler, masked = ins.masked, unit = ins.unit
-    ))
+  let code = Array<Ins>.new()
+  let cleanups = Array<Range>.new()
+  let masked = Array<Range>.new()
+  for each in g.code {
+    let at = code.len()
+    if each.handler >= 0 { extend(cleanups, at, g.labels[each.handler].at) }
+    if each.masked { extend(masked, at, -1) }
+    code.push(placed(g, each.ins))
   }
   let slots = Array<Int>.new()
   for slot in g.slots { slots.push(type_id(c, slot)) }
   Ok(Function(
     name = name, mode = if g.is_pure { 2 } else if g.is_task { 1 } else { 0 }, params = signature.params.len(),
     result = type_id(c, signature.result), slots = slots.to_list(), code = code.to_list(),
-    cleanups = handler_ranges(code.to_list()), masked = masked_ranges(code.to_list())
+    cleanups = cleanups.to_list(), masked = masked.to_list()
   ))
 }
 
-/// An operand with the places of its labels.
-fn placed(g: Gen, with: Operand) -> Operand {
-  match with {
-    Jump(label) => Operand.Jump(g.labels[label].at)
-    Cases(id, labels) => {
-      let targets = Array<Int>.new()
-      for label in labels { targets.push(g.labels[label].at) }
-      Operand.Cases(id, targets.to_list())
-    }
-    Events(events) => {
+/// An instruction with the places of its labels.
+fn placed(g: Gen, ins: Ins) -> Ins {
+  match ins {
+    Jump(label) => Ins.Jump(g.labels[label].at)
+    JumpIf(when, label) => Ins.JumpIf(when, g.labels[label].at)
+    Switch(ty, labels) => Ins.Switch(ty, label_places(g, labels))
+    Await(operation, labels) => Ins.Await(operation, label_places(g, labels))
+    Wait(events) => {
       let made = Array<Event>.new()
       for event in events {
         made.push(Event(slot = event.slot, kind = event.kind, to = g.labels[event.to].at))
       }
-      Operand.Events(made.to_list())
+      Ins.Wait(made.to_list())
     }
-    _ => with
+    _ => ins
   }
 }
 
-/// Which instructions unwind to which landing pad.
-fn handler_ranges(code: List<Instruction>) -> List<Range> {
-  let ranges = Array<Range>.new()
-  let mut at = 0
-  for ins in code {
-    if ins.handler >= 0 { extend(ranges, at, ins.handler) }
-    at = at + 1
-  }
-  ranges.to_list()
-}
-
-fn masked_ranges(code: List<Instruction>) -> List<Range> {
-  let ranges = Array<Range>.new()
-  let mut at = 0
-  for ins in code {
-    if ins.masked { extend(ranges, at, -1) }
-    at = at + 1
-  }
-  ranges.to_list()
+fn label_places(g: Gen, labels: List<Int>) -> List<Int> {
+  let places = Array<Int>.new()
+  for label in labels { places.push(g.labels[label].at) }
+  places.to_list()
 }
 
 /// Add one instruction to the last range, or begin a new one.
@@ -2619,72 +2651,86 @@ fn below(g: Gen, n: Int) -> List<Int> {
 /// ordinals of its cases, where any other enum's are objects.
 fn is_reference(t: Types, ty: Int) -> Bool { ty > int_type() && !t.plain[ty] }
 
-/// Emit an instruction that takes `pops` values off the stack, and then pushes
-/// one of type `pushed`, unless that is `none()`. Some instructions have a twin
-/// for the reference stack, named with an R, which is picked here.
-fn op(g: Gen, name: String, with: Operand, pops: Int, pushed: Int) -> Unit {
-  if is_dead(g) { return }
+/// Which stack values of this type are on.
+fn half(g: Gen, ty: Int) -> Half { if is_reference(g.c.types, ty) { Half.Reference } else { Half.Scalar } }
+
+/// The type on top of the stack.
+fn top(g: Gen) -> Int {
   let size = g.stack.len()
-  let top = if size > 0 { g.stack[size - 1] } else { none() }
-  let push = if name == "DUP" { top } else { pushed }
-  let decides = match name {
-    "SET" => top
-    "DROP" => top
-    "DUP" => top
-    "RET" => top
-    "GET" => push
-    "FIELD" => push
-    "LIST_AT" => push
-    _ => none()
-  }
+  if size > 0 { g.stack[size - 1] } else { none() }
+}
+
+/// Emit an instruction that takes `pops` values off the stack, and then pushes
+/// one of type `pushed`, unless that is `none()`.
+fn op(g: Gen, ins: Ins, pops: Int, pushed: Int) -> Unit {
+  if is_dead(g) { return }
   for _ in pops { g.stack.pop(); }
-  if push != none() { g.stack.push(push) }
-  // A value pushed without side effects and dropped at once is no code at all,
-  // and neither is dropping a Unit and pushing another. Not across a label, and
-  // not where the two unwind differently.
+  if pushed != none() { g.stack.push(pushed) }
+  emit(g, ins, false)
+}
+
+fn emit(g: Gen, ins: Ins, unit: Bool) -> Unit {
+  g.code.push(Emitted(ins = ins, handler = handler(g), masked = is_masking(g), unit = unit))
+}
+
+/// The last instruction, if the next can be joined with it: with no label in
+/// between, and where the two unwind alike.
+fn joined(g: Gen) -> Option<Emitted> {
   let last = g.code.len() - 1
-  if last >= 0 && (name == "DROP" || name == "UNIT") {
-    let before = g.code[last]
-    if (if name == "DROP" { only_pushes(before.op) } else { before.unit }) && cell(g, Cell.Marked) != last + 1 &&
-      before.handler == handler(g) && before.masked == is_masking(g) { g.code.pop(); return }
+  if last < 0 || cell(g, Cell.Marked) == last + 1 { return None }
+  let before = g.code[last]
+  if before.handler == handler(g) && before.masked == is_masking(g) { Some(before) } else { None }
+}
+
+fn drop(g: Gen) -> Unit {
+  if is_dead(g) { return }
+  let ty = top(g)
+  g.stack.pop()
+  // A value pushed without side effects and dropped at once is no code at all.
+  match joined(g) {
+    Some(before) => if only_pushes(before.ins) { g.code.pop(); return }
+    None => {}
   }
-  emit(g, if is_reference(g.c.types, decides) { "\(name)R" } else { name }, with, name == "DROP" && top == unit_type())
+  emit(g, Ins.Drop(half(g, ty)), ty == unit_type())
 }
 
-fn only_pushes(op: String) -> Bool {
-  match op {
-    "UNIT" => true
-    "BOOL" => true
-    "BYTE" => true
-    "INT" => true
-    "STRING" => true
-    "BYTES" => true
-    "GET" => true
-    "DUP" => true
-    "GETR" => true
-    "DUPR" => true
-    _ => false
+fn only_pushes(ins: Ins) -> Bool {
+  match ins {
+    Dup(_) => true
+    _ => pushes(ins) != Pushed.Nothing
   }
 }
 
-fn emit(g: Gen, op: String, with: Operand, unit: Bool) -> Unit {
-  g.code.push(Instruction(op = op, with = with, handler = handler(g), masked = is_masking(g), unit = unit))
+fn push_unit(g: Gen) -> Unit {
+  if is_dead(g) { return }
+  g.stack.push(unit_type())
+  // Neither is dropping a Unit and pushing another.
+  match joined(g) {
+    Some(before) => if before.unit { g.code.pop(); return }
+    None => {}
+  }
+  emit(g, Ins.Unit, false)
 }
 
-fn push_unit(g: Gen) -> Unit { op(g, "UNIT", Operand.Nothing, 0, unit_type()) }
+fn push_int(g: Gen, value: Int) -> Unit { op(g, Ins.Number(value), 0, int_type()) }
 
-fn push_int(g: Gen, value: Int) -> Unit { op(g, "INT", Operand.One(value), 0, int_type()) }
+fn push_bool(g: Gen, value: Bool) -> Unit { op(g, Ins.Truth(value), 0, bool_type()) }
 
-fn load(g: Gen, slot: Int, ty: Int) -> Unit { op(g, "GET", Operand.One(slot), 0, ty) }
+fn push_text(g: Gen, chars: String) -> Unit { op(g, Ins.Chars(chars), 0, string_type()) }
 
-fn store(g: Gen, slot: Int) -> Unit { op(g, "SET", Operand.One(slot), 1, none()) }
+fn load(g: Gen, slot: Int, ty: Int) -> Unit { op(g, Ins.Get(half(g, ty), slot), 0, ty) }
 
-fn drop(g: Gen) -> Unit { op(g, "DROP", Operand.Nothing, 1, none()) }
+fn store(g: Gen, slot: Int) -> Unit { op(g, Ins.Set(half(g, top(g)), slot), 1, none()) }
 
-fn field_of(g: Gen, id: Int, at: Int, ty: Int) -> Unit { op(g, "FIELD", Operand.Two(id, at), 1, ty) }
+fn field_of(g: Gen, id: Int, at: Int, ty: Int) -> Unit { op(g, Ins.Field(half(g, ty), id, at), 1, ty) }
+
+fn not(g: Gen) -> Unit { op(g, Ins.Not, 1, bool_type()) }
+
+/// Compare two values of a type that has an instruction for it.
+fn compare(g: Gen, ins: Ins) -> Unit { op(g, ins, 2, bool_type()) }
 
 fn call_target(g: Gen, target: Target) -> Unit {
-  op(g, target.op, Operand.One(target.index), target.params.len(), target.result)
+  op(g, target.ins, target.params.len(), target.result)
 }
 
 fn new_label(g: Gen, back: Bool) -> Int {
@@ -2710,16 +2756,16 @@ fn refer(g: Gen, label: Int, types: List<Int>) -> Unit {
 fn jump(g: Gen, label: Int) -> Unit {
   if is_dead(g) { return }
   refer_here(g, label)
-  emit(g, "JMP", Operand.Jump(label), false)
+  emit(g, Ins.Jump(label), false)
   set_dead(g, true)
 }
 
-/// Jump on the Bool on top of the stack: `op` is JTRUE or JFALSE.
-fn branch(g: Gen, op: String, label: Int) -> Unit {
+/// Jump if the Bool on top of the stack is `when`.
+fn branch(g: Gen, when: Bool, label: Int) -> Unit {
   if is_dead(g) { return }
   g.stack.pop()
   refer_here(g, label)
-  emit(g, op, Operand.Jump(label), false)
+  emit(g, Ins.JumpIf(when, label), false)
 }
 
 fn place(g: Gen, label: Int) -> Unit {
@@ -2727,7 +2773,7 @@ fn place(g: Gen, label: Int) -> Unit {
   // label is placed right after it, which would then be one instruction off.
   let last = g.code.len() - 1
   match g.code.get(last) {
-    Some(before) => if before.op == "JMP" && before.with == Operand.Jump(label) && cell(g, Cell.Marked) != last + 1 {
+    Some(before) => if jump_target(before.ins) == label && cell(g, Cell.Marked) != last + 1 {
       g.code.pop()
       let was = g.labels[label]
       g.labels[label] = Label(refs = was.refs - 1, at = was.at, stack = was.stack, back = was.back)
@@ -2799,7 +2845,7 @@ fn gen_return(g: Gen) -> Unit {
   }
   run_defers(g, 0)
   let was = under(g, handler_below(g, 0), false)
-  op(g, "RET", Operand.Nothing, 1, none())
+  op(g, Ins.Return(half(g, top(g))), 1, none())
   restore(g, was)
   set_dead(g, true)
 }
@@ -2813,8 +2859,8 @@ fn trap(g: Gen, message: String) -> Unit {
     jump(g, label)
     return
   }
-  op(g, "STRING", Operand.Chars(message), 0, string_type())
-  op(g, "FAIL", Operand.Nothing, 1, none())
+  push_text(g, message)
+  op(g, Ins.Fail, 1, none())
   set_dead(g, true)
 }
 
@@ -2965,7 +3011,7 @@ fn end_defers(g: Gen) -> Unit {
     drop(g)
   }
   under(g, outside, false)
-  op(g, "RESUME", Operand.Nothing, 0, none())
+  op(g, Ins.Resume, 0, none())
   set_dead(g, true)
   place(g, after)
   restore(g, was)
@@ -3092,7 +3138,7 @@ fn gen_let(g: Gen, e: Expr, rest: List<Expr>) -> Result<Unit, CompileError> {
     (Some(first), Some(second)) => match type_at(g.c.types, ty) {
       Tuple(one, two) => {
         let id = type_id(g.c, ty)
-        op(g, "DUP", Operand.Nothing, 0, none())
+        op(g, Ins.Dup(half(g, ty)), 0, ty)
         field_of(g, id, 0, one)
         store(g, bind(g, first, one, mutable, e.pos)?)
         field_of(g, id, 1, two)
@@ -3122,6 +3168,14 @@ fn gen_let(g: Gen, e: Expr, rest: List<Expr>) -> Result<Unit, CompileError> {
   Ok(())
 }
 
+/// The host operation that an instruction submits, or -1.
+fn submitted(ins: Ins) -> Int {
+  match ins {
+    Uv(operation) => operation
+    _ => -1
+  }
+}
+
 /// Is `let name = operation(...)` directly followed by a wait on every kind of
 /// event of `name`, with nothing else that mentions `name`? Then the two are one
 /// AWAIT instruction, and the request never becomes a value.
@@ -3129,7 +3183,7 @@ fn awaits(g: Gen, name: String, ty: Int, rest: List<Expr>) -> Bool {
   if is_dead(g) || !g.is_task || !is_source(g, ty) { return false }
   let last = g.code.len() - 1
   let submits = match g.code.get(last) {
-    Some(ins) => ins.op == "UV"
+    Some(before) => submitted(before.ins) >= 0
     None => false
   }
   if !submits || cell(g, Cell.Marked) == last + 1 || g.stack.len() != 1 { return false }
@@ -3220,7 +3274,7 @@ fn gen(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
       }
       let left = gen_value(g, first, one)?
       let ty = type_number(g.c.types, Type.Tuple(left, gen_value(g, second, two)?))
-      op(g, "RECORD", Operand.One(type_id(g.c, ty)), 2, ty)
+      op(g, Ins.Record(type_id(g.c, ty)), 2, ty)
       Ok(ty)
     }
     Items(items) => {
@@ -3240,7 +3294,7 @@ fn gen(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
     }
     Unary("!", value) => {
       gen_bool(g, value)?
-      op(g, "NOT", Operand.Nothing, 1, bool_type())
+      not(g)
       Ok(bool_type())
     }
     Unary(_, value) => {
@@ -3251,7 +3305,7 @@ fn gen(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
       push_int(g, 0)
       let ty = gen_expr(g, value, int_type())?
       must(g, ty, int_type(), value.pos, "expression")?
-      op(g, "ISUB", Operand.Nothing, 2, int_type())
+      op(g, Ins.Math(Operator.Subtract), 2, int_type())
       Ok(int_type())
     }
     Binary(name, left, right) => gen_binary(g, name, left, right, e.pos)
@@ -3313,7 +3367,7 @@ fn gen_literal(g: Gen, lit: Lit, exp: Int, pos: Pos) -> Result<Int, CompileError
       if exp == byte_type() {
         match value {
           Some(value) => if value >= 0 && value <= 255 {
-            op(g, "BYTE", Operand.One(value), 0, byte_type())
+            op(g, Ins.Octet(value), 0, byte_type())
             return Ok(byte_type())
           }
           None => {}
@@ -3325,9 +3379,9 @@ fn gen_literal(g: Gen, lit: Lit, exp: Int, pos: Pos) -> Result<Int, CompileError
         None => Err(problem(pos, "\(decimal(digits)) does not fit in an Int"))
       }
     }
-    Chars(chars) => { op(g, "STRING", Operand.Chars(chars), 0, string_type()); Ok(string_type()) }
-    Data(data) => { op(g, "BYTES", Operand.Data(data), 0, bytes_type()); Ok(bytes_type()) }
-    Truth(truth) => { op(g, "BOOL", Operand.One(if truth { 1 } else { 0 }), 0, bool_type()); Ok(bool_type()) }
+    Chars(chars) => { push_text(g, chars); Ok(string_type()) }
+    Data(data) => { op(g, Ins.Data(data), 0, bytes_type()); Ok(bytes_type()) }
+    Truth(truth) => { push_bool(g, truth); Ok(bool_type()) }
   }
 }
 
@@ -3358,11 +3412,11 @@ fn decimal(number: String) -> String {
 }
 
 fn gen_text(g: Gen, pieces: List<Piece>) -> Result<Int, CompileError> {
-  if pieces.len() == 0 { op(g, "STRING", Operand.Chars(""), 0, string_type()) }
+  if pieces.len() == 0 { push_text(g, "") }
   let mut first = true
   for piece in pieces {
     match piece {
-      Chars(chars) => op(g, "STRING", Operand.Chars(chars), 0, string_type())
+      Chars(chars) => push_text(g, chars)
       Value(value) => {
         let ty = gen_value(g, value, none())?
         let convert = match type_at(g.c.types, ty) {
@@ -3394,14 +3448,14 @@ fn gen_native(g: Gen, key: String, params: List<Int>, result: Int) -> Result<Uni
       let pure = is_pure(g.c.types, operation, binds)
       if g.is_pure && !pure { return Err(problem(Pos(line = 0, col = 0), "\(key) is not allowed in validator code")) }
       let index = import_id(g.c, Import(host = operation.host, key = key, params = params, result = result, pure = pure))
-      call_target(g, Target(op = operation_op(operation), index = index, params = params, result = result))
+      call_target(g, Target(ins = operation_call(operation, index), params = params, result = result))
     }
     None => {}
   }
   Ok(())
 }
 
-fn operation_op(operation: Operation) -> String { if operation.host { "UV" } else { "NATIVE" } }
+fn operation_call(operation: Operation, id: Int) -> Ins { if operation.host { Ins.Uv(id) } else { Ins.Native(id) } }
 
 fn gen_name(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
   let name = match e.node {
@@ -3437,74 +3491,78 @@ fn gen_binary(g: Gen, name: String, left: Expr, right: Expr, pos: Pos) -> Result
   if name == "&&" || name == "||" {
     let (short, end) = (new_label(g, false), new_label(g, false))
     gen_bool(g, left)?
-    branch(g, if name == "&&" { "JFALSE" } else { "JTRUE" }, short)
+    branch(g, name == "||", short)
     gen_bool(g, right)?
     jump(g, end)
     place(g, short)
-    op(g, "BOOL", Operand.One(if name == "&&" { 0 } else { 1 }), 0, bool_type())
+    push_bool(g, name == "||")
     place(g, end)
     return Ok(bool_type())
   }
   let arithmetic = match name {
-    "+" => "IADD"
-    "-" => "ISUB"
-    "*" => "IMUL"
-    "/" => "IDIV"
-    "%" => "IREM"
-    _ => ""
+    "+" => Some(Operator.Add)
+    "-" => Some(Operator.Subtract)
+    "*" => Some(Operator.Multiply)
+    "/" => Some(Operator.Divide)
+    "%" => Some(Operator.Remainder)
+    _ => None
   }
-  if !arithmetic.is_empty() {
-    if g.is_pure && (name == "/" || name == "%") {
-      return Err(problem(pos, "division can trap and is not allowed in validator code"))
+  match arithmetic {
+    Some(operator) => {
+      if g.is_pure && (operator == Divide || operator == Remainder) {
+        return Err(problem(pos, "division can trap and is not allowed in validator code"))
+      }
+      gen_as(g, left, int_type(), "expression")?
+      gen_as(g, right, int_type(), "expression")?
+      op(g, Ins.Math(operator), 2, int_type())
+      return Ok(int_type())
     }
-    gen_as(g, left, int_type(), "expression")?
-    gen_as(g, right, int_type(), "expression")?
-    op(g, arithmetic, Operand.Nothing, 2, int_type())
-    return Ok(int_type())
+    None => {}
   }
   let ty = gen_value(g, left, none())?
   if name == "==" || name == "!=" {
     // Which case a value holds is asked of the value itself; none is made to compare it with.
     let ordinal = bare_case(g, right, ty)?
     if ordinal >= 0 {
-      op(g, "IS", Operand.Two(type_id(g.c, ty), ordinal), 1, bool_type())
-      if name == "!=" { op(g, "NOT", Operand.Nothing, 1, bool_type()) }
+      op(g, Ins.Is(type_id(g.c, ty), ordinal), 1, bool_type())
+      if name == "!=" { not(g) }
       return Ok(bool_type())
     }
   }
   gen_as(g, right, ty, "right operand")?
   if name == "==" || name == "!=" {
-    let equals = equality(g.c.types, ty)
-    if equals.is_empty() { gen_native(g, "core.equal", [ty, ty], bool_type())? }
-    else { op(g, equals, Operand.Nothing, 2, bool_type()) }
-    if name == "!=" { op(g, "NOT", Operand.Nothing, 1, bool_type()) }
+    match equality(g.c.types, ty) {
+      Some(ins) => compare(g, ins)
+      None => gen_native(g, "core.equal", [ty, ty], bool_type())?
+    }
+    if name == "!=" { not(g) }
     return Ok(bool_type())
   }
   if ty != int_type() && ty != byte_type() {
     return Err(problem(pos, "ordered comparison is not defined for \(shown(g, ty))"))
   }
   let order = match name {
-    "<" => "LT"
-    ">" => "GT"
-    "<=" => "LE"
-    _ => "GE"
+    "<" => Cond.Less
+    ">" => Cond.Greater
+    "<=" => Cond.AtMost
+    _ => Cond.AtLeast
   }
-  op(g, "\(if ty == int_type() { "I" } else { "B" })\(order)", Operand.Nothing, 2, bool_type())
+  compare(g, if ty == int_type() { Ins.Compare(order) } else { Ins.CompareBytes(order) })
   Ok(bool_type())
 }
 
-/// The instruction that compares two values of a type, or "" if it takes `core.equal`.
-fn equality(t: Types, ty: Int) -> String {
+/// The instruction that tells if two values of a type are equal, or None if it takes `core.equal`.
+fn equality(t: Types, ty: Int) -> Option<Ins> {
   match type_at(t, ty) {
-    Basic("Unit") => ""
-    Basic("String") => "EQ_BYTES"
-    Basic("Bytes") => "EQ_BYTES"
-    Basic(_) => "EQ"
+    Basic("Unit") => None
+    Basic("String") => Some(Ins.SameText)
+    Basic("Bytes") => Some(Ins.SameText)
+    Basic(_) => Some(Ins.Compare(Cond.Equal))
     Nominal(_) => match declared_at(t, ty).shape {
-      Checked(_) => "EQ_BYTES"
-      _ => if is_reference(t, ty) { "" } else { "EQ" }
+      Checked(_) => Some(Ins.SameText)
+      _ => if is_reference(t, ty) { None } else { Some(Ins.Compare(Cond.Equal)) }
     }
-    _ => ""
+    _ => None
   }
 }
 
@@ -3519,7 +3577,7 @@ fn gen_if(g: Gen, e: Expr, exp: Int) -> Result<Int, CompileError> {
   }
   let (otherwise, end) = (new_label(g, false), new_label(g, false))
   gen_as(g, test, bool_type(), "condition")?
-  branch(g, "JFALSE", otherwise)
+  branch(g, false, otherwise)
   let first = gen_expr(g, then, if other == None { unit_type() } else { exp })?
   if other == None { must(g, first, unit_type(), then.pos, "an `if` without `else`")? }
   jump(g, end)
@@ -3580,7 +3638,7 @@ fn gen_indexed(g: Gen, of: Expr, at: Expr, pos: Pos) -> Result<(Int, Int), Compi
 /// Load an item, with what holds it and where on the stack. Traps if there is none.
 fn item_at(g: Gen, ty: Int, item: Int) -> Result<Unit, CompileError> {
   match type_at(g.c.types, ty) {
-    Built("List", _, _) => { op(g, "LIST_AT", Operand.Nothing, 2, item); Ok(()) }
+    Built("List", _, _) => { op(g, Ins.Item(half(g, item)), 2, item); Ok(()) }
     Built(_, _, _) => gen_native(g, "core.index.array", [ty, int_type()], item)
     _ => gen_native(g, "core.index.bytes", [ty, int_type()], item)
   }
@@ -3626,8 +3684,8 @@ fn gen_for(g: Gen, name: String, over: Expr, by: Option<Step>, body: Expr, pos: 
   place(g, head)
   load(g, index, int_type())
   if down { push_int(g, 0) } else { load_length(g, size, size_type) }
-  op(g, if down { "IGT" } else { "ILT" }, Operand.Nothing, 2, bool_type())
-  branch(g, "JFALSE", end)
+  compare(g, Ins.Compare(if down { Cond.Greater } else { Cond.Less }))
+  branch(g, false, end)
   open_scope(g)
   if counts && !down {
     let _ = bind_to(g, index, name, element, false, pos)? // the body cannot assign to it
@@ -3636,7 +3694,7 @@ fn gen_for(g: Gen, name: String, over: Expr, by: Option<Step>, body: Expr, pos: 
     load(g, index, int_type())
     if down {
       push_int(g, 1)
-      op(g, "ISUB", Operand.Nothing, 2, int_type())
+      op(g, Ins.Math(Operator.Subtract), 2, int_type())
     }
     if !counts { item_at(g, ty, element)? } // a list's is in range: the index was just compared with the length
     store(g, bind(g, name, element, false, pos)?)
@@ -3648,14 +3706,14 @@ fn gen_for(g: Gen, name: String, over: Expr, by: Option<Step>, body: Expr, pos: 
     // The next number may not fit an Int: stop if that is as far as n, or further.
     load_length(g, size, size_type)
     load(g, index, int_type())
-    op(g, "ISUB", Operand.Nothing, 2, int_type())
+    op(g, Ins.Math(Operator.Subtract), 2, int_type())
     push_int(g, step)
-    op(g, "IGT", Operand.Nothing, 2, bool_type())
-    branch(g, "JFALSE", end)
+    compare(g, Ins.Compare(Cond.Greater))
+    branch(g, false, end)
   }
   load(g, index, int_type())
   push_int(g, step)
-  op(g, "IADD", Operand.Nothing, 2, int_type())
+  op(g, Ins.Math(Operator.Add), 2, int_type())
   store(g, index)
   jump(g, head)
   place(g, end)
@@ -3666,7 +3724,7 @@ fn gen_for(g: Gen, name: String, over: Expr, by: Option<Step>, body: Expr, pos: 
 /// How far a `for` over what `slot` holds can go: a list's length, or the number itself.
 fn load_length(g: Gen, slot: Int, ty: Int) -> Unit {
   load(g, slot, ty)
-  if ty != int_type() { op(g, "LIST_LEN", Operand.Nothing, 1, int_type()) }
+  if ty != int_type() { op(g, Ins.Length, 1, int_type()) }
 }
 
 /// `value?`: go on with what it holds, or return its None or its Err.
@@ -3691,12 +3749,12 @@ fn gen_try(g: Gen, value: Expr, pos: Pos) -> Result<Int, CompileError> {
     // None arrives with nothing on the stack, and the others with the value they hold.
     refer(g, good, below(g, 1).append(held))
     refer(g, bad, if is_option { below(g, 1) } else { below(g, 1).append(failure) })
-    emit(g, "SWITCH", Operand.Cases(type_id(g.c, ty), if is_option { [bad, good] } else { [good, bad] }), false)
+    emit(g, Ins.Switch(type_id(g.c, ty), if is_option { [bad, good] } else { [good, bad] }), false)
     set_dead(g, true)
   }
   place(g, bad)
   let result = type_id(g.c, g.result)
-  op(g, "CASE", Operand.Two(result, if is_option { 0 } else { 1 }), if is_option { 0 } else { 1 }, g.result)
+  op(g, Ins.Case(result, if is_option { 0 } else { 1 }), if is_option { 0 } else { 1 }, g.result)
   gen_return(g)
   place(g, good)
   Ok(held)
@@ -3716,7 +3774,7 @@ fn gen_spawn(g: Gen, call: Expr, pos: Pos) -> Result<Int, CompileError> {
       gen_arguments(g, args, signature.params, call.pos)?
       let ty = type_number(g.c.types, Type.Built("Task", signature.result, -1))
       type_id(g.c, ty)
-      op(g, "SPAWN", Operand.One(routine_index(g, name)), signature.params.len(), ty)
+      op(g, Ins.Spawn(routine_index(g, name)), signature.params.len(), ty)
       Ok(ty)
     }
     _ => Err(problem(pos, "spawn needs a direct call to a task"))
@@ -4061,12 +4119,15 @@ fn decide_literal(g: Gen, m: Match, rows: List<Row>, spot: Int, lit: Lit, miss: 
   let other = if others.len() > 0 { leave(g, m, others.to_list(), miss, []) } else { miss }
   let ty = m.places[spot].ty
   look(g, m, spot)
-  if of_bool { if lit == Lit.Truth(false) { op(g, "NOT", Operand.Nothing, 1, bool_type()) } }
+  if of_bool { if lit == Lit.Truth(false) { not(g) } }
   else {
     gen_literal(g, lit, ty, pos)?
-    op(g, equality(g.c.types, ty), Operand.Nothing, 2, bool_type())
+    match equality(g.c.types, ty) {
+      Some(ins) => compare(g, ins)
+      None => {}
+    }
   }
-  branch(g, "JFALSE", other)
+  branch(g, false, other)
   decide(g, m, same.to_list(), miss)
 }
 
@@ -4094,8 +4155,8 @@ fn decide_case(g: Gen, m: Match, rows: List<Row>, spot: Int, name: String, miss:
   let first = case_number(cases, name)
   look(g, m, spot)
   if cases[first].fields.len() == 0 && by_case[first].len() == rows.len() {
-    op(g, "IS", Operand.Two(type_id(g.c, ty), first), 1, bool_type())
-    branch(g, "JFALSE", miss)
+    op(g, Ins.Is(type_id(g.c, ty), first), 1, bool_type())
+    branch(g, false, miss)
     let left = Array<Row>.new()
     for row in rows { left.push(passed(g, m, row, spot, [])) }
     return decide(g, m, left.to_list(), miss)
@@ -4114,7 +4175,7 @@ fn decide_case(g: Gen, m: Match, rows: List<Row>, spot: Int, name: String, miss:
       for field in cases[i].fields { entered = entered.append(field) }
       refer(g, labels[i], entered)
     }
-    emit(g, "SWITCH", Operand.Cases(type_id(g.c, ty), labels.to_list()), false)
+    emit(g, Ins.Switch(type_id(g.c, ty), labels.to_list()), false)
     set_dead(g, true)
   }
   for i in cases.len() {
@@ -4318,7 +4379,7 @@ fn gen_wait(g: Gen, arms: List<WaitArm>, exp: Int, pos: Pos) -> Result<Int, Comp
       refer(g, each.event.to, each.fields)
       events.set(events.len(), each.event)
     }
-    emit(g, "WAIT_EVENT", Operand.Events(events.values()), false)
+    emit(g, Ins.Wait(events.values()), false)
     set_dead(g, true)
   }
   let end = new_label(g, false)
@@ -4348,13 +4409,7 @@ fn gen_wait(g: Gen, arms: List<WaitArm>, exp: Int, pos: Pos) -> Result<Int, Comp
 /// with a target for each kind of event in order.
 fn gen_await(g: Gen, arms: List<Awaiting>) -> Unit {
   let last = g.code.len() - 1
-  let submitted = match g.code.get(last) {
-    Some(ins) => match ins.with {
-      One(index) => index
-      _ => -1
-    }
-    None => -1
-  }
+  let operation = if last < 0 { -1 } else { submitted(g.code[last].ins) }
   g.code.pop()
   g.stack.pop()
   let targets = Array<Int>.new()
@@ -4366,7 +4421,7 @@ fn gen_await(g: Gen, arms: List<Awaiting>) -> Unit {
       }
     }
   }
-  emit(g, "AWAIT", Operand.Cases(submitted, targets.to_list()), false)
+  emit(g, Ins.Await(operation, targets.to_list()), false)
   set_dead(g, true)
 }
 
@@ -4456,7 +4511,7 @@ fn construct(g: Gen, name: String, of: Int, args: List<Arg>, exp: Int, pos: Pos)
       Some(arg) => {
         let held = gen_value(g, arg.value, none())?
         ty = type_number(g.c.types, Type.Built("Option", held, -1))
-        op(g, "CASE", Operand.Two(type_id(g.c, ty), 1), 1, ty)
+        op(g, Ins.Case(type_id(g.c, ty), 1), 1, ty)
         return Ok(ty)
       }
       None => {}
@@ -4489,7 +4544,7 @@ fn construct(g: Gen, name: String, of: Int, args: List<Arg>, exp: Int, pos: Pos)
     gen_as(g, arg.value, part_at(fields, i), "argument")?
     i = i + 1
   }
-  op(g, "CASE", Operand.Two(type_id(g.c, ty), number), fields.len(), ty)
+  op(g, Ins.Case(type_id(g.c, ty), number), fields.len(), ty)
   Ok(ty)
 }
 
@@ -4581,7 +4636,7 @@ fn gen_routine_call(g: Gen, name: String, args: List<Arg>, pos: Pos) -> Result<I
       gen_arguments(g, args, signature.params, pos)?
       // A called task may suspend, so only its arguments may be on the stack.
       let saved: List<(Int, Int)> = if is_task { spill(g, signature.params.len()) } else { [] }
-      call_target(g, Target(op = "CALL", index = routine_index(g, name), params = signature.params, result = signature.result))
+      call_target(g, Target(ins = Ins.Call(routine_index(g, name)), params = signature.params, result = signature.result))
       unspill(g, saved, signature.result)
       if signature.never {
         drop(g)
@@ -4645,7 +4700,7 @@ fn gen_record(g: Gen, ty: Int, slots: List<Slot>, args: List<Arg>, pos: Pos) -> 
     }
     i = i + 1
   }
-  op(g, "RECORD", Operand.One(type_id(g.c, ty)), slots.len(), ty)
+  op(g, Ins.Record(type_id(g.c, ty)), slots.len(), ty)
   Ok(ty)
 }
 
@@ -4690,7 +4745,7 @@ fn gen_static(g: Gen, ty: Int, name: String, args: List<Arg>, exp: Int, pos: Pos
     }
     let result = type_number(g.c.types, Type.Built("Result", ty, failure))
     type_id(g.c, result)
-    op(g, if name == "decode" { "DECODE" } else { "DECODE_JSON" }, Operand.One(type_id(g.c, ty)), 1, result)
+    op(g, Ins.Codec(if name == "decode" { Coding.Decode } else { Coding.DecodeJson }, type_id(g.c, ty)), 1, result)
     return Ok(result)
   }
   if name == "from" && is_newtype(g.c.types, ty) {
@@ -4698,7 +4753,7 @@ fn gen_static(g: Gen, ty: Int, name: String, args: List<Arg>, exp: Int, pos: Pos
     gen_only_argument(g, name, args, string_type(), pos)?
     let result = type_number(g.c.types, Type.Built("Option", ty, -1))
     type_id(g.c, result)
-    op(g, "REFINE", Operand.One(type_id(g.c, ty)), 1, result)
+    op(g, Ins.Refine(type_id(g.c, ty)), 1, result)
     return Ok(result)
   }
   // Such as `String.join(parts, between)` and `Int.parse(digits)`.
@@ -4724,24 +4779,24 @@ fn gen_only_argument(g: Gen, name: String, args: List<Arg>, want: Int, pos: Pos)
 /// `value.method(args)`
 fn gen_method(g: Gen, of: Expr, name: String, args: List<Arg>, exp: Int, pos: Pos) -> Result<Int, CompileError> {
   let ty = gen_receiver(g, of, name)?
-  let instruction = method_instruction(g.c.types, ty, name)
-  if instruction.is_empty() {
+  let method = own_method(g.c.types, ty, name)
+  if method == Neither {
     let target = prepare(g, method_key(g, ty, name, pos)?, args, exp, pos, ty)?
     finish_operation(g, target)
     return Ok(target.result)
   }
   if args.len() > 0 { return Err(problem(pos, "\(name) takes no arguments")) }
-  match instruction {
-    "CANCEL" => {
+  match method {
+    Cancel => {
       task_only(g, pos, "cancel")?
-      op(g, instruction, Operand.Nothing, 1, unit_type())
+      op(g, Ins.Cancel, 1, unit_type())
       Ok(unit_type())
     }
-    "LIST_LEN" => { op(g, instruction, Operand.Nothing, 1, int_type()); Ok(int_type()) }
-    "BASE" => { op(g, instruction, Operand.One(type_id(g.c, ty)), 1, string_type()); Ok(string_type()) }
+    Length => { op(g, Ins.Length, 1, int_type()); Ok(int_type()) }
+    Base => { op(g, Ins.Base(type_id(g.c, ty)), 1, string_type()); Ok(string_type()) }
     _ => {
       not_in_predicates(g, pos, "encoding")?
-      op(g, instruction, Operand.One(type_id(g.c, ty)), 1, bytes_type())
+      op(g, Ins.Codec(if method == Encode { Coding.Encode } else { Coding.EncodeJson }, type_id(g.c, ty)), 1, bytes_type())
       Ok(bytes_type())
     }
   }
@@ -4761,20 +4816,23 @@ fn gen_receiver(g: Gen, of: Expr, method: String) -> Result<Int, CompileError> {
 }
 
 /// The instruction that a method stands for, or "" if it is an operation of the catalog.
-fn method_instruction(t: Types, ty: Int, name: String) -> String {
+/// The methods that are instructions of their own, and not operations of the catalog.
+enum OwnMethod { Neither; Cancel; Length; Base; Encode; EncodeJson }
+
+fn own_method(t: Types, ty: Int, name: String) -> OwnMethod {
   match name {
     "cancel" => match type_at(t, ty) {
-      Built("Task", _, _) => "CANCEL"
-      _ => ""
+      Built("Task", _, _) => OwnMethod.Cancel
+      _ => OwnMethod.Neither
     }
     "len" => match type_at(t, ty) {
-      Built("List", _, _) => "LIST_LEN"
-      _ => ""
+      Built("List", _, _) => OwnMethod.Length
+      _ => OwnMethod.Neither
     }
-    "base" => if is_newtype(t, ty) { "BASE" } else { "" }
-    "encode" => if is_wire(t, ty, Set<Int>.new()) { "ENCODE" } else { "" }
-    "encode_json" => if is_wire(t, ty, Set<Int>.new()) { "ENCODE_JSON" } else { "" }
-    _ => ""
+    "base" => if is_newtype(t, ty) { OwnMethod.Base } else { OwnMethod.Neither }
+    "encode" => if is_wire(t, ty, Set<Int>.new()) { OwnMethod.Encode } else { OwnMethod.Neither }
+    "encode_json" => if is_wire(t, ty, Set<Int>.new()) { OwnMethod.EncodeJson } else { OwnMethod.Neither }
+    _ => OwnMethod.Neither
   }
 }
 
@@ -4822,11 +4880,11 @@ fn deferred_target(g: Gen, call: Expr, pos: Pos) -> Result<Target, CompileError>
       operation_target(g, of, name, args, none(), call.pos)?
     } else {
       let ty = gen_receiver(g, of, name)?
-      let what = match method_instruction(g.c.types, ty, name) {
-        "" => ""
-        "CANCEL" => "cancel"
-        "LIST_LEN" => "len"
-        "BASE" => "base"
+      let what = match own_method(g.c.types, ty, name) {
+        Neither => ""
+        Cancel => "cancel"
+        Length => "len"
+        Base => "base"
         _ => "an encoder"
       }
       if !what.is_empty() { return Err(problem(call.pos, "defer cannot target \(what)")) }
@@ -4848,7 +4906,7 @@ fn deferred_routine(g: Gen, name: String, args: List<Arg>, pos: Pos) -> Result<T
     Some(signature) => {
       if signature.result != unit_type() { return Err(problem(pos, "a deferred function must return Unit")) }
       gen_arguments(g, args, signature.params, pos)?
-      Ok(Target(op = "CALL", index = routine_index(g, name), params = signature.params, result = unit_type()))
+      Ok(Target(ins = Ins.Call(routine_index(g, name)), params = signature.params, result = unit_type()))
     }
     None => Err(problem(pos, "unknown function \(name)"))
   }
@@ -4935,7 +4993,7 @@ fn prepare(g: Gen, key: String, args: List<Arg>, exp: Int, pos: Pos, receiver: I
       for param in chosen.params { params.push(substitute(types, param, chosen.binds)) }
       let made = Import(host = operation.host, key = key, params = params.to_list(), result = result, pure = pure)
       set_cell(g, Cell.Borrowed, if borrows(key) { 1 } else { 0 })
-      Ok(Target(op = operation_op(operation), index = import_id(g.c, made), params = made.params, result = result))
+      Ok(Target(ins = operation_call(operation, import_id(g.c, made)), params = made.params, result = result))
     }
     _ => Err(problem(pos, "call to \(key) is ambiguous"))
   }
@@ -4962,7 +5020,7 @@ fn wanted(t: Types, candidates: List<Candidate>, i: Int) -> Int {
 // ---- improving the code
 //
 // Local rewrites that keep the verifier's view of the stacks intact, made over
-// and over until none applies. An instruction with the name "" is gone. Where a
+// and over until none applies. An instruction that is left out is `Gone`. Where a
 // range of a table begins or ends counts as a jump target, so that no rewrite
 // joins instructions that unwind differently.
 
@@ -5008,23 +5066,20 @@ fn improve(function: Function) -> Option<Function> {
 }
 
 
-fn instruction(op: String, with: Operand) -> Instruction {
-  Instruction(op = op, with = with, handler = -1, masked = false, unit = false)
-}
-
-fn gone() -> Instruction { instruction("", Operand.Nothing) }
-
 /// The instruction at `i`, or one that is gone where there is none.
-fn instruction_at(code: Array<Instruction>, i: Int) -> Instruction {
-  if i >= 0 && i < code.len() { code[i] } else { gone() }
+fn instruction_at(code: Array<Ins>, i: Int) -> Ins {
+  if i >= 0 && i < code.len() { code[i] } else { Ins.Gone }
 }
 
 /// Where an instruction can jump to.
-fn targets(ins: Instruction) -> List<Int> {
-  match ins.with {
+fn targets(ins: Ins) -> List<Int> {
+  match ins {
     Jump(to) => [to]
-    Cases(_, all) => all
-    Events(events) => {
+    JumpIf(_, to) => [to]
+    JumpWhen(_, to) => [to]
+    Switch(_, all) => all
+    Await(_, all) => all
+    Wait(events) => {
       let all = Array<Int>.new()
       for event in events { all.push(event.to) }
       all.to_list()
@@ -5034,53 +5089,57 @@ fn targets(ins: Instruction) -> List<Int> {
 }
 
 /// The instruction with each target replaced by what `moved` has for it.
-fn retarget(ins: Instruction, moved: Array<Int>) -> Instruction {
-  match ins.with {
-    Jump(to) => instruction(ins.op, Operand.Jump(moved[to]))
-    Cases(of, all) => {
-      let made = Array<Int>.new()
-      for to in all { made.push(moved[to]) }
-      instruction(ins.op, Operand.Cases(of, made.to_list()))
-    }
-    Events(events) => {
+fn retarget(ins: Ins, moved: Array<Int>) -> Ins {
+  match ins {
+    Jump(to) => Ins.Jump(moved[to])
+    JumpIf(when, to) => Ins.JumpIf(when, moved[to])
+    JumpWhen(cond, to) => Ins.JumpWhen(cond, moved[to])
+    Switch(ty, all) => Ins.Switch(ty, retargeted(all, moved))
+    Await(operation, all) => Ins.Await(operation, retargeted(all, moved))
+    Wait(events) => {
       let made = Array<Event>.new()
       for event in events {
         made.push(Event(slot = event.slot, kind = event.kind, to = moved[event.to]))
       }
-      instruction(ins.op, Operand.Events(made.to_list()))
+      Ins.Wait(made.to_list())
     }
     _ => ins
   }
 }
 
+fn retargeted(all: List<Int>, moved: Array<Int>) -> List<Int> {
+  let made = Array<Int>.new()
+  for to in all { made.push(moved[to]) }
+  made.to_list()
+}
+
 /// Does control never go on to the instruction after this one?
-fn ends(op: String) -> Bool {
-  match op {
-    "JMP" => true
-    "RET" => true
-    "RETR" => true
-    "RET_UNIT" => true
-    "FAIL" => true
-    "SWITCH" => true
-    "AWAIT" => true
-    "WAIT_EVENT" => true
-    "RESUME" => true
+fn ends(ins: Ins) -> Bool {
+  match ins {
+    Jump(_) => true
+    Return(_) => true
+    ReturnUnit => true
+    Fail => true
+    Switch(_, _) => true
+    Await(_, _) => true
+    Wait(_) => true
+    Resume => true
     _ => false
   }
 }
 
 /// Leave out the instructions that are gone. A jump to one goes to the next
 /// that stays, and a range that lost all of its own goes too.
-fn compact(function: Function, code: Array<Instruction>) -> Function {
+fn compact(function: Function, code: Array<Ins>) -> Function {
   let moved = Array<Int>.new()
-  let kept = Array<Instruction>.new()
+  let kept = Array<Ins>.new()
   for i in code.len() {
     moved.push(kept.len())
     let ins = code[i]
-    if !ins.op.is_empty() { kept.push(ins) }
+    if ins != Ins.Gone { kept.push(ins) }
   }
   moved.push(kept.len())
-  let made = Array<Instruction>.new()
+  let made = Array<Ins>.new()
   for ins in kept { made.push(retarget(ins, moved)) }
   Function(
     name = function.name, mode = function.mode, params = function.params, result = function.result,
@@ -5100,7 +5159,7 @@ fn moved_ranges(ranges: List<Range>, moved: Array<Int>) -> List<Range> {
 }
 
 /// A jump to a JMP goes straight to where that one goes.
-fn thread_jumps(code: Array<Instruction>) -> Bool {
+fn thread_jumps(code: Array<Ins>) -> Bool {
   let mut changed = false
   let moved = Array<Int>.new() // only what the instruction at hand jumps to
   for _ in code.len() { moved.push(-1) }
@@ -5120,26 +5179,26 @@ fn thread_jumps(code: Array<Instruction>) -> Bool {
   changed
 }
 
-fn follow(code: Array<Instruction>, from: Int) -> Int {
+fn follow(code: Array<Ins>, from: Int) -> Int {
   let mut at = from
   let mut hops = 0
   loop {
-    let ins = instruction_at(code, at)
-    let to = jump_target(ins)
-    if ins.op != "JMP" || to == at || hops >= code.len() { return at }
+    let to = jump_target(instruction_at(code, at))
+    if to < 0 || to == at || hops >= code.len() { return at }
     at = to
     hops = hops + 1
   }
 }
 
-fn jump_target(ins: Instruction) -> Int {
-  match ins.with {
+/// Where an instruction always goes, or -1 if it is no Jump.
+fn jump_target(ins: Ins) -> Int {
+  match ins {
     Jump(to) => to
     _ => -1
   }
 }
 
-fn remove_unreached(code: Array<Instruction>, cleanups: List<Range>) -> Bool {
+fn remove_unreached(code: Array<Ins>, cleanups: List<Range>) -> Bool {
   let reached = Set<Int>.new()
   let queue = Array<Int>.new()
   visit(0, reached, queue)
@@ -5150,13 +5209,13 @@ fn remove_unreached(code: Array<Instruction>, cleanups: List<Range>) -> Bool {
     let i = queue[next]
     let ins = code[i]
     for to in targets(ins) { visit(to, reached, queue) }
-    if !ends(ins.op) && i + 1 < code.len() { visit(i + 1, reached, queue) }
+    if !ends(ins) && i + 1 < code.len() { visit(i + 1, reached, queue) }
     next = next + 1
   }
   let mut changed = false
   for i in code.len() {
     if !reached.contains(i) {
-      code[i] = gone()
+      code[i] = Ins.Gone
       changed = true
     }
   }
@@ -5171,110 +5230,95 @@ fn visit(number: Int, met: Set<Int>, queue: Array<Int>) -> Unit {
 }
 
 /// Try each rewrite on the instructions that begin at `i`.
-fn rewrite(code: Array<Instruction>, targeted: Set<Int>, i: Int) -> Bool {
+fn rewrite(code: Array<Ins>, targeted: Set<Int>, i: Int) -> Bool {
   let a = code[i]
-  if a.op.is_empty() { return false }
-  if a.op == "JMP" && jump_target(a) == i + 1 {
-    code[i] = gone()
+  if a == Ins.Gone { return false }
+  if jump_target(a) == i + 1 {
+    code[i] = Ins.Gone
     return true
   }
   let b = instruction_at(code, i + 1)
-  let alone = !b.op.is_empty() && !targeted.contains(i + 1) // `b` is only reached from `a`
-  // A conditional jump over a JMP is the opposite jump.
-  if b.op == "JMP" && alone && jump_target(a) == i + 2 && !inverse(a.op).is_empty() {
-    return fuse(code, i, 2, instruction(inverse(a.op), b.with))
-  }
-  let tests = b.op == "JTRUE" || b.op == "JFALSE"
-  if a.op == "NOT" && tests && alone { return fuse(code, i, 2, instruction(inverse(b.op), b.with)) }
-  // A pure push that is dropped at once, or right after a jump, is no code at all.
-  let undo = undo_of(a.op)
-  if !undo.is_empty() {
-    if b.op == undo {
-      if alone { return fuse(code, i, 2, gone()) }
-      targeted.insert(i + 2)
-      return fuse(code, i, 1, instruction("JMP", Operand.Jump(i + 2)))
+  let alone = b != Ins.Gone && !targeted.contains(i + 1) // `b` is only reached from `a`
+  let to = jump_target(b)
+  if to >= 0 && alone {
+    // A conditional jump over a jump is the opposite jump.
+    match a {
+      JumpIf(when, over) => if over == i + 2 { return fuse(code, i, 2, Ins.JumpIf(!when, to)) }
+      JumpWhen(cond, over) => if over == i + 2 { return fuse(code, i, 2, Ins.JumpWhen(opposite(cond), to)) }
+      _ => {}
     }
-    if b.op == "JMP" && alone && instruction_at(code, jump_target(b)).op == undo {
-      let after = jump_target(b) + 1
-      targeted.insert(after)
-      code[i] = gone()
-      return fuse(code, i + 1, 1, instruction("JMP", Operand.Jump(after)))
+  }
+  // A pure push that is dropped at once, or right after a jump, is no code at all.
+  let pushed = pushes(a)
+  if pushed != Pushed.Nothing {
+    if drops(b) == pushed {
+      if alone { return fuse(code, i, 2, Ins.Gone) }
+      targeted.insert(i + 2)
+      return fuse(code, i, 1, Ins.Jump(i + 2))
+    }
+    if to >= 0 && alone && drops(instruction_at(code, to)) == pushed {
+      targeted.insert(to + 1)
+      code[i] = Ins.Gone
+      return fuse(code, i + 1, 1, Ins.Jump(to + 1))
     }
   }
   if !alone { return false }
-  match (a.op, b.op) {
-    ("SET", "GET") => if a.with == b.with { return fuse(code, i, 2, instruction("TEE", a.with)) }
-    ("SETR", "GETR") => if a.with == b.with { return fuse(code, i, 2, instruction("TEER", a.with)) }
-    ("INT", "IADD") => return fuse(code, i, 2, instruction("IADDI", a.with))
-    ("INT", "ISUB") => match a.with {
-      One(value) => if value >= -0x7fff_ffff_ffff_ffff { return fuse(code, i, 2, instruction("IADDI", Operand.One(-value))) }
-      _ => {}
+  match (a, b) {
+    (Set(half, slot), Get(other, read)) => slot == read && half == other && fuse(code, i, 2, Ins.Tee(half, slot))
+    (Number(value), Math(Add)) => fuse(code, i, 2, Ins.AddNumber(value))
+    (Number(value), Math(Subtract)) => value >= -0x7fff_ffff_ffff_ffff && fuse(code, i, 2, Ins.AddNumber(-value))
+    (Get(Scalar, slot), AddNumber(value)) => match instruction_at(code, i + 2) {
+      Set(Scalar, to) => to == slot && !targeted.contains(i + 2) && fuse(code, i, 3, Ins.Increase(slot, value))
+      _ => false
     }
-    ("GET", "IADDI") => {
-      let c = instruction_at(code, i + 2)
-      match (a.with, b.with) {
-        (One(slot), One(value)) => if c.op == "SET" && c.with == a.with && !targeted.contains(i + 2) {
-          return fuse(code, i, 3, instruction("INC", Operand.Two(slot, value)))
-        }
-        _ => {}
-      }
-    }
-    ("UNIT", "RET") => return fuse(code, i, 2, instruction("RET_UNIT", Operand.Nothing))
-    _ => if tests {
-      let fused = compare_and_jump(a.op, b.op == "JTRUE")
-      if !fused.is_empty() { return fuse(code, i, 2, instruction(fused, b.with)) }
-    }
+    (Not, JumpIf(when, to)) => fuse(code, i, 2, Ins.JumpIf(!when, to))
+    (Compare(cond), JumpIf(when, to)) => fuse(code, i, 2, Ins.JumpWhen(if when { cond } else { opposite(cond) }, to))
+    (Unit, Return(_)) => fuse(code, i, 2, Ins.ReturnUnit)
+    _ => false
   }
-  false
 }
 
 /// Put one instruction in the place of `count`.
-fn fuse(code: Array<Instruction>, i: Int, count: Int, with: Instruction) -> Bool {
-  for k in count { code[i + k] = if k == 0 { with } else { gone() } }
+fn fuse(code: Array<Ins>, i: Int, count: Int, with: Ins) -> Bool {
+  for k in count { code[i + k] = if k == 0 { with } else { Ins.Gone } }
   true
 }
 
-/// The conditional jump that goes when this one does not, or "".
-fn inverse(op: String) -> String {
-  match op {
-    "JTRUE" => "JFALSE"
-    "JFALSE" => "JTRUE"
-    "JILT" => "JIGE"
-    "JIGE" => "JILT"
-    "JIGT" => "JILE"
-    "JILE" => "JIGT"
-    "JEQ" => "JNE"
-    "JNE" => "JEQ"
-    _ => ""
+/// What holds when a comparison does not.
+fn opposite(cond: Cond) -> Cond {
+  match cond {
+    Less => AtLeast
+    Greater => AtMost
+    AtMost => Greater
+    AtLeast => Less
+    Equal => NotEqual
+    NotEqual => Equal
   }
 }
 
-/// The drop that undoes a push without side effects, or "".
-fn undo_of(op: String) -> String {
-  match op {
-    "UNIT" => "DROP"
-    "BOOL" => "DROP"
-    "BYTE" => "DROP"
-    "INT" => "DROP"
-    "GET" => "DROP"
-    "STRING" => "DROPR"
-    "BYTES" => "DROPR"
-    "GETR" => "DROPR"
-    _ => ""
+enum Pushed { Nothing; OneScalar; OneReference }
+
+/// What a push without side effects pushes.
+fn pushes(ins: Ins) -> Pushed {
+  match ins {
+    Unit => OneScalar
+    Truth(_) => OneScalar
+    Octet(_) => OneScalar
+    Number(_) => OneScalar
+    Get(Scalar, _) => OneScalar
+    Chars(_) => OneReference
+    Data(_) => OneReference
+    Get(Reference, _) => OneReference
+    _ => Nothing
   }
 }
 
-/// A comparison, and a jump when it holds or when it does not, as one, or "".
-fn compare_and_jump(op: String, holds: Bool) -> String {
-  let jump = match op {
-    "ILT" => "JILT"
-    "IGT" => "JIGT"
-    "ILE" => "JILE"
-    "IGE" => "JIGE"
-    "EQ" => "JEQ"
-    _ => ""
+fn drops(ins: Ins) -> Pushed {
+  match ins {
+    Drop(Scalar) => OneScalar
+    Drop(Reference) => OneReference
+    _ => Nothing
   }
-  if holds { jump } else { inverse(jump) }
 }
 
 // ---- which locals are live
@@ -5283,35 +5327,36 @@ fn compare_and_jump(op: String, holds: Bool) -> String {
 // writing it. The path of a trap to its cleanup handler counts, so that what a
 // defer keeps in slots stays live wherever unwinding could need it.
 
-/// The slots that an instruction reads.
-fn reads(ins: Instruction) -> List<Int> {
-  match ins.with {
-    One(slot) => if ins.op == "GET" || ins.op == "GETR" { [slot] } else { [] }
-    Two(slot, _) => if ins.op == "INC" { [slot] } else { [] } // it can trap, so it always stays
-    Events(events) => {
-      let slots = Array<Int>.new()
-      for event in events { slots.push(event.slot) }
-      slots.to_list()
-    }
-    _ => []
-  }
-}
-
-/// The slot that an instruction writes, or -1.
-fn writes(ins: Instruction) -> Int {
-  match ins.with {
-    Two(slot, _) => if ins.op == "INC" { slot } else { -1 }
-    One(slot) => if is_store(ins.op) { slot } else { -1 }
+/// The slot that an instruction reads, or -1. A wait reads that of each event instead.
+fn reads(ins: Ins) -> Int {
+  match ins {
+    Get(_, slot) => slot
+    Increase(slot, _) => slot // it can trap, so it always stays
     _ => -1
   }
 }
 
-fn is_store(op: String) -> Bool { op == "SET" || op == "SETR" || op == "TEE" || op == "TEER" }
+fn waits_for(ins: Ins) -> Option<List<Event>> {
+  match ins {
+    Wait(events) => Some(events)
+    _ => None
+  }
+}
+
+/// The slot that an instruction writes, or -1.
+fn writes(ins: Ins) -> Int {
+  match ins {
+    Set(_, slot) => slot
+    Tee(_, slot) => slot
+    Increase(slot, _) => slot
+    _ => -1
+  }
+}
 
 /// The instructions that can come after instruction `i`, unless it traps.
-fn successors(code: Array<Instruction>, i: Int) -> List<Int> {
+fn successors(code: Array<Ins>, i: Int) -> List<Int> {
   let ins = code[i]
-  if ends(ins.op) || i + 1 >= code.len() { targets(ins) } else { targets(ins).append(i + 1) }
+  if ends(ins) || i + 1 >= code.len() { targets(ins) } else { targets(ins).append(i + 1) }
 }
 
 /// Each instruction that writes a slot with what is live after it, and the stores
@@ -5326,7 +5371,7 @@ record Straight { start: Int; end: Int; live: Set<Int>; written: Set<Int>; befor
 
 /// Where control can come in, or a range of a table begins or ends: from each
 /// of these to the next, instructions run in order and unwind to one place.
-fn block_starts(code: Array<Instruction>, cleanups: List<Range>) -> List<Int> {
+fn block_starts(code: Array<Ins>, cleanups: List<Range>) -> List<Int> {
   let starts = Set<Int>.new()
   starts.insert(0)
   for range in cleanups {
@@ -5339,7 +5384,7 @@ fn block_starts(code: Array<Instruction>, cleanups: List<Range>) -> List<Int> {
     i = i + 1
     let to = targets(ins)
     for start in to { starts.insert(start) }
-    if to.len() > 0 || ends(ins.op) { starts.insert(i) }
+    if to.len() > 0 || ends(ins) { starts.insert(i) }
   }
   let made = Array<Int>.new()
   for at in code.len() { if starts.contains(at) { made.push(at) } }
@@ -5349,7 +5394,7 @@ fn block_starts(code: Array<Instruction>, cleanups: List<Range>) -> List<Int> {
 /// This finds what is live at the start of each block first, going back from
 /// the blocks that read a slot to those that do not write it, and then goes
 /// back through the instructions of each.
-fn liveness(code: Array<Instruction>, cleanups: List<Range>) -> Live {
+fn liveness(code: Array<Ins>, cleanups: List<Range>) -> Live {
   let starts = block_starts(code, cleanups)
   let blocks = Array<Straight>.new()
   let number = Array<Int>.new() // of the block that an instruction is in
@@ -5365,7 +5410,12 @@ fn liveness(code: Array<Instruction>, cleanups: List<Range>) -> Live {
   for block in blocks {
     for at in block.end - block.start {
       let ins = code[block.start + at]
-      for slot in reads(ins) { if !block.written.contains(slot) { make_live(queue, block, slot) } }
+      let read = reads(ins)
+      if read >= 0 && !block.written.contains(read) { make_live(queue, block, read) }
+      match waits_for(ins) {
+        Some(events) => for event in events { if !block.written.contains(event.slot) { make_live(queue, block, event.slot) } }
+        None => {}
+      }
       let slot = writes(ins)
       if slot >= 0 { block.written.insert(slot) }
     }
@@ -5397,13 +5447,18 @@ fn liveness(code: Array<Instruction>, cleanups: List<Range>) -> Live {
       let i = block.start + at
       let ins = code[i]
       let slot = writes(ins)
-      if is_store(ins.op) && !now.contains(slot) { dead.push(i) }
+      let read = reads(ins)
+      if slot >= 0 && read < 0 && !now.contains(slot) { dead.push(i) }
       if i == block.end - 1 { for kept in held.values() { now.insert(kept) } }
       if slot >= 0 {
         after.push(Written(at = i, live = now.values()))
         if !held.contains(slot) { now.remove(slot) }
       }
-      for read in reads(ins) { now.insert(read) }
+      if read >= 0 { now.insert(read) }
+      match waits_for(ins) {
+        Some(events) => for event in events { now.insert(event.slot) }
+        None => {}
+      }
     }
   }
   Live(after = after.to_list(), dead = dead.to_list())
@@ -5416,13 +5471,12 @@ fn make_live(queue: Array<(Straight, Int)>, block: Straight, slot: Int) -> Unit 
 }
 
 /// A store that nothing reads again only drops its value.
-fn remove_dead_stores(code: Array<Instruction>, cleanups: List<Range>) -> Bool {
+fn remove_dead_stores(code: Array<Ins>, cleanups: List<Range>) -> Bool {
   let dead = liveness(code, cleanups).dead
   for i in dead {
-    code[i] = match code[i].op {
-      "SET" => instruction("DROP", Operand.Nothing)
-      "SETR" => instruction("DROPR", Operand.Nothing)
-      _ => gone()
+    code[i] = match code[i] {
+      Set(half, _) => Ins.Drop(half)
+      _ => Ins.Gone
     }
   }
   dead.len() > 0
@@ -5437,8 +5491,12 @@ fn share_slots(function: Function) -> Function {
   let clashes = Set<Int>.new() // one is written while the other is live, as slot * width + other
   let named = Set<Int>.new()
   for ins in function.code {
-    for slot in reads(ins) { named.insert(slot) }
+    if reads(ins) >= 0 { named.insert(reads(ins)) }
     if writes(ins) >= 0 { named.insert(writes(ins)) }
+    match waits_for(ins) {
+      Some(events) => for event in events { named.insert(event.slot) }
+      None => {}
+    }
   }
   for each in liveness(code, function.cleanups).after {
     let slot = writes(code[each.at])
@@ -5471,7 +5529,7 @@ fn share_slots(function: Function) -> Function {
     } else { moved.push(-1) }
     slot = slot + 1
   }
-  let made = Array<Instruction>.new()
+  let made = Array<Ins>.new()
   for ins in function.code { made.push(move_slots(ins, moved)) }
   Function(
     name = function.name, mode = function.mode, params = function.params, result = function.result,
@@ -5484,19 +5542,19 @@ fn fits_with(clashes: Set<Int>, slot: Int, others: Array<Int>) -> Bool {
   true
 }
 
-fn move_slots(ins: Instruction, moved: Array<Int>) -> Instruction {
-  match (ins.op, ins.with) {
-    ("INC", Two(slot, value)) => instruction(ins.op, Operand.Two(moved[slot], value))
-    ("WAIT_EVENT", Events(events)) => {
+fn move_slots(ins: Ins, moved: Array<Int>) -> Ins {
+  match ins {
+    Get(half, slot) => Ins.Get(half, moved[slot])
+    Set(half, slot) => Ins.Set(half, moved[slot])
+    Tee(half, slot) => Ins.Tee(half, moved[slot])
+    Increase(slot, value) => Ins.Increase(moved[slot], value)
+    Wait(events) => {
       let made = Array<Event>.new()
       for event in events {
         made.push(Event(slot = moved[event.slot], kind = event.kind, to = event.to))
       }
-      instruction(ins.op, Operand.Events(made.to_list()))
+      Ins.Wait(made.to_list())
     }
-    (_, One(slot)) => if is_store(ins.op) || ins.op == "GET" || ins.op == "GETR" {
-      instruction(ins.op, Operand.One(moved[slot]))
-    } else { ins }
     _ => ins
   }
 }
@@ -5582,9 +5640,8 @@ fn encode_module(c: Compiler, functions: List<Function>) -> Bytes {
     put_numbers(headers, function.slots.slice(function.params, function.slots.len()))
   }
   let bodies = section(pool)
-  let codes = opcodes()
   put_number(bodies, functions.len())
-  for function in functions { put_body(bodies, codes, function) }
+  for function in functions { put_body(bodies, function) }
   let entry = section(pool)
   put_number(entry, match c.routines.get("main") {
     Some(main) => main.index
@@ -5640,31 +5697,38 @@ fn put_type(w: Writer, def: TypeDef) -> Unit {
   }
 }
 
-fn put_body(w: Writer, codes: Map<String, Int>, function: Function) -> Unit {
+fn put_body(w: Writer, function: Function) -> Unit {
   put_number(w, function.code.len())
   for ins in function.code {
-    put(w, match codes.get(ins.op) {
-      Some(code) => code
-      None => 0xff // no instruction has this code
-    })
-    match ins.with {
-      Nothing => {}
-      One(value) => match ins.op {
-        "BOOL" => put(w, value)
-        "BYTE" => put(w, value)
-        "INT" => put_signed(w, value)
-        "IADDI" => put_signed(w, value)
-        _ => put_number(w, value)
-      }
-      Two(first, second) => {
-        put_number(w, first)
-        if ins.op == "INC" { put_signed(w, second) } else { put_number(w, second) }
-      }
+    put(w, code_of(ins))
+    match ins {
+      Truth(value) => put_flag(w, value)
+      Octet(value) => put(w, value)
+      Number(value) => put_signed(w, value)
       Chars(chars) => put_text(w, chars)
       Data(data) => put_bytes(w, data)
+      Get(_, slot) => put_number(w, slot)
+      Set(_, slot) => put_number(w, slot)
+      Tee(_, slot) => put_number(w, slot)
+      AddNumber(value) => put_signed(w, value)
+      Increase(slot, value) => { put_number(w, slot); put_signed(w, value) }
       Jump(to) => put_number(w, to)
-      Cases(of, all) => { put_number(w, of); put_numbers(w, all) }
-      Events(events) => {
+      JumpIf(_, to) => put_number(w, to)
+      JumpWhen(_, to) => put_number(w, to)
+      Switch(ty, to) => { put_number(w, ty); put_numbers(w, to) }
+      Record(ty) => put_number(w, ty)
+      Field(_, ty, at) => { put_number(w, ty); put_number(w, at) }
+      Case(ty, number) => { put_number(w, ty); put_number(w, number) }
+      Is(ty, number) => { put_number(w, ty); put_number(w, number) }
+      Refine(ty) => put_number(w, ty)
+      Base(ty) => put_number(w, ty)
+      Codec(_, ty) => put_number(w, ty)
+      Call(function) => put_number(w, function)
+      Spawn(function) => put_number(w, function)
+      Native(operation) => put_number(w, operation)
+      Uv(operation) => put_number(w, operation)
+      Await(operation, to) => { put_number(w, operation); put_numbers(w, to) }
+      Wait(events) => {
         put_number(w, events.len())
         for event in events {
           put_number(w, event.slot)
@@ -5672,6 +5736,7 @@ fn put_body(w: Writer, codes: Map<String, Int>, function: Function) -> Unit {
           put_number(w, event.to)
         }
       }
+      _ => {}
     }
   }
   put_number(w, function.cleanups.len())
@@ -5684,38 +5749,105 @@ fn put_body(w: Writer, codes: Map<String, Int>, function: Function) -> Unit {
   for range in function.masked { put_number(w, range.start); put_number(w, range.end) }
 }
 
-/// The code of each instruction, sixteen to a row. A `-` is a code with no instruction.
-fn opcodes() -> Map<String, Int> {
-  let codes = Map<String, Int>.new()
-  let mut code = 0
-  for row in [
+/// The byte that stands for an instruction.
+fn code_of(ins: Ins) -> Int {
+  match ins {
+    Unit => 0x00
+    Truth(_) => 0x01
+    Octet(_) => 0x02
+    Number(_) => 0x03
+    Chars(_) => 0x04
+    Data(_) => 0x05
+    Get(half, _) => on(half, 0x06, 0x0b)
+    Set(half, _) => on(half, 0x07, 0x0c)
+    Drop(half) => on(half, 0x08, 0x0d)
+    Dup(half) => on(half, 0x09, 0x0e)
+    Math(operator) => match operator {
+      Add => 0x10
+      Subtract => 0x11
+      Multiply => 0x12
+      Divide => 0x13
+      Remainder => 0x14
+    }
+    Not => 0x15
+    Compare(Equal) => 0x20
+    Compare(cond) => 0x18 + cond_number(cond)
+    CompareBytes(cond) => 0x1c + cond_number(cond)
+    SameText => 0x23
+    Jump(_) => 0x28
+    JumpIf(when, _) => if when { 0x29 } else { 0x2a }
+    Switch(_, _) => 0x2b
+    Record(_) => 0x30
+    Field(half, _, _) => on(half, 0x31, 0x35)
+    Case(_, _) => 0x32
+    Length => 0x33
+    Item(half) => on(half, 0x34, 0x36)
+    Is(_, _) => 0x37
+    Refine(_) => 0x38
+    Base(_) => 0x39
+    Codec(coding, _) => match coding {
+      Encode => 0x3a
+      Decode => 0x3b
+      EncodeJson => 0x3c
+      DecodeJson => 0x3d
+    }
+    Call(_) => 0x40
+    Spawn(_) => 0x41
+    Return(half) => on(half, 0x42, 0x4a)
+    Fail => 0x43
+    Resume => 0x44
+    Cancel => 0x46
+    Uv(_) => 0x47
+    Native(_) => 0x48
+    Wait(_) => 0x49
+    Await(_, _) => 0x4b
+    Tee(half, _) => on(half, 0x50, 0x51)
+    AddNumber(_) => 0x52
+    Increase(_, _) => 0x53
+    ReturnUnit => 0x54
+    JumpWhen(cond, _) => 0x58 + cond_number(cond)
+    Gone => 0xff // no instruction has this code
+  }
+}
+
+fn on(half: Half, scalar: Int, reference: Int) -> Int { if half == Scalar { scalar } else { reference } }
+
+fn cond_number(cond: Cond) -> Int {
+  match cond {
+    Less => 0
+    Greater => 1
+    AtMost => 2
+    AtLeast => 3
+    Equal => 4
+    NotEqual => 5
+  }
+}
+
+// ---- printing the code
+
+/// The name of each instruction by its code, sixteen to a row. A `-` is a code with no instruction.
+fn code_names() -> List<Bytes> {
+  split(String.join([
     "UNIT BOOL BYTE INT STRING BYTES GET SET DROP DUP SWAP GETR SETR DROPR DUPR SWAPR",
     "IADD ISUB IMUL IDIV IREM NOT - - ILT IGT ILE IGE BLT BGT BLE BGE",
     "EQ - - EQ_BYTES - - - - JMP JTRUE JFALSE SWITCH - - - -",
     "RECORD FIELD CASE LIST_LEN LIST_AT FIELDR LIST_ATR IS REFINE BASE ENCODE DECODE ENCODE_JSON DECODE_JSON - -",
     "CALL SPAWN RET FAIL RESUME - CANCEL UV NATIVE WAIT_EVENT RETR AWAIT - - - -",
     "TEE TEER IADDI INC RET_UNIT - - - JILT JIGT JILE JIGE JEQ JNE - -"
-  ] {
-    for name in split(row.bytes(), 32) {
-      if name != b"-" { codes.set(text(name), code) }
-      code = code + 1
-    }
-  }
-  codes
+  ], " ").bytes(), 32)
 }
-
-// ---- printing the code
 
 /// Print each function as it is generated, before any optimising pass, and
 /// then the operations and the types that the module uses.
 fn show_code(c: Compiler, functions: List<Function>) -> Unit {
+  let names = code_names()
   for function in functions {
     print("function \(function.name) \(function.mode) \(function.params) \(function.result) \(numbers_text(function.slots))")
     for range in function.cleanups { print(" cleanup \(range.start) \(range.end) \(range.handler)") }
     for range in function.masked { print(" masked \(range.start) \(range.end)") }
     let mut at = 0
     for ins in function.code {
-      print(" \(at) \(ins.op)\(operand_text(ins.with))")
+      print(" \(at) \(text(names[code_of(ins)]))\(operand_text(ins))")
       at = at + 1
     }
   }
@@ -5725,20 +5857,40 @@ fn show_code(c: Compiler, functions: List<Function>) -> Unit {
   show_type_table(c)
 }
 
-fn operand_text(with: Operand) -> String {
-  match with {
-    Nothing => ""
-    One(number) => " \(number)"
-    Two(first, second) => " \(first) \(second)"
+fn operand_text(ins: Ins) -> String {
+  match ins {
+    Truth(value) => if value { " 1" } else { " 0" }
+    Octet(value) => " \(value)"
+    Number(value) => " \(value)"
     Chars(chars) => " \(quoted(chars))"
     Data(data) => " \(text(data.encode_json()))"
+    Get(_, slot) => " \(slot)"
+    Set(_, slot) => " \(slot)"
+    Tee(_, slot) => " \(slot)"
+    AddNumber(value) => " \(value)"
+    Increase(slot, value) => " \(slot) \(value)"
     Jump(to) => " \(to)"
-    Cases(of, targets) => " \(of) \(numbers_text(targets))"
-    Events(events) => {
+    JumpIf(_, to) => " \(to)"
+    JumpWhen(_, to) => " \(to)"
+    Switch(ty, to) => " \(ty) \(numbers_text(to))"
+    Record(ty) => " \(ty)"
+    Field(_, ty, at) => " \(ty) \(at)"
+    Case(ty, number) => " \(ty) \(number)"
+    Is(ty, number) => " \(ty) \(number)"
+    Refine(ty) => " \(ty)"
+    Base(ty) => " \(ty)"
+    Codec(_, ty) => " \(ty)"
+    Call(function) => " \(function)"
+    Spawn(function) => " \(function)"
+    Native(operation) => " \(operation)"
+    Uv(operation) => " \(operation)"
+    Await(operation, to) => " \(operation) \(numbers_text(to))"
+    Wait(events) => {
       let parts = Array<String>.new()
       for event in events { parts.push(" \(event.slot).\(event.kind):\(event.to)") }
       String.join(parts.to_list(), "")
     }
+    _ => ""
   }
 }
 
