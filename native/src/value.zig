@@ -143,9 +143,11 @@ pub const Heap = struct {
     /// How a new object starts: unmarked, which is to say young, or while a
     /// collection marks, marked and queued for tracing, since what it holds may
     /// be on no stack by the time marking ends; once marking is done, marked.
-    color: enum { white, gray, black } = .white,
+    color: enum(u64) { white, gray, black } = .white,
     /// Bytes allocated since the last collection.
     recent: usize = 0,
+    /// Those of them in blobs too large for a page, such as what a stream reads.
+    recent_blobs: usize = 0,
     /// Where `recent` ends the running task's slice, and the turn with it.
     pause_at: usize = std.math.maxInt(usize),
     /// The instructions left to the task that is running, if one is.
@@ -223,6 +225,7 @@ pub const Heap = struct {
     /// A new blob of `len` bytes for the caller to fill.
     pub fn newBlob(h: *Heap, len: usize) *Blob {
         const b, const obj = h.alloc(Blob, .blob, blobSize(len));
+        if (len > pages.small_max) h.recent_blobs += len;
         b.* = .{ .obj = obj, .len = len };
         h.adopt(&b.obj);
         return b;

@@ -8,7 +8,7 @@ import path from 'node:path';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import { once } from 'node:events';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { runSource, start, until, sleep, hex, tempFile, build, VM_PATH } from './helpers.js';
 
 const example = (name) => fs.readFileSync(new URL(`../examples/${name}.uvs`, import.meta.url), 'utf8');
@@ -230,6 +230,65 @@ task main() -> Unit {
   assert.deepEqual(out, ['wrote 6', 'wrote 5', 'hello files', 'open failed: ENOENT']);
   assert.equal(fs.readFileSync(file, 'utf8'), 'hello files');
   fs.rmSync(dir, { recursive: true });
+});
+
+// A file operation that is all a program waits for is done in place, and any other on a worker thread.
+test('operations on a file keep their order, wherever each is done', async () => {
+  const file = tempFile('', 'txt');
+  await runSource(`
+task put(file: File, text: String) -> Unit {
+  let writing = fs.write_all(file, text.bytes())
+  wait { writing.Written(_) => {}; writing.Error(e) => { print(e.message); exit(1) } }
+}
+task main() -> Unit {
+  let opening = fs.open(args()[0], CreateTruncate)
+  let file = wait { opening.Opened(f) => f; opening.Error(e) => { print(e.message); exit(1) } }
+  defer file.close()
+  for i in 50 {
+    put(file, "a\\(i) ")
+    let one = fs.write_all(file, b"b ")
+    let two = fs.write_all(file, b"c ")
+    wait { two.Written(_) => {}; two.Error(e) => { print(e.message); exit(1) } }
+    wait { one.Written(_) => {}; one.Error(e) => { print(e.message); exit(1) } }
+    let tick = timer.start(1, 0)
+    defer tick.close()
+    put(file, "d ")
+    wait { tick.Tick => {} }
+    let left = spawn put(file, "e ")
+    let right = spawn put(file, "f\\n")
+    wait { right.Done(_) => {}; right.Error(_) => {} }
+    wait { left.Done(_) => {}; left.Error(_) => {} }
+  }
+}
+`, { args: [file] });
+  assert.equal(fs.readFileSync(file, 'utf8'), Array.from({ length: 50 }, (_, i) => `a${i} b c d e f\n`).join(''));
+});
+
+test('a read of a named pipe with nothing in it can be interrupted', { skip: process.platform === 'win32' }, async () => {
+  const pipe = tempFile('', 'pipe');
+  fs.rmSync(pipe);
+  assert.equal(spawnSync('mkfifo', [pipe]).status, 0);
+  const writer = fs.openSync(pipe, 'r+'); // so that opening it to read doesn't wait
+  const child = spawn(VM_PATH, [tempFile(build(`
+task main() -> Unit {
+  let opening = fs.open(args()[0], Read)
+  let file = wait { opening.Opened(f) => f; opening.Error(e) => { print(e.message); exit(1) } }
+  defer file.close()
+  print("reading")
+  let reading = fs.read(file, 10)
+  wait { reading.Data(b) => print("\\(b.len())"); reading.Eof => print("eof"); reading.Error(e) => print(e.message) }
+}
+`)), pipe], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const closed = once(child, 'close');
+  await once(child.stdout, 'data');
+  await sleep(100);
+  child.kill('SIGINT'); // asks it to stop, which waits for the read
+  await sleep(100);
+  child.kill('SIGINT'); // stops it
+  const late = setTimeout(() => child.kill('SIGKILL'), 5000);
+  assert.deepEqual(await closed, [130, null]);
+  clearTimeout(late);
+  fs.closeSync(writer);
 });
 
 test('processes: stdin, stdout, exit status, signals, spawn failure', { skip: process.platform === 'win32' }, async () => {

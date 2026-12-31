@@ -11,33 +11,36 @@
 // usage error; 126 if COMMAND could not be run, 127 if it was not found.
 // Only the direct child is managed, not processes it starts in turn.
 
+/// The arguments, and how many have been read.
+object Args {
+  given: List<String>
+  mut read: Int
+}
+
+fn next(from: Args) -> Option<String> {
+  let arg = from.given.get(from.read)
+  from.read = from.read + 1
+  arg
+}
+
 task main() -> Unit {
-  let given = args()
+  let from = Args(given = args(), read = 0)
   let mut signal_name = "SIGTERM"
   let mut kill_after = 0
-  let mut i = 0
+  let mut duration = 0
   loop {
-    let arg = match given.get(i) {
-      Some(a) => a
-      None => usage()
-    }
-    if arg == "-s" {
-      signal_name = normalize(given.get(i + 1))
-      i = i + 2
-    } else if arg == "-k" {
-      kill_after = seconds(given.get(i + 1))
-      i = i + 2
-    } else {
-      break
+    match next(from) {
+      Some("-s") => { signal_name = normalize(next(from)) }
+      Some("-k") => { kill_after = seconds(next(from)) }
+      other => { duration = seconds(other); break }
     }
   }
-  let duration = seconds(given.get(i))
-  let command = match given.get(i + 1) {
+  let command = match next(from) {
     Some(c) => c
     None => usage()
   }
 
-  let child = process.spawn_inherit(command, given.slice(i + 2, given.len()))
+  let child = process.spawn_inherit(command, from.given.slice(from.read, from.given.len()))
   defer child.close()
   let term = signal.watch("SIGTERM")
   let interrupt = signal.watch("SIGINT")

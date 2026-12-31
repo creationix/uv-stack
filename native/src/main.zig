@@ -58,7 +58,11 @@ var stop_signal: c_int = 0;
 fn onSignal(handle: [*c]uv.uv_signal_t, signum: c_int) callconv(.c) void {
     const rt: *vm.Runtime = @ptrCast(@alignCast(handle.*.data));
     if (rt.watched_signals[@intCast(signum)] > 0) return; // the program handles it
-    if (stop_signal != 0) std.process.exit(@intCast(128 + signum));
+    if (stop_signal != 0) {
+        // Not `exit`, in which libuv waits for its worker threads: one may never return from a read.
+        _ = uv.uv_tty_reset_mode();
+        std.c._exit(@intCast(128 + signum));
+    }
     stop_signal = signum;
     rt.stop();
 }
@@ -257,6 +261,9 @@ fn run(loop: *uv.uv_loop_t, bytes: []const u8, name: []const u8, argv: []const [
     const rt = util.create(vm.Runtime);
     rt.init(&program, loop, guest_args, stress, pooled);
     rt.gc_trace = trace;
+    env_len = env_buf.len;
+    // UVSTACK_JIT=0 leaves everything to the interpreter.
+    if (uv.uv_os_getenv("UVSTACK_JIT", &env_buf, &env_len) != 0 or env_len == 0 or env_buf[0] != '0') rt.compile();
     rt.program_name = name;
     if (mode == .codec) return codec(rt, &store, guest_args);
 

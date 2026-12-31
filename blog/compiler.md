@@ -1,7 +1,7 @@
 ---
 kind: Deep dive
 date: 2026-12-31
-description: The UVStack compiler, written in UVStack, against the same compiler in JavaScript under Bun and Node. Where an interpreter beats a JIT, how, and where it stops.
+description: The UVStack compiler, written in UVStack, against the same compiler in JavaScript under Bun and Node. Where an interpreter beats a JIT, how, where it stops, and what a JIT of its own adds.
 ---
 # Racing two JITs with an interpreter
 
@@ -10,7 +10,9 @@ description: The UVStack compiler, written in UVStack, against the same compiler
 
 There are two UVStack compilers. One is JavaScript. The other is a port of it to UVStack, 6,292 lines long, and it compiles itself. Given the same source they write the same module, byte for byte, which makes them a rare thing: one real program in two languages, doing exactly the same work.
 
-So they can race. The JavaScript one runs under Bun and Node, on two of the best just-in-time compilers there are. The UVStack one runs on a bytecode interpreter that has no JIT at all.
+So they can race. The JavaScript one runs under Bun and Node, on two of the best just-in-time compilers there are. The UVStack one runs on a bytecode interpreter, with no JIT at all.
+
+UVStack has since got a JIT, and [the last part](#a-jit-of-its-own) races it. Until there, every UVStack time is the interpreter's, which `UVSTACK_JIT=0` still runs.
 
 <figure class="fig">
 <div class="bar-row" id="race-bar"><strong>Lines to compile</strong></div>
@@ -260,7 +262,29 @@ After ten or so compiles both engines settle at about 60 ms, more than three tim
 
 A command-line compiler is the opposite case. It starts, does one job and exits, and so do most of the programs that people run by hand. That is where an interpreter for a language like this one does well: small jobs, short lives, one thread, and about half the memory (52 MB here, against 105 MB for Bun and 123 MB for Node).
 
-The obvious next question is what UVStack would do with a JIT of its own. The register code is already typed, already has its small functions in place, and never needs a check that could send it back. That is most of what a simple compiler to machine code would want to be given.
+## A JIT of its own
+
+The obvious next question was what UVStack would do with a JIT. The register code is already typed, already has its small functions in place, and never needs a check on a guess. That is most of what a simple compiler to machine code wants to be given.
+
+So the VM now has one, in about 1,300 lines, for x86-64 and ARM64. It goes through a function's register code once, the first time the function is called, and writes a few machine instructions for each. It doesn't watch the program first and it doesn't optimise later. Every value is stored in its frame as soon as it is made, and registers only hold copies, so the interpreter can take over at any instruction. It does that for a sum that overflows or an index out of range, and it does the ones that have no machine code. All 249 functions that compiling the compiler calls take 3.3 ms to make.
+
+Here is the race again, with all four taking turns:
+
+| Lines | UVStack, with its JIT | UVStack, interpreted | Bun | Node |
+|---|---|---|---|---|
+| 19 | 25 ms | 30 ms | 52 ms | 260 ms |
+| 180 | 37 ms | 36 ms | 64 ms | 200 ms |
+| 675 | 38 ms | 44 ms | 93 ms | 348 ms |
+| 1,995 | 65 ms | 89 ms | 172 ms | 426 ms |
+| 6,292 | 270 ms | 374 ms | 480 ms | 683 ms |
+| 12,307 | 597 ms | 965 ms | 716 ms | 1,117 ms |
+| 24,337 | 1,216 ms | 1,790 ms | 959 ms | 1,589 ms |
+
+The machine was much busier than for the first table, so compare across a row and not between the tables. A busy machine also hurts Bun and Node more, since they count on other threads being free: in a set of 40 runs of each at 6,292 lines, UVStack took 0.87 to 0.93 of Bun's time, a smaller lead than this table's.
+
+With its JIT, UVStack finishes first at the size of the compiler, and the point where Bun passes it moves to somewhere between 12,000 and 24,000 lines. It uses the least processor time at every size here.
+
+It is not five times as fast, though the function that finds the end of a word is. The table of where the time goes said so in advance: only half of it was running instructions. What's left is collecting garbage, allocating, and looking things up in maps, and that is where the next gains are.
 
 ## How it was measured
 

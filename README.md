@@ -108,7 +108,10 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
   under Valgrind. With 2, small objects stay in pages by size, and what is freed there is overwritten.
   `UVSTACK_GC_TRACE=1` prints each collection's timings.
 * A function's verified stack code becomes register code when it is first called (`native/src/lower.zig`),
-  with small functions put in place of their calls. That is what the interpreter runs.
+  with small functions put in place of their calls. The interpreter can run that, and on x86-64 and ARM64
+  it becomes machine code at once (`native/src/jit.zig`). Every value is written to its frame as it is
+  made, so the interpreter can take over at any instruction, and does for the ones without machine code.
+  `UVSTACK_JIT=0` leaves everything to the interpreter, as does a system that forbids making code.
 * Each task has two stacks, one of scalars and one of references. A frame's locals begin where its
   arguments were pushed on the stack of their kind, so a call allocates nothing unless a stack grows.
   The collector scans the reference stack and never has to ask what a slot holds.
@@ -118,7 +121,9 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 * Reads follow the credit contract directly: `uv_read_start`, one chunk, `uv_read_stop`.
 * `Datagram.truncated` reflects `UV_UDP_PARTIAL`, UDP bind failures trap synchronously, and
   `fs.stdout()` is a real `dup` of descriptor 1.
-* File operations on one handle are queued so they reach the thread pool in submission order.
+* File operations on one handle are queued so they start in submission order. One runs on libuv's thread
+  pool, unless it is all that the program waits for: then the VM does it in place, which is much faster
+  for a file in the page cache. That is for regular files and `/dev/null`, which can't block for good.
 
 ## Host notes and known gaps
 

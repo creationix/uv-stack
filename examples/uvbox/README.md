@@ -68,14 +68,14 @@ Statuses: 0 success, 1 an operation failed, 2 usage error, unless noted. A write
 | `sleep SECONDS` | a whole, nonnegative number | no suffixes or fractions |
 | `cat [FILE...]` | `-` or no files for standard input | binary-safe; a missing file is reported and skipped (status 1) |
 | `tee [-a] [FILE...]` | `-a` to append | a file that fails is dropped (status 1); one chunk in flight to all outputs |
-| `wc [-l] [-c] [FILE]` | newlines and bytes | at least one option; no word or character counts |
+| `wc [-l] [-w] [-c] [FILE]` | newlines, words and bytes; options may be joined | all three without an option; a word ends at ASCII whitespace; no character counts |
 | `head [-c N \| -n N] [FILE]` | default `-n 10`; N may be 0 | stops reading as soon as N is reached |
 | `tail [-n N] [-f [-s SECONDS]] [FILE]` | default `-n 10`, `-s 1` | `-f` needs a file and polls; on truncation it says so and rereads the file by name from the start |
 | `timeout [-s SIG] [-k SECONDS] SECONDS CMD [ARG...]` | integer seconds; 0 disables | the child's own status; 124 at the deadline (137 if it had to be killed); 128+N if the child died of signal N; 125 usage; 126 cannot run; 127 not found. SIGINT/SIGTERM are passed to the child. Only the direct child is managed, not its descendants |
 | `nc HOST PORT`, `nc -l PORT` | host names or numeric addresses; listen on all IPv4 addresses for one connection | input EOF half-closes the connection; when the peer closes its side, nc exits. Bounded: one chunk in flight per direction. Some servers (example.com's, for one) drop a client that half-closes before they answer: keep input open, as in `(printf …; sleep 2) \| nc …` |
 | `watch [-n SECONDS] CMD [ARG...]` | default 2 s | runs never overlap; the interval counts from each exit; CMD runs without a shell; stopped, it sends the current run SIGTERM |
 
-Not implemented, and rejected rather than ignored: `wc -w`/`-m`, `tail -c`/`-F`, `head` with several files, `nc -u`/`-z`/`-k`, `timeout` duration suffixes, `watch -d`/`-t`. `echo` prints `-e` and backslashes as they are, as POSIX `echo` does. Process-group management in `timeout` is out of scope.
+Not implemented, and rejected rather than ignored: `wc -m`, `tail -c`/`-F`, `head` with several files, `nc -u`/`-z`/`-k`, `timeout` duration suffixes, `watch -d`/`-t`. `echo` prints `-e` and backslashes as they are, as POSIX `echo` does. Process-group management in `timeout` is out of scope.
 
 ## What the applets needed from the runtime
 
@@ -86,7 +86,7 @@ Each of these is a general catalog operation, usable by any program, not code fo
 | `exit(status)` and `fn … -> Never` (a call that cannot return) | everything with an error path |
 | `io.stdin/stdout/stderr`: stream handles over terminals, pipes, sockets or regular files | cat, tee, wc, head, nc |
 | `file.reader()`, `file.writer()`: a File as a stream | cat, tee, wc, head |
-| `String.join`, `Int.parse`, `bytes.get/slice/find/rfind/count`, `list.slice`, `eprint`, `program_name` | argument parsing, path applets, line counting |
+| `String.join`, `Int.parse`, `bytes.slice/find/rfind/count`, `list.slice`, `eprint`, `program_name` | argument parsing, path applets, line counting |
 | `process.cwd` | pwd |
 | `process.spawn_inherit`, `process.signal_number` | timeout, watch |
 | `signal.watch` | timeout |
@@ -97,17 +97,30 @@ In 0.4 the compiler also gained one rule: `defer` inside a loop is an error, bec
 
 ## Measurements
 
-x86_64 Linux (Ubuntu, Ryzen), runtime built ReleaseSafe and stripped, against the system BusyBox 1.37 (static, 2.2 MB, x86_64):
+Static, stripped ReleaseSafe builds of the runtime with all fifteen applets:
 
-| | UVBox | BusyBox |
+| | x86_64 | aarch64 |
 |---|---|---|
-| Runtime, empty | 971,136 bytes (aarch64: 820,672) | |
-| 15-applet toolbox | 985,545 bytes (aarch64: 835,082) | 2,190,672 bytes (≈400 applets) |
-| Applet modules | `true` 36 B, `echo` 471 B, `cat` 883 B, `wc` 1,113 B, `nc` 1,514 B, `timeout` 1,619 B, `tail` 2,118 B | |
-| Start, run and exit (`true`) | 0.6 ms | 0.3 ms |
-| `cat` 1 GiB file to /dev/null | 0.52 s, 5.7 MiB peak RSS | 0.02 s (sendfile), 1.3 MiB |
-| `cat` 1 GiB through a pipe | 0.33 s, 5.8 MiB | 0.05 s, 1.3 MiB |
-| `wc -c` 1 GiB | 0.47 s, 5.9 MiB | 5.6 s, 1.3 MiB |
-| `nc` 1 GiB over loopback | client 6.0 MiB, server 6.3 MiB | |
+| Runtime alone | 1,151,488 bytes | 997,184 bytes |
+| Toolbox | 1,165,960 bytes | 1,011,657 bytes |
 
-Peak memory does not grow with the input (64 MiB and 1 GiB copies peak at the same 6 MiB): every applet keeps at most one chunk in flight per direction. The runtime at rest takes 1.3 MiB (`true`); most of the rest while streaming is spent chunks waiting for the collector, and with a collection at every allocation `cat` peaks at 1.5 MiB. The aarch64 runtime passes the same suite, and the sandbox image's examples, under qemu-user on x86_64; it has not yet been timed on arm64 hardware. The test suite runs every applet packed and unpacked and compares their bytes and statuses, and also runs under the collector's stress mode.
+The applets themselves are small: `true` 38 bytes, `echo` 416, `cat` 877, `nc` 1,412, `timeout` 1,571, `wc` 1,704 and `tail` 2,108. BusyBox 1.37, static for x86_64 and with about 400 applets, is 2,190,672 bytes.
+
+[`bench/uvbox/run.sh`](https://github.com/creationix/uv-stack/blob/main/bench/uvbox/run.sh) times UVBox, with machine code and without, against BusyBox and Ubuntu's own tools. The input is 64 MB of text, and each figure is the median time and the peak memory:
+
+| | UVBox | UVBox, interpreted | BusyBox | System |
+|---|---|---|---|---|
+| `true`: start and exit | 0.9 ms, 1.4 MB | 0.8 ms, 1.4 MB | 0.3 ms, 1.3 MB | 0.5 ms, 1.5 MB |
+| `echo hello` | 2.1 ms, 1.5 MB | 2.0 ms, 1.5 MB | 0.4 ms, 1.3 MB | 2.7 ms, 7.7 MB |
+| `cat` a file | 51 ms, 14.4 MB | 44 ms, 14.4 MB | 3 ms, 1.3 MB | 7 ms, 7.6 MB |
+| `wc -c` | 53 ms, 14.4 MB | 48 ms, 14.6 MB | 335 ms, 1.3 MB | 6 ms, 7.7 MB |
+| `wc -l` | 57 ms, 14.4 MB | 52 ms, 14.4 MB | 305 ms, 1.3 MB | 13 ms, 7.7 MB |
+| `wc -w` | 380 ms, 14.5 MB | 1,153 ms, 14.2 MB | 353 ms, 1.3 MB | 469 ms, 7.8 MB |
+| `tail -n 10` | 44 ms, 18.8 MB | 51 ms, 19.0 MB | 3 ms, 1.3 MB | 2 ms, 8.1 MB |
+| `head -n 100000` | 21 ms, 13.5 MB | 30 ms, 13.5 MB | 51 ms, 1.3 MB | 6 ms, 7.9 MB |
+
+The machine, a Ryzen AI 9 HX 370, was busy with other work, so read small differences as none: in shuffled pairs, `cat` and `wc -c` took the same processor time with machine code as without. `wc -w` is the applet that looks at each byte in UVStack code, and there machine code is three times as fast. BusyBox and the system's `cat` are far ahead because their bytes never leave the kernel, and both `tail`s because they skip to the end of the file, for which UVStack has no operation.
+
+A file is read and written in place when that is all the program waits for, as it is in `cat`, `wc`, `head` and `tail`. Handing each 64 KB to a worker thread and back used to be most of the time that `cat` took.
+
+Peak memory does not grow with the input. `cat` peaks at 14 MB for 64 MB and for 1 GB, because every applet keeps at most one chunk in flight per direction. Most of that is spent chunks waiting for the collector, which starts once 4 MB of them have piled up; collecting all the time, `cat` peaks at 3.4 MB. The test suite runs every applet packed and unpacked and compares their bytes and statuses, with machine code and without, and under the collector's stress modes.

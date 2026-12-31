@@ -8,12 +8,16 @@
 //! first still says which cells are in use. Nothing ever visits a dead object:
 //! a cell that is not marked is free once its page has been swept.
 const std = @import("std");
+const builtin = @import("builtin");
 const util = @import("util.zig");
 
 pub const granule = 16;
 pub const small_max = 256;
 const page_size = 64 * 1024;
 const chunk_pages = 16;
+/// How many pages make up 2 MB, and how many there are before they come that way.
+const large_pages = 32;
+const large_after = 64;
 const words = page_size / granule / 64;
 pub const classes = small_max / granule + 1;
 
@@ -41,6 +45,19 @@ pub const Page = struct {
     fn get(bitmap: *const [words]u64, offset: usize) bool {
         const i = offset / granule;
         return bitmap[i / 64] >> @intCast(i % 64) & 1 != 0;
+    }
+    /// Where the first marked cell from `offset` on begins, or `to`.
+    fn nextMarked(bitmap: *const [words]u64, offset: usize, to: usize) usize {
+        if (offset >= to) return to;
+        const from = offset / granule;
+        var i = from / 64;
+        var word = bitmap[i] & @as(u64, std.math.maxInt(u64)) << @intCast(from % 64);
+        while (word == 0) {
+            i += 1;
+            if (i * 64 * granule >= to) return to;
+            word = bitmap[i];
+        }
+        return @min(to, (i * 64 + @ctz(word)) * granule);
     }
     /// One past the last whole cell.
     fn end(p: *const Page) usize {
@@ -79,10 +96,14 @@ pub const Pages = struct {
     /// Overwrite free cells when a page is swept, to catch a use after free.
     poison: bool = false,
 
-    const Run = struct { at: usize = 0, end: usize = 0, page_end: usize = 0 };
+    pub const Run = struct { at: usize = 0, end: usize = 0, page_end: usize = 0 };
 
+    /// How many granules a cell for `size` bytes has.
+    pub inline fn classOf(size: usize) usize {
+        return (size + granule - 1) / granule;
+    }
     pub inline fn alloc(h: *Pages, size: usize) [*]align(granule) u8 {
-        const class = (size + granule - 1) / granule;
+        const class = classOf(size);
         const run = &h.runs[class];
         const at = run.at;
         if (at == run.end) return h.refill(class);
@@ -103,8 +124,7 @@ pub const Pages = struct {
                 const end = run.page_end - base;
                 while (at < end and Page.get(live, at)) at += cell;
                 run.at = base + at;
-                while (at < end and !Page.get(live, at)) at += cell;
-                run.end = base + at;
+                run.end = base + Page.nextMarked(live, at, end);
                 if (run.at < run.end) {
                     defer run.at += cell;
                     return @ptrFromInt(run.at);
@@ -133,11 +153,18 @@ pub const Pages = struct {
         }
     }
     fn grow(h: *Pages) void {
-        const chunk = util.gpa.alignedAlloc([page_size]u8, .fromByteUnits(page_size), chunk_pages) catch util.oom();
-        var i: usize = chunk_pages;
+        // A heap that has grown gets memory in the size that Linux can map at once: that
+        // takes fewer faults, and finding an object takes fewer walks of its tables.
+        const large = builtin.os.tag == .linux and h.all.len() >= large_after;
+        const count: usize = if (large) large_pages else chunk_pages;
+        const size = count * page_size;
+        // Not `alloc`, which would fill it.
+        const chunk = util.gpa.rawAlloc(size, .fromByteUnits(if (large) size else page_size), @returnAddress()) orelse util.oom();
+        if (large) _ = std.c.madvise(@ptrCast(@alignCast(chunk)), size, std.c.MADV.HUGEPAGE);
+        var i: usize = count;
         while (i > 0) {
             i -= 1;
-            const page: *Page = @ptrCast(@alignCast(&chunk[i]));
+            const page: *Page = @ptrCast(@alignCast(chunk + i * page_size));
             page.* = .{ .next = h.free };
             h.free = page;
         }

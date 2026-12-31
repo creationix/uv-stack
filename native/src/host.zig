@@ -203,6 +203,8 @@ const UdpState = struct { u: *uv.uv_udp_t, live: bool = false, queued: usize = 0
 const FileState = struct {
     fd: c_int,
     busy: bool = false,
+    /// Whether a read and a write of it are sure to end soon. Not known before the first.
+    prompt: ?struct { read: bool, write: bool } = null,
     queue: util.Fifo(*Handle.FileOp) = .{},
     /// Set when the file serves as a ReadStream (standard input redirected from a file):
     /// the stable read source and its credit, as for a native stream.
@@ -610,13 +612,12 @@ pub const Handle = struct {
     // ---- files: operations on one file run strictly in submission order
 
     const FileOpKind = enum { read, write, close_request, close_native, stream_read, stream_write, stream_shutdown, stat };
-    const FileOp = struct { req: uv.uv_fs_t, h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, buf: []u8 = &.{}, off: usize = 0, read_ms: i64 = 0 };
+    const FileOp = struct { req: uv.uv_fs_t, h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, len: usize, buf: []u8 = &.{}, off: usize = 0, read_ms: i64 = 0 };
 
     fn submit(h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, read_len: usize) void {
         const op = util.create(FileOp);
-        op.* = .{ .req = undefined, .h = h, .kind = kind, .src = src, .blob = blob };
+        op.* = .{ .req = undefined, .h = h, .kind = kind, .src = src, .blob = blob, .len = read_len };
         if (blob) |b| pin(h.rt, b);
-        if (kind == .read or kind == .stream_read) op.buf = util.alloc(u8, read_len);
         const file = &h.impl.file;
         file.queue.push(op);
         if (!file.busy) h.pump();
@@ -625,32 +626,77 @@ pub const Handle = struct {
         const file = &h.impl.file;
         while (file.queue.peek()) |slot| {
             file.busy = true;
+            // While tasks run, how to do it waits until it's known what else there is to do.
+            if (h.rt.turning) return h.rt.files_due.push(h);
             const op = slot.*;
-            const rc = h.startOp(op);
+            const rc = h.startOp(op, onFs);
             if (rc == 0) return; // completes in onFs
             h.finishOp(op, rc);
         }
         file.busy = false;
     }
-    /// Returns 0 when the operation is in flight, otherwise its immediate result (negative error or 1 for done).
-    fn startOp(h: *Handle, op: *FileOp) isize {
+    /// Start the operation that `pump` put off: on a worker thread, or, if `alone`, right here. A thread
+    /// lets everything else go on meanwhile, but handing it over and waking up again takes many times as
+    /// long as copying 64 KB. With nothing else going on, there is nothing to gain by it.
+    pub fn startDue(h: *Handle, alone: bool) void {
+        const op = h.impl.file.queue.peek().?.*;
+        const here = alone and h.isPrompt(op);
+        const rc = h.startOp(op, if (here) null else onFs);
+        if (rc != 0) {
+            h.finishOp(op, rc);
+            h.impl.file.busy = false;
+            h.pump();
+        } else if (here) onFs(&op.req);
+    }
+    /// Can't `op` block for long? A pipe or a terminal opened by its path can, for good, and the program
+    /// couldn't even be interrupted. So can some files in /proc and /sys, which say that they are empty.
+    fn isPrompt(h: *Handle, op: *const FileOp) bool {
+        const file = &h.impl.file;
+        if (file.prompt == null) {
+            var req: uv.uv_fs_t = undefined;
+            defer uv.uv_fs_req_cleanup(&req);
+            file.prompt = .{ .read = false, .write = false };
+            if (uv.uv_fs_fstat(h.rt.loop, &req, file.fd, null) == 0) {
+                const st = req.statbuf;
+                const kind = st.st_mode & 0o170000;
+                const sink = kind == 0o020000 and isNull(h.rt.loop, st.st_rdev);
+                const regular = kind == 0o100000;
+                file.prompt = .{ .read = sink or (regular and st.st_size > 0), .write = sink or regular };
+            }
+        }
+        return switch (op.kind) {
+            .read, .stream_read => file.prompt.?.read,
+            .write, .stream_write => file.prompt.?.write and @as(*value.Blob, @fieldParentPtr("obj", op.blob.?)).data().len - op.off <= fs_read_max,
+            .stat, .close_request, .close_native, .stream_shutdown => file.prompt.?.write,
+        };
+    }
+    fn isNull(loop: *uv.uv_loop_t, device: u64) bool {
+        var req: uv.uv_fs_t = undefined;
+        defer uv.uv_fs_req_cleanup(&req);
+        return uv.uv_fs_stat(loop, &req, "/dev/null", null) == 0 and req.statbuf.st_rdev == device;
+    }
+    /// Returns 0 when the operation is in flight, or done if there is no callback, and otherwise its
+    /// immediate result (negative error or 1 for done).
+    fn startOp(h: *Handle, op: *FileOp, done: uv.uv_fs_cb) isize {
         const loop = h.rt.loop;
         const fd = h.impl.file.fd;
         op.req.data = op;
         const rc: c_int = switch (op.kind) {
             .read, .stream_read => blk: {
+                // What is read right here is copied out before anything else can use the VM's own buffer.
+                op.buf = if (done == null and op.len <= h.rt.scratch.len) h.rt.scratch[0..op.len] else util.alloc(u8, op.len);
                 var buf = bufOf(op.buf);
-                break :blk uv.uv_fs_read(loop, &op.req, fd, &buf, 1, -1, onFs);
+                break :blk uv.uv_fs_read(loop, &op.req, fd, &buf, 1, -1, done);
             },
             .write, .stream_write => blk: {
                 const data = @as(*value.Blob, @fieldParentPtr("obj", op.blob.?)).data();
                 if (op.off >= data.len) return 1;
                 var buf = bufOf(data[op.off..]);
-                break :blk uv.uv_fs_write(loop, &op.req, fd, &buf, 1, -1, onFs);
+                break :blk uv.uv_fs_write(loop, &op.req, fd, &buf, 1, -1, done);
             },
-            .close_request, .close_native => uv.uv_fs_close(loop, &op.req, fd, onFs),
+            .close_request, .close_native => uv.uv_fs_close(loop, &op.req, fd, done),
             .stream_shutdown => return 1,
-            .stat => uv.uv_fs_fstat(loop, &op.req, fd, onFs),
+            .stat => uv.uv_fs_fstat(loop, &op.req, fd, done),
         };
         return if (rc < 0) rc else 0;
     }
@@ -666,12 +712,15 @@ pub const Handle = struct {
         const h = op.h;
         if ((op.kind == .write or op.kind == .stream_write) and result > 0) {
             op.off += @intCast(result);
-            const rc = h.startOp(op); // continue a partial write
+            const rc = h.startOp(op, onFs); // continue a partial write
             if (rc == 0) return;
             h.finishOp(op, rc);
         } else h.finishOp(op, if (result < 0) result else if (op.kind == .read or op.kind == .stream_read) result + 1 else 1);
         h.impl.file.busy = false;
         h.pump();
+    }
+    fn freeBuffer(h: *Handle, op: *FileOp) void {
+        if (op.buf.ptr != &h.rt.scratch) util.gpa.free(op.buf);
     }
     /// `result` is a negative libuv error, or positive for success (bytes read + 1 for a read).
     fn finishOp(h: *Handle, op: *FileOp, result: isize) void {
@@ -683,7 +732,7 @@ pub const Handle = struct {
         switch (op.kind) {
             .read => {
                 if (failed) settle(rt, op.src.?, K.fs_read_error, err) else if (result == 1) settle(rt, op.src.?, K.fs_eof, null) else settle(rt, op.src.?, K.fs_data, rt.heap.bytes(op.buf[0..@intCast(result - 1)]));
-                util.gpa.free(op.buf);
+                h.freeBuffer(op);
             },
             .write => if (failed) settle(rt, op.src.?, K.fs_write_error, err) else settleScalar(rt, op.src.?, K.fs_written, .{ .int = @intCast(op.off) }),
             .close_request => {
@@ -693,7 +742,7 @@ pub const Handle = struct {
             .close_native => h.didRelease(if (failed) @intCast(result) else 0),
             .stream_read => {
                 h.finishFileStreamRead(if (failed) K.stream_error else if (result == 1) K.stream_eof else K.stream_data, if (failed) err else if (result == 1) null else rt.heap.bytes(op.buf[0..@intCast(result - 1)]));
-                util.gpa.free(op.buf);
+                h.freeBuffer(op);
             },
             .stream_write => if (failed) settle(rt, op.src.?, K.write_error, err) else settle(rt, op.src.?, K.write_done, null),
             .stream_shutdown => settle(rt, op.src.?, K.shutdown_done, null),

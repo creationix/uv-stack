@@ -1,47 +1,84 @@
-// wc [-l] [-c] [FILE]: count newlines (-l) and/or bytes (-c) in FILE or
-// standard input. The counts are printed in that order, then the file name
-// if one was given. At least one of -l and -c is required: word and
-// character counts are not implemented.
+// wc [-l] [-w] [-c] [FILE]: count newlines (-l), words (-w) and bytes (-c)
+// in FILE or standard input. The counts are printed in that order, then the
+// file name if one was given; with no option, all three. Options may be
+// joined, as in -lw. A word is a run of bytes other than ASCII whitespace.
+// Character counts are not implemented.
+
+/// What to count, and the counts so far.
+object Counts {
+  mut lines: Option<Int>
+  mut words: Option<Int>
+  mut bytes: Option<Int>
+  /// Whether the last chunk ended inside a word.
+  mut inside: Bool
+}
 
 task main() -> Unit {
-  let mut lines = false
-  let mut bytes = false
-  let mut path = "-"
-  let mut named = false
+  let counts = Counts(lines = None, words = None, bytes = None, inside = false)
+  let mut file: Option<String> = None
   for arg in args() {
-    if arg == "-l" { lines = true }
-    else if arg == "-c" { bytes = true }
-    else if arg == "-lc" || arg == "-cl" { lines = true; bytes = true }
-    else if !named && !is_option(arg) { path = arg; named = true }
+    if is_option(arg) { choose(counts, arg.bytes()) }
+    else if file == None { file = Some(arg) }
     else { usage() }
   }
-  if !lines && !bytes { usage() }
+  if counts.lines == None && counts.words == None && counts.bytes == None { choose(counts, b"-lwc") }
 
+  let path = match file { Some(name) => name; None => "-" }
   let input = open_input(path)
   defer input.close()
-  let mut newlines = 0
-  let mut total = 0
   loop {
     let reading = input.read()
     wait {
-      reading.Data(chunk) => {
-        total = total + chunk.len()
-        if lines { newlines = newlines + chunk.count(10) }
-      }
+      reading.Data(chunk) => count(counts, chunk)
       reading.Eof => break
       reading.Error(err) => fail(path, err)
     }
   }
-  let counts = if lines && bytes { "\(newlines) \(total)" } else if lines { "\(newlines)" } else { "\(total)" }
-  print(if named { "\(counts) \(path)" } else { counts })
+
+  let shown = Array<String>.new()
+  for n in [counts.lines, counts.words, counts.bytes] {
+    match n { Some(n) => shown.push("\(n)"); None => {} }
+  }
+  match file { Some(name) => shown.push(name); None => {} }
+  print(String.join(shown.to_list(), " "))
 }
 
 fn is_option(arg: String) -> Bool {
-  arg != "-" && arg.bytes().get(0) == Some(45) // '-'
+  arg != "-" && arg != "" && arg.bytes()[0] == 45 // '-'
+}
+
+/// Start counting what each letter after the "-" names.
+fn choose(counts: Counts, letters: Bytes) -> Unit {
+  for letter in letters.slice(1, letters.len()).to_list() {
+    if letter == 108 { counts.lines = Some(0) }      // 'l'
+    else if letter == 119 { counts.words = Some(0) } // 'w'
+    else if letter == 99 { counts.bytes = Some(0) }  // 'c'
+    else { usage() }
+  }
+}
+
+fn count(counts: Counts, chunk: Bytes) -> Unit {
+  match counts.lines { Some(n) => { counts.lines = Some(n + chunk.count(10)) }; None => {} }
+  match counts.words { Some(n) => { counts.words = Some(n + words(counts, chunk)) }; None => {} }
+  match counts.bytes { Some(n) => { counts.bytes = Some(n + chunk.len()) }; None => {} }
+}
+
+/// How many words begin in `chunk`.
+fn words(counts: Counts, chunk: Bytes) -> Int {
+  let mut begun = 0
+  let mut inside = counts.inside
+  for i in chunk.len() {
+    let c = chunk[i].to_int()
+    let in_word = c > 32 || c < 9 || c > 13 && c < 32
+    if in_word && !inside { begun = begun + 1 }
+    inside = in_word
+  }
+  counts.inside = inside
+  begun
 }
 
 fn usage() -> Never {
-  eprint("usage: wc [-l] [-c] [FILE]")
+  eprint("usage: wc [-l] [-w] [-c] [FILE]")
   exit(2)
 }
 

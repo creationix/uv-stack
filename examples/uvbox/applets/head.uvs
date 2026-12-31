@@ -3,41 +3,41 @@
 // zero. Reading stops as soon as N is reached, so `head` on an endless
 // stream finishes.
 
+/// The arguments, and how many have been read.
+object Args {
+  given: List<String>
+  mut read: Int
+}
+
+fn next(from: Args) -> Option<String> {
+  let arg = from.given.get(from.read)
+  from.read = from.read + 1
+  arg
+}
+
+enum Count { Lines; Bytes }
+
 task main() -> Unit {
-  let given = args()
-  let mut by_lines = true
-  let mut limit = 10
+  let from = Args(given = args(), read = 0)
+  let mut counting = Lines
+  let mut left = 10 // lines or bytes still to copy
   let mut path = "-"
-  let mut i = 0
   loop {
-    let arg = match given.get(i) {
-      Some(a) => a
-      None => break
-    }
-    if arg == "-c" || arg == "-n" {
-      by_lines = arg == "-n"
-      limit = match given.get(i + 1) {
-        Some(text) => match Int.parse(text) {
-          Some(n) => if n >= 0 { n } else { usage() }
-          None => usage()
-        }
-        None => usage()
+    match next(from) {
+      Some("-n") => { counting = Lines; left = number(next(from)) }
+      Some("-c") => { counting = Bytes; left = number(next(from)) }
+      Some(arg) => {
+        // Only one FILE, and only as the last argument.
+        if is_option(arg) || from.read < from.given.len() { usage() }
+        path = arg
       }
-      i = i + 2
-    } else if arg != "-" && arg.bytes().get(0) == Some(45) {
-      usage()
-    } else if i == given.len() - 1 {
-      path = arg
-      i = i + 1
-    } else {
-      usage()
+      None => break
     }
   }
 
   let input = open_input(path)
   defer input.close()
   let out = io.stdout()
-  let mut left = limit // bytes or lines still to copy
   loop {
     if left == 0 { break }
     let reading = input.read()
@@ -48,20 +48,21 @@ task main() -> Unit {
     }
     // How much of this chunk to keep.
     let mut keep = chunk.len()
-    if by_lines {
-      let mut at = 0
-      loop {
-        if left == 0 { keep = at; break }
-        match chunk.find(b"\n", at) {
-          Some(nl) => { at = nl + 1; left = left - 1 }
-          None => break
+    match counting {
+      Lines => {
+        let mut at = 0
+        loop {
+          if left == 0 { keep = at; break }
+          match chunk.find(b"\n", at) {
+            Some(nl) => { at = nl + 1; left = left - 1 }
+            None => break
+          }
         }
       }
-    } else if keep >= left {
-      keep = left
-      left = 0
-    } else {
-      left = left - keep
+      Bytes => {
+        if keep > left { keep = left }
+        left = left - keep
+      }
     }
     let writing = out.write(chunk.slice(0, keep))
     wait {
@@ -71,6 +72,20 @@ task main() -> Unit {
         fail("standard output", err)
       }
     }
+  }
+}
+
+fn is_option(arg: String) -> Bool {
+  arg != "-" && arg != "" && arg.bytes()[0] == 45 // '-'
+}
+
+fn number(text: Option<String>) -> Int {
+  match text {
+    Some(t) => match Int.parse(t) {
+      Some(n) => if n >= 0 { n } else { usage() }
+      None => usage()
+    }
+    None => usage()
   }
 }
 

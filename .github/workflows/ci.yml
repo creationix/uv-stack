@@ -27,10 +27,18 @@ jobs:
         working-directory: native
         run: python -m ziglang build test
       - run: npm test
+      - name: Without machine code
+        run: npm test
+        env:
+          UVSTACK_JIT: '0'
       - name: Collector stress
         run: npm test
         env:
           UVSTACK_GC_STRESS: '1'
+      - name: Collector stress, small objects in pages
+        run: npm test
+        env:
+          UVSTACK_GC_STRESS: '2'
 
   # The distributable runtimes: static, reproducible, and enough on their own.
   static:

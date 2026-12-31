@@ -1,4 +1,5 @@
-"""Race the UVStack compiler written in UVStack against the one in JavaScript, under Bun and Node.
+"""Race the UVStack compiler written in UVStack, with machine code and without, against the one in
+JavaScript, under Bun and Node.
 
   python3 bench/compiler/race.py [RUNS]
 
@@ -43,7 +44,7 @@ def run(command):
 
 compiler = os.path.join(work.name, "compiler.uvsb")
 subprocess.run(["node", JS, SELF, compiler], check=True)
-racers = {"uvstack": [VM, compiler, "build"], "bun": ["bun", JS], "node": ["node", JS]}
+racers = {"uvstack": [VM, compiler, "build"], "interpreted": ["env", "UVSTACK_JIT=0", VM, compiler, "build"], "bun": ["bun", JS], "node": ["node", JS]}
 programs = ["examples/timers.uvs", BROKER, grow(BROKER, 4), grow(BROKER, 12), SELF, *(grow(SELF, n) for n in (2, 4, 8))]
 for program in programs:
     size, times = sum(1 for _ in open(program)), {name: [] for name in racers}

@@ -156,6 +156,8 @@ pub const Code = struct {
     func: *const verify.Function,
     /// Empty until the function is lowered.
     ins: []const Ins = &.{},
+    /// Its machine code, if it has any.
+    native: ?@import("jit.zig").Native = null,
     consts: []const Value,
     /// How many scalars and references a frame takes.
     scalars: u32,
