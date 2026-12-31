@@ -53,13 +53,13 @@ pub const Map = extern struct {
     }
     /// Set a key's value. A set keeps the key that it has.
     pub fn put(m: *Map, h: *Heap, comptime K: type, by: K, k: Value, v: Value) void {
-        if (m.val_ref) h.shade(v.obj);
         if (K == Int) {
-            if (m.store == null and k.int == 0) m.store = Store.create(h, m, 1, true);
+            if (m.store == null and k.int == 0) m.keep(h, Store.create(h, m, 1, true));
             if (m.store) |s| if (s.listed) {
                 const i: u64 = @bitCast(k.int);
                 if (i < s.used) {
                     s.values()[i] = v;
+                    if (m.val_ref) h.shade(&s.obj, v.obj);
                     return;
                 }
                 if (i == s.used) {
@@ -67,6 +67,7 @@ pub const Map = extern struct {
                     to.values()[i] = v;
                     to.used += 1;
                     m.len += 1;
+                    if (m.val_ref) h.shade(&to.obj, v.obj);
                     return;
                 }
                 m.unlist(h, s);
@@ -74,10 +75,12 @@ pub const Map = extern struct {
         }
         if (m.store) |s| if (s.find(K, by, k)) |e| {
             e.val = v;
+            if (m.val_ref) h.shade(&s.obj, v.obj);
             return;
         };
         const s = m.room(h, K, by);
-        if (m.key_ref) h.shade(k.obj);
+        if (m.key_ref) h.shade(&s.obj, k.obj);
+        if (m.val_ref) h.shade(&s.obj, v.obj);
         s.entries()[s.used] = .{ .key = k, .val = v, .hash = if (s.indexed()) by.hash(k) else 0, .live = true };
         if (s.indexed()) s.place(s.used);
         s.used += 1;
@@ -102,12 +105,16 @@ pub const Map = extern struct {
         if (m.len == 0) m.store = null;
     }
 
+    fn keep(m: *Map, h: *Heap, s: *Store) void {
+        m.store = s;
+        h.shade(&m.obj, &s.obj);
+    }
     /// Longer storage for a list.
     fn relist(m: *Map, h: *Heap, s: *Store) *Store {
         const to = Store.create(h, m, grown(s.cap), true);
         @memcpy(to.values()[0..s.used], s.values()[0..s.used]);
         to.used = s.used;
-        m.store = to;
+        m.keep(h, to);
         return to;
     }
     /// Turn a list into entries, in the same order.
@@ -121,12 +128,12 @@ pub const Map = extern struct {
             const k: Value = .{ .int = @intCast(i) };
             to.add(.{ .key = k, .val = v, .hash = (Int{}).hash(k), .live = true });
         }
-        m.store = to;
+        m.keep(h, to);
     }
     /// Storage with room for one more entry.
     fn room(m: *Map, h: *Heap, comptime K: type, by: K) *Store {
         const s = m.store orelse {
-            m.store = Store.create(h, m, 1, false);
+            m.keep(h, Store.create(h, m, 1, false));
             return m.store.?;
         };
         if (s.used < s.cap) return s;
@@ -137,7 +144,7 @@ pub const Map = extern struct {
             if (to.indexed() and !s.indexed()) copy.hash = by.hash(e.key);
             to.add(copy);
         };
-        m.store = to;
+        m.keep(h, to);
         return to;
     }
     fn grown(cap: u32) u32 {

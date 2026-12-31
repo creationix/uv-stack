@@ -101,6 +101,7 @@ fn requestOn(h: *Handle, kinds: usize) *Source {
 fn readsOf(h: *Handle) *Source {
     const src = h.rt.newSource(3, false);
     src.owner = &h.src.obj;
+    h.rt.heap.shade(&h.src.obj, &src.obj);
     return src;
 }
 /// Publish a request's outcome and drop the in-flight references.
@@ -264,7 +265,7 @@ pub const Handle = struct {
     pub fn close(h: *Handle) void {
         if (h.closed) return;
         h.closed = true;
-        h.rt.heap.shade(&h.src.obj); // a closed handle is a root until released
+        h.rt.heap.root(&h.src.obj); // a closed handle is a root until released
         h.rt.dispose(&h.src);
         if (!h.released) {
             h.close_held = true; // keep the run alive until native release
@@ -349,7 +350,10 @@ pub const Handle = struct {
     }
     fn releasedSource(h: *Handle) Value {
         const src = h.rt.newSource(2, true);
-        if (h.released) h.notify(src) else h.observers.push(src);
+        if (h.released) h.notify(src) else {
+            h.observers.push(src);
+            h.rt.heap.shade(&h.src.obj, &src.obj);
+        }
         return src.val();
     }
 
@@ -452,7 +456,7 @@ pub const Handle = struct {
         if (s.terminal != null) return;
         s.terminal = kind;
         s.terminal_val = payload;
-        if (payload) |v| h.rt.heap.shade(v.obj);
+        if (payload) |v| h.rt.heap.shade(&h.src.obj, v.obj);
         if (s.credit) {
             s.credit = false;
             h.rt.publish(reads, kind, payload);
@@ -725,7 +729,7 @@ pub const Handle = struct {
         if (kind != K.stream_data) {
             f.terminal = kind;
             f.terminal_val = payload;
-            if (payload) |v| rt.heap.shade(v.obj);
+            if (payload) |v| rt.heap.shade(&h.src.obj, v.obj);
             rt.spend(reads, &.{ K.stream_data, if (kind == K.stream_eof) K.stream_error else K.stream_eof });
         }
         rt.release();
@@ -1031,7 +1035,7 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             const h = Handle.of(a[0]);
             try h.use();
             h.closed = true; // consume access; the close is observed on its own request
-            rt.heap.shade(&h.src.obj);
+            rt.heap.root(&h.src.obj);
             h.close_held = true;
             rt.hold();
             const src = requestOn(h, 2);

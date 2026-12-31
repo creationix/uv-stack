@@ -28,10 +28,12 @@ const call_cost = 8;
 const turn_dispatches = 256; // task dispatches per loop iteration
 const validation_fuel = 5_000_000; // fuel per refinement validation
 const call_depth = 10_000;
-/// Collect after allocating three times what the last collection found in use:
-/// at least `gc_step`, and at most `gc_extra` more than was in use, so that a
-/// large heap does not fill several times its size with garbage.
+/// A minor collection is due after this many bytes, or a quarter of what is in
+/// use if that is more.
 const gc_step = 4 << 20;
+/// A major one is due once minor ones have found twice as much in use as the
+/// last major one did: at least `gc_step` more, and at most `gc_extra`, so that
+/// a large heap does not fill with old garbage.
 const gc_extra = 32 << 20;
 /// Objects swept, and objects or list entries marked, per turn: each well
 /// under a millisecond, though marking does more when allocation calls for it.
@@ -266,6 +268,8 @@ pub const Task = struct {
     queues: [2]KindQ = .{ .{}, .{} },
     /// On `Runtime.retrace`.
     retrace: bool = false,
+    /// No collection has started since it was made.
+    young: bool = true,
 
     pub fn of(v: Value) *Task {
         return @fieldParentPtr("src", Source.of(v));
@@ -312,7 +316,11 @@ pub const Runtime = struct {
     finishing: bool = false,
     /// The trap being propagated while `error.Trap` unwinds.
     cur: TrapInfo = .{ .code = "", .message = "" },
+    /// Bytes allocated that make a collection due.
     gc_threshold: usize = gc_step,
+    /// How much the last collection left in use, and how much makes a major one due.
+    in_use: usize = 0,
+    major_at: usize = gc_step,
     /// Handles created since the last collection, and how many trigger the next.
     handles_new: usize = 0,
     handle_threshold: usize = handle_step,
@@ -320,16 +328,20 @@ pub const Runtime = struct {
     gc_trace: bool = false,
     /// The large objects the last collection left to sweep: the marked ones survive.
     sweeping: util.Vec(*Obj) = .{},
+    /// After a major collection, the old ones too.
+    sweeping_old: util.Vec(*Obj) = .{},
     /// The collection under way.
     gc: Cycle = .{},
     /// Where marking's walks of the task and handle lists stand; whatever
     /// unlinks a task or handle moves these past it.
     task_cursor: ?*Task = null,
     handle_cursor: ?*host.Handle = null,
-    /// Tasks marking had reached that have run since: traced again when marking ends.
+    /// Marked tasks that have run since: traced again when marking ends.
     retrace: util.Vec(*Task) = .{},
-    /// How many objects and list entries the last collection went through.
-    gc_work: usize = 0,
+    /// How many objects and list entries the last minor and the last major
+    /// collection went through.
+    gc_work: [2]usize = .{ 0, 0 },
+    cycles: usize = 0,
     scratch: [65536]u8 = undefined,
 
     pub fn init(rt: *Runtime, prog: *const verify.Program, loop: *uv.uv_loop_t, args: []const []const u8, stress: bool, pooled: bool) void {
@@ -393,7 +405,7 @@ pub const Runtime = struct {
         ev.seq = rt.seq;
         if (src.disposed) return rt.discard(ev);
         rt.seq += 1;
-        if (ev.payload) |v| if (!ev.scalar) rt.heap.shade(v.obj);
+        if (ev.payload) |v| if (!ev.scalar) rt.heap.shade(&src.obj, v.obj);
         const k = &src.kinds[kind];
         k.q.push(ev);
         if (src.one_shot) rt.spend(src, &.{}) else if (k.waiter) |w| rt.reevaluate(w);
@@ -476,12 +488,15 @@ pub const Runtime = struct {
         const g = &rt.gc;
         if (g.phase == .idle) {
             const due = rt.heap.recent > rt.gc_threshold or rt.handles_new > rt.handle_threshold;
-            if (due or (rt.gc_stress and rt.ready.count() > 0)) rt.startCycle();
+            // A dropped handle may be old, so handles call for a major one.
+            // Under stress, one in four is.
+            const major = rt.in_use > rt.major_at or rt.handles_new > rt.handle_threshold or (rt.gc_stress and rt.cycles % 4 == 0);
+            if (due or (rt.gc_stress and rt.ready.count() > 0)) rt.startCycle(major);
         } else if (rt.heap.recent - g.recent0 > rt.gc_threshold or rt.handles_new - g.handles0 > rt.handle_threshold / 2) {
             g.forced = true;
             rt.collect();
         }
-        if (rt.gc_stress and g.phase == .marking) rt.checkEdges();
+        if (rt.gc_stress and g.phase != .closing) rt.checkEdges();
         // Under stress, mark one object or list entry per turn, besides what
         // allocation calls for, and sweep 16, so the program runs against a
         // collection and a sweep half done.
@@ -516,7 +531,7 @@ pub const Runtime = struct {
     fn onQuiet(t: [*c]uv.uv_timer_t) callconv(.c) void {
         const rt: *Runtime = @ptrCast(@alignCast(t.*.data));
         if (rt.scheduled or rt.gc.phase != .idle) return;
-        rt.startCycle();
+        rt.startCycle(true);
         rt.gc.quiet = true;
         rt.schedule(); // turns run its slices
 
@@ -1284,11 +1299,16 @@ pub const Runtime = struct {
     ///
     /// - New objects are marked and queued for tracing (`Heap.color`).
     /// - Arrays, variants and blobs never change once filled. A reference
-    ///   stored later, in a map, a source's queue or a handle, or pinned,
-    ///   passes through `Heap.shade`, which queues it.
-    /// - A stack changes only when its task runs or is made ready: a task
-    ///   that marking has reached and that then runs is traced again in
-    ///   the one pause, when marking ends (`retrace`).
+    ///   stored later, in a map, a source's queue or a handle, passes through
+    ///   `Heap.shade`, which queues it.
+    /// - A stack changes only when its task runs or is made ready: a marked
+    ///   task that does is traced again when marking ends (`retrace`).
+    ///
+    /// Most collections are minor. What the last one marked is still marked,
+    /// and marking passes over it, so the work is in proportion to what is new
+    /// and still in use. The same two rules, kept between collections too, see
+    /// to what is old and has changed. A major collection starts with nothing
+    /// marked, and finds what was old and has died since.
     ///
     /// Then the handles nothing reached are closed, a slice at a time, and
     /// the objects that existed when marking ended are swept, a slice at a
@@ -1298,11 +1318,13 @@ pub const Runtime = struct {
     /// it, and native work by pinning a request that names it as owner. One
     /// that nothing reaches is closed, exactly as `close()` would, and kept
     /// until libuv has released it. A closed handle stays a root until then.
-    fn startCycle(rt: *Runtime) void {
+    fn startCycle(rt: *Runtime, major: bool) void {
         rt.sweep(std.math.maxInt(usize));
+        rt.cycles += 1;
         const g = &rt.gc;
         g.* = .{
             .phase = .marking,
+            .major = major,
             .recent0 = rt.heap.recent,
             .handles0 = rt.handles_new,
             .recent_seen = rt.heap.recent,
@@ -1310,12 +1332,23 @@ pub const Runtime = struct {
             .started = uv.uv_hrtime(),
         };
         rt.heap.color = .gray;
-        for (rt.stdio) |s| if (s) |handle| rt.heap.shade(&handle.src.obj);
+        if (major) {
+            rt.heap.pages.restart();
+            rt.heap.gray.clear();
+        }
+        // Tasks that have run are marked, or were: a minor collection traces
+        // them again, and once more those that run while it marks.
+        for (rt.retrace.slice()) |task| {
+            task.retrace = false;
+            if (!major) rt.heap.gray.push(&task.src.obj);
+        }
+        rt.retrace.clear();
+        for (rt.stdio) |s| if (s) |handle| rt.heap.root(&handle.src.obj);
         // Drop what native code has since unpinned, and mark the rest.
         const pinned = rt.heap.pinned.slice();
         var still: usize = 0;
         for (pinned) |obj| if (obj.pins > 0) {
-            rt.heap.shade(obj);
+            rt.heap.root(obj);
             pinned[still] = obj;
             still += 1;
         } else {
@@ -1324,7 +1357,7 @@ pub const Runtime = struct {
         rt.heap.pinned.list.shrinkRetainingCapacity(still);
         // Last, so traced first: the root task then runs against a marking
         // that has already traced it, which is when a missing barrier shows.
-        if (rt.root) |root| rt.heap.shade(&root.src.obj);
+        if (rt.root) |root| rt.heap.root(&root.src.obj);
         // Every task is a root, as is every closed handle: both lists are
         // walked a slice at a time.
         rt.task_cursor = rt.tasks;
@@ -1342,12 +1375,13 @@ pub const Runtime = struct {
         const handles = rt.handles_new - g.handles_seen;
         g.recent_seen = rt.heap.recent;
         g.handles_seen = rt.handles_new;
-        return 2 * rt.gc_work * bytes / rt.gc_threshold + 2 * rt.gc_work * handles / @max(1, rt.handle_threshold / 2);
+        const work = rt.gc_work[@intFromBool(g.major)];
+        return 2 * work * bytes / rt.gc_threshold + 2 * work * handles / @max(1, rt.handle_threshold / 2);
     }
 
     /// Run a whole collection now, finishing the one under way if any.
     pub fn collect(rt: *Runtime) void {
-        if (rt.gc.phase == .idle) rt.startCycle();
+        if (rt.gc.phase == .idle) rt.startCycle(true);
         rt.collectStep(std.math.maxInt(usize), std.math.maxInt(usize));
     }
 
@@ -1376,11 +1410,13 @@ pub const Runtime = struct {
                     rt.gc.big_at = 0;
                 } else trace(gray, obj);
             } else if (rt.task_cursor) |task| {
-                rt.task_cursor = task.next;
-                rt.heap.shade(&task.src.obj);
+                // New tasks are at the front of the list.
+                rt.task_cursor = if (task.young or rt.gc.major) task.next else null;
+                task.young = false;
+                rt.heap.root(&task.src.obj);
             } else if (rt.handle_cursor) |handle| {
                 rt.handle_cursor = handle.next;
-                if (handle.closed) rt.heap.shade(&handle.src.obj);
+                if (handle.closed) rt.heap.root(&handle.src.obj);
             } else rt.finishMarking(),
             .closing => if (rt.handle_cursor) |handle| {
                 rt.handle_cursor = handle.next;
@@ -1458,21 +1494,27 @@ pub const Runtime = struct {
         const g = &rt.gc;
         std.debug.assert(!rt.unswept());
         std.mem.swap(util.Vec(*Obj), &rt.sweeping, &rt.heap.large);
-        rt.heap.pages.flip();
+        if (g.major) std.mem.swap(util.Vec(*Obj), &rt.sweeping_old, &rt.heap.large_old);
+        rt.heap.pages.finish();
         rt.heap.color = .white;
-        rt.heap.live = g.live.bytes;
         // What was allocated while this collection ran survived it unexamined:
         // it counts toward the next, and keeps the quiet-spell collection due.
-        // It is no measure of what the program keeps, so it does not put the
-        // next one off: that would let more survive that one, and so on.
+        // It is no measure of what the program keeps, so it does not put a
+        // major one off: that would let more survive that one, and so on.
         rt.heap.recent -= g.recent0;
-        const kept = g.live.bytes -| g.born;
-        rt.gc_threshold = @max(gc_step, kept + @min(2 * kept, gc_extra));
+        if (g.major) {
+            rt.in_use = g.live.bytes;
+            const kept = g.live.bytes -| g.born;
+            rt.major_at = rt.in_use + std.math.clamp(kept, gc_step, gc_extra);
+        } else rt.in_use += g.live.bytes;
+        rt.gc_threshold = @max(gc_step, @min(rt.in_use / 4, gc_extra));
         rt.handles_new -= g.handles0;
         rt.handle_threshold = @max(handle_step, g.open);
-        rt.gc_work = g.work;
+        rt.gc_work[@intFromBool(g.major)] = g.work;
         g.phase = .idle;
-        if (rt.gc_trace) std.debug.print("gc: live {d} objects, {d}KB | {d} slices over {d}us, longest {d}us | pause {d}us retracing {d} tasks{s}{s}\n", .{
+        if (rt.gc_trace) std.debug.print("gc: live {d}KB | {s}: marked {d} objects, {d}KB | {d} slices over {d}us, longest {d}us | pause {d}us retracing {d} tasks{s}{s}\n", .{
+            rt.in_use / 1024,
+            if (g.major) "major" else "minor",
             g.live.objects,
             g.live.bytes / 1024,
             g.slices,
@@ -1508,7 +1550,7 @@ pub const Runtime = struct {
         for (seen.slice()) |obj| obj.flags.seen = false;
     }
 
-    /// Under stress, between slices of marking: no object marking has
+    /// Under stress, between turns: no object marking has
     /// traced may refer to one it has not marked, except a task whose stack
     /// will be traced again. A missing barrier breaks this at once, though
     /// it may lose an object only rarely.
@@ -1520,7 +1562,9 @@ pub const Runtime = struct {
         };
         checking = .edges;
         defer checking = .off;
-        for (rt.heap.large.slice()) |obj| if (obj.marked()) rt.checkEdgesOf(obj);
+        for ([_]*util.Vec(*Obj){ &rt.heap.large, &rt.heap.large_old, &rt.sweeping, &rt.sweeping_old }) |list| {
+            for (list.slice()) |obj| if (obj.marked()) rt.checkEdgesOf(obj);
+        }
         rt.heap.pages.forMarked(rt, struct {
             fn each(self: *Runtime, cell: *anyopaque) void {
                 // Every kind that lives in a page begins with its header.
@@ -1538,32 +1582,30 @@ pub const Runtime = struct {
         trace(&none, obj);
     }
 
-    /// A task's stack is about to change: if marking has traced it, trace it again when marking ends.
+    /// A task's stack is about to change: if marking has been there, it must look again.
     fn touch(rt: *Runtime, task: *Task) void {
-        if (rt.gc.phase != .marking or !task.src.obj.marked() or task.retrace) return;
+        if (task.retrace or !task.src.obj.marked()) return;
         task.retrace = true;
         rt.retrace.push(task);
     }
 
     /// Whether the last collection left anything to sweep.
     fn unswept(rt: *const Runtime) bool {
-        return rt.sweeping.len() > 0 or rt.heap.pages.unswept > 0;
+        return rt.sweeping.len() + rt.sweeping_old.len() + rt.heap.pages.unswept > 0;
     }
-    /// Sweep up to `budget` pages, and as many large objects: survivors go
-    /// back on the heap's list, unmarked.
+    /// Sweep up to `budget` pages, and as many large objects: what is marked
+    /// is old now.
     fn sweep(rt: *Runtime, budget: usize) void {
         rt.heap.pages.sweep(budget);
-        for (0..@min(budget, rt.sweeping.len())) |_| {
-            const obj = rt.sweeping.pop().?;
-            if (obj.flags.marked) {
-                obj.flags.marked = false;
-                rt.heap.large.push(obj);
-            } else rt.freeObj(obj);
+        for (0..@min(budget, rt.sweeping.len() + rt.sweeping_old.len())) |_| {
+            const obj = rt.sweeping.pop() orelse rt.sweeping_old.pop().?;
+            if (obj.marked()) rt.heap.large_old.push(obj) else rt.freeObj(obj);
         }
     }
 
     const Cycle = struct {
         phase: enum { idle, marking, closing } = .idle,
+        major: bool = true,
         live: Live = .{},
         /// Open handles found reachable.
         open: usize = 0,

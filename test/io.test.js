@@ -388,8 +388,12 @@ task main() -> Unit {
   assert.equal(r.stdout, 'a list of 20001\n', r.stderr);
   const collections = r.stderr.split('\n').filter((line) => line.startsWith('gc: live '));
   assert.ok(collections.length >= 50, `${collections.length} collections`);
-  const live = Math.max(...collections.map((line) => Number(line.match(/, (\d+)KB/)[1])));
-  assert.ok(live < 4096, `a collection found ${live} KB in use`);
+  const live = (lines) => Math.max(...lines.map((line) => Number(line.match(/live (\d+)KB/)[1])));
+  const major = collections.filter((line) => line.includes('major'));
+  assert.ok(major.length >= 5, `${major.length} major collections`);
+  assert.ok(live(major) < 1024, `a major collection found ${live(major)} KB in use`);
+  // Minor collections keep what has died since it was found in use.
+  assert.ok(live(collections) < 8192, `${live(collections)} KB were taken to be in use`);
 });
 
 test('what a growing map takes makes a collection due', { skip: process.platform === 'win32', timeout: 60000 }, () => {

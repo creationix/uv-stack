@@ -23,24 +23,24 @@ pub const Obj = extern struct {
     flags: packed struct(u8) {
         /// Not in a page: on the heap's list of large objects, with its mark here.
         large: bool = false,
-        marked: bool = false,
+        mark: u2 = 0,
         /// On the heap's pinned list, which holds each object at most once.
         listed: bool = false,
         /// Visited by the stress check that marking missed nothing.
         seen: bool = false,
-        _: u4 = 0,
+        _: u3 = 0,
     } = .{},
     /// Nonzero while native code (an in-flight request) refers to the object.
     pins: u32 = 0,
 
     pub fn marked(obj: *const Obj) bool {
-        return if (obj.flags.large) obj.flags.marked else pages.marked(obj);
+        return if (obj.flags.large) obj.flags.mark == pages.epoch() else pages.marked(obj);
     }
     /// Mark the object. False if it was marked already.
     pub fn mark(obj: *Obj) bool {
         if (!obj.flags.large) return pages.mark(obj);
-        if (obj.flags.marked) return false;
-        obj.flags.marked = true;
+        if (obj.flags.mark == pages.epoch()) return false;
+        obj.flags.mark = pages.epoch();
         return true;
     }
 };
@@ -131,15 +131,18 @@ comptime {
 /// values a guest produces. Everything else is on the list of large objects.
 pub const Heap = struct {
     pages: pages.Pages = .{},
+    /// The large objects made since the last collection, and those it found.
     large: util.Vec(*Obj) = .{},
+    large_old: util.Vec(*Obj) = .{},
     /// Every object pinned since the last collection, so finding the roots
     /// native code holds needs no walk over the whole heap.
     pinned: util.Vec(*Obj) = .{},
-    /// Objects marked but not yet traced, while a collection marks.
+    /// Objects marked but not yet traced. Between collections, those are new
+    /// objects that an old one has come to refer to, for the next to trace.
     gray: util.Vec(*Obj) = .{},
-    /// How a new object starts: unmarked, or while a collection marks,
-    /// marked and queued for tracing, since what it holds may be on no
-    /// stack by the time marking ends; once marking is done, marked.
+    /// How a new object starts: unmarked, which is to say young, or while a
+    /// collection marks, marked and queued for tracing, since what it holds may
+    /// be on no stack by the time marking ends; once marking is done, marked.
     color: enum { white, gray, black } = .white,
     /// Bytes allocated since the last collection.
     recent: usize = 0,
@@ -147,7 +150,6 @@ pub const Heap = struct {
     pause_at: usize = std.math.maxInt(usize),
     /// The instructions left to the task that is running, if one is.
     fuel: ?*u64 = null,
-    live: usize = 0,
     /// Shared, permanently pinned values for field-free cases with small tags (None, plain enum cases).
     nullary: [8]?*Variant = @splat(null),
     /// False under UVSTACK_GC_STRESS=1: every object is then its own malloc block,
@@ -180,16 +182,22 @@ pub const Heap = struct {
     }
     /// Keep `obj` alive while native code refers to it; `unpin` releases it.
     pub fn pin(h: *Heap, obj: *Obj) void {
-        h.shade(obj);
+        h.root(obj);
         obj.pins += 1;
         if (obj.flags.listed) return;
         obj.flags.listed = true;
         h.pinned.push(obj);
     }
-    /// The write barrier: call it with a reference stored where marking may
-    /// already have looked, in existing storage, a source or handle. While a
-    /// collection marks, the object is queued so marking cannot miss it.
-    pub inline fn shade(h: *Heap, obj: *Obj) void {
+    /// The write barrier: call it whenever a reference to `obj` is stored in
+    /// `into` after that was made. Marking does not look again at what is
+    /// marked, in this collection or a later minor one, so the reference is
+    /// queued.
+    pub inline fn shade(h: *Heap, into: *const Obj, obj: *Obj) void {
+        if (into.marked() and obj.mark()) h.gray.push(obj);
+    }
+    /// `obj` is now a root. A collection starts from every root, so this
+    /// matters only while one marks.
+    pub fn root(h: *Heap, obj: *Obj) void {
         if (h.color == .gray and obj.mark()) h.gray.push(obj);
     }
     /// Color a new object for the collection under way, if any.

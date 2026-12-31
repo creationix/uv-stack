@@ -1,11 +1,12 @@
 //! Where small objects live: 64 KB pages of equal cells, with the collector's
 //! marks in the page's header rather than in the objects.
 //!
-//! A page has two bitmaps, with a bit for each 16 bytes, set where a cell in
-//! use begins. `live` says what the last collection found; `mark` is what the
-//! one under way has found so far. Ending a collection swaps the two, so
-//! nothing visits a dead object, and a cell whose `live` bit is clear is free
-//! once a page has been swept.
+//! A page has two bitmaps, with a bit for each 16 bytes, set where a marked
+//! cell begins. Marks stay set when a collection ends: what it found is old,
+//! and what has been allocated since is not marked. A minor collection adds to
+//! them. A major one starts over in the other bitmap, and until it ends the
+//! first still says which cells are in use. Nothing ever visits a dead object:
+//! a cell that is not marked is free once its page has been swept.
 const std = @import("std");
 const util = @import("util.zig");
 
@@ -16,16 +17,21 @@ const chunk_pages = 16;
 const words = page_size / granule / 64;
 pub const classes = small_max / granule + 1;
 
-/// Which of a page's bitmaps is `mark`; the other is `live`.
+/// Which bitmap marks go to.
 var marking: u1 = 0;
+/// What a large object, which has its mark in its header, has there when it is
+/// marked: 1 or 2. A new one has 0.
+pub fn epoch() u2 {
+    return @as(u2, marking) + 1;
+}
 
 pub const Page = struct {
     bits: [2][words]u64 = @splat(@splat(0)),
     /// The next page of its class with free cells, or the next free page.
     next: ?*Page = null,
     cell: u32 = 0,
-    /// How many cells are marked.
-    marks: u32 = 0,
+    /// How many cells are marked in each bitmap.
+    marks: [2]u32 = @splat(0),
 
     const first = std.mem.alignForward(usize, @sizeOf(Page), granule);
 
@@ -54,7 +60,7 @@ pub fn mark(ptr: *const anyopaque) bool {
     const bit = @as(u64, 1) << @intCast(i % 64);
     if (word.* & bit != 0) return false;
     word.* |= bit;
-    p.marks += 1;
+    p.marks[marking] += 1;
     return true;
 }
 
@@ -63,6 +69,8 @@ pub const Pages = struct {
     runs: [classes]Run = @splat(.{}),
     /// Swept pages of each class that have free cells and no run yet.
     avail: [classes]?*Page = @splat(null),
+    /// Which bitmap says what is in use.
+    used: u1 = 0,
     /// Every page that has a class; the first `unswept` still wait for the sweep.
     all: util.Vec(*Page) = .{},
     unswept: usize = 0,
@@ -89,7 +97,7 @@ pub const Pages = struct {
             // The next run in the page the last one was in.
             if (run.end < run.page_end) {
                 const page = Page.of(@ptrFromInt(run.end));
-                const live = &page.bits[~marking];
+                const live = &page.bits[h.used];
                 const base = @intFromPtr(page);
                 var at = run.end - base;
                 const end = run.page_end - base;
@@ -135,10 +143,15 @@ pub const Pages = struct {
         }
     }
 
-    /// Marking has ended: what it did not mark is free, once swept.
-    pub fn flip(h: *Pages) void {
+    /// Forget every mark: a major collection begins.
+    pub fn restart(h: *Pages) void {
         std.debug.assert(h.unswept == 0);
         marking = ~marking;
+    }
+    /// Marking has ended: what is not marked is free, once swept.
+    pub fn finish(h: *Pages) void {
+        std.debug.assert(h.unswept == 0);
+        h.used = marking;
         h.runs = @splat(.{});
         h.avail = @splat(null);
         h.unswept = h.all.len();
@@ -148,13 +161,15 @@ pub const Pages = struct {
         for (0..@min(budget, h.unswept)) |_| {
             h.unswept -= 1;
             const page = h.all.slice()[h.unswept];
-            page.bits[marking] = @splat(0);
-            const marks = page.marks;
-            page.marks = 0;
+            if (page.marks[~marking] > 0) {
+                page.bits[~marking] = @splat(0);
+                page.marks[~marking] = 0;
+            }
+            const marks = page.marks[marking];
             if (h.poison) {
                 var at: usize = Page.first;
                 while (at < page.end()) : (at += page.cell) {
-                    if (!Page.get(&page.bits[~marking], at)) @memset(@as([*]u8, @ptrFromInt(@intFromPtr(page) + at))[0..page.cell], 0xaa);
+                    if (!Page.get(&page.bits[marking], at)) @memset(@as([*]u8, @ptrFromInt(@intFromPtr(page) + at))[0..page.cell], 0xaa);
                 }
             }
             if (marks == 0) {
@@ -182,38 +197,40 @@ pub const Pages = struct {
 };
 
 test "cells survive a collection when marked and come back when not" {
-    var h: Pages = .{};
+    var h: Pages = .{ .used = marking };
     var kept: util.Vec([*]u8) = .{};
     defer kept.deinit();
     var rng = std.Random.DefaultPrng.init(1);
-    for (0..6) |round| {
+    for (0..9) |round| {
+        const old = kept.len();
         // Fill cells of every class, keep a fifth of them.
-        for (0..40_000) |_| {
+        for (0..30_000) |_| {
             const size = rng.random().intRangeAtMost(usize, 9, small_max);
             const cell = h.alloc(size);
             @memset(cell[0..size], @truncate(size));
             cell[1] = @truncate(round);
             if (rng.random().uintLessThan(u8, 5) == 0) kept.push(cell);
         }
+        const major = round % 3 == 2;
+        if (major) {
+            // Drop half of what was kept.
+            kept.list.shrinkRetainingCapacity(kept.len() / 2);
+            h.restart();
+        }
         var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
         defer seen.deinit(util.gpa);
-        for (kept.slice()) |cell| {
+        for (kept.slice(), 0..) |cell, i| {
             // Nothing else was given a kept cell.
             const got = seen.getOrPut(util.gpa, @intFromPtr(cell)) catch util.oom();
             try std.testing.expect(!got.found_existing);
             try std.testing.expect(cell[0] == cell[2] and cell[0] == cell[8]);
-            try std.testing.expect(mark(cell) and !mark(cell) and marked(cell));
+            // Only a major collection forgets what is old.
+            try std.testing.expectEqual(!major and i < old, marked(cell));
+            try std.testing.expectEqual(!major and i < old, !mark(cell));
+            try std.testing.expect(marked(cell));
         }
-        h.flip();
-        if (round % 2 == 0) h.sweep(std.math.maxInt(usize)) else {
-            for (0..100) |_| kept.push(blk: {
-                const cell = h.alloc(48);
-                @memset(cell[0..48], 48);
-                break :blk cell;
-            });
-            h.sweep(std.math.maxInt(usize));
-        }
-        // Drop half of what was kept.
-        kept.list.shrinkRetainingCapacity(kept.len() / 2);
+        h.finish();
+        h.sweep(if (round % 2 == 0) std.math.maxInt(usize) else 3);
+        h.sweep(std.math.maxInt(usize));
     }
 }
