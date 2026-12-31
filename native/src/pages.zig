@@ -46,6 +46,19 @@ pub const Page = struct {
         const i = offset / granule;
         return bitmap[i / 64] >> @intCast(i % 64) & 1 != 0;
     }
+    /// Where the first marked cell from `offset` on begins, or `to`.
+    fn nextMarked(bitmap: *const [words]u64, offset: usize, to: usize) usize {
+        if (offset >= to) return to;
+        const from = offset / granule;
+        var i = from / 64;
+        var word = bitmap[i] & @as(u64, std.math.maxInt(u64)) << @intCast(from % 64);
+        while (word == 0) {
+            i += 1;
+            if (i * 64 * granule >= to) return to;
+            word = bitmap[i];
+        }
+        return @min(to, (i * 64 + @ctz(word)) * granule);
+    }
     /// One past the last whole cell.
     fn end(p: *const Page) usize {
         return first + (page_size - first) / p.cell * p.cell;
@@ -111,8 +124,7 @@ pub const Pages = struct {
                 const end = run.page_end - base;
                 while (at < end and Page.get(live, at)) at += cell;
                 run.at = base + at;
-                while (at < end and !Page.get(live, at)) at += cell;
-                run.end = base + at;
+                run.end = base + Page.nextMarked(live, at, end);
                 if (run.at < run.end) {
                     defer run.at += cell;
                     return @ptrFromInt(run.at);

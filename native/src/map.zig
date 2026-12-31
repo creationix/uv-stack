@@ -58,8 +58,13 @@ pub const Map = extern struct {
         m.keep(h, s);
     }
     /// Add to the end of an array.
-    pub inline fn push(m: *Map, h: *Heap, v: Value) void {
-        m.put(h, Int, .{}, .{ .int = m.len }, v);
+    pub fn push(m: *Map, h: *Heap, v: Value) void {
+        const s = m.store orelse return m.put(h, Int, .{}, .{ .int = 0 }, v);
+        const to = if (s.used < s.cap) s else m.relist(h, s);
+        to.values()[to.used] = v;
+        to.used += 1;
+        m.len += 1;
+        if (m.val_ref) h.shade(&to.obj, v.obj);
     }
     /// Take the last value off an array.
     pub fn pop(m: *Map) ?Value {
