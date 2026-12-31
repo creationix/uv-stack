@@ -34,8 +34,8 @@ What changed:
   which left 10 ms, and 76 ms with 100,000 connections. Marking then went incremental: new objects are
   marked, the few places that store a reference into an existing object (map and set inserts, event
   posts, a handle's fields, pins, closes) mark it, and a task that runs after marking has traced it is
-  traced again in one short pause at the end. Arrays, variants and blobs never change once filled, so
-  they need no barrier. Marking is paced by allocation, stops a slice after 0.5 ms once it has kept up,
+  traced again in one short pause at the end. Lists, records, variants and blobs never change once filled, so
+  they need no barrier. (An `Array` and an `object`, which came later, do change, and have one.) Marking is paced by allocation, stops a slice after 0.5 ms once it has kept up,
   and traces large maps 64 entries at a time. The longest slice is now 0.67 ms at 10,000 connections
   and 1.1 ms at 100,000, and the pause 36 µs. Under `UVSTACK_GC_STRESS=1` two checks run: between
   turns, nothing traced may refer to anything unmarked, except a task waiting to be traced again; and

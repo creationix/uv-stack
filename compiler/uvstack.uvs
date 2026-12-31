@@ -350,7 +350,7 @@ fn is_digit(c: Int) -> Bool { c >= 48 && c <= 57 }
 
 /// A letter, a digit or an underscore.
 fn is_word(c: Int) -> Bool {
-  c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || is_digit(c)
+  if c >= 97 { c <= 122 } else { c >= 65 && c <= 90 || c == 95 || is_digit(c) }
 }
 
 /// The value of a hex digit, or -1.
@@ -5117,16 +5117,16 @@ fn improve(function: Function) -> Option<Function> {
     code = Array.from_list(now.code)
     changed = true
   }
-  let targeted = Set<Int>.new()
-  for ins in code { for to in targets(ins) { targeted.insert(to) } }
+  let targeted = flags(code.len() + 1)
+  for ins in code { mark_targets(ins, targeted) }
   for range in now.cleanups {
-    targeted.insert(range.start)
-    targeted.insert(range.end)
-    targeted.insert(range.handler)
+    targeted[range.start] = true
+    targeted[range.end] = true
+    targeted[range.handler] = true
   }
   for range in now.masked {
-    targeted.insert(range.start)
-    targeted.insert(range.end)
+    targeted[range.start] = true
+    targeted[range.end] = true
   }
   for i in code.len() { if rewrite(code, targeted, i) { changed = true } }
   if changed { Some(compact(now, code)) } else { None }
@@ -5138,12 +5138,38 @@ fn instruction_at(code: Array<Ins>, i: Int) -> Ins {
   if i >= 0 && i < code.len() { code[i] } else { Ins.Gone }
 }
 
-/// Where an instruction can jump to.
+/// So many flags, none of them set.
+fn flags(count: Int) -> Array<Bool> {
+  let made = Array<Bool>.new()
+  for _ in count { made.push(false) }
+  made
+}
+
+/// Set the flag of each place that an instruction can jump to.
+fn mark_targets(ins: Ins, marks: Array<Bool>) -> Unit {
+  let to = one_target(ins)
+  if to >= 0 { marks[to] = true } else if to == several() { for each in targets(ins) { marks[each] = true } }
+}
+
+/// The one place that an instruction can jump to, -1 if there is none, or `several()`.
+fn one_target(ins: Ins) -> Int {
+  match ins {
+    Jump(to) => to
+    JumpIf(_, to) => to
+    JumpWhen(_, to) => to
+    Switch(_, _) => several()
+    Select(_, _, _) => several()
+    Await(_, _) => several()
+    Wait(_) => several()
+    _ => -1
+  }
+}
+
+fn several() -> Int { -2 }
+
+/// Where an instruction that can go to several places does.
 fn targets(ins: Ins) -> List<Int> {
   match ins {
-    Jump(to) => [to]
-    JumpIf(_, to) => [to]
-    JumpWhen(_, to) => [to]
     Switch(_, all) => all
     Select(_, other, arrows) => {
       let all = Array.from_list([other])
@@ -5239,16 +5265,13 @@ fn moved_ranges(ranges: List<Range>, moved: Array<Int>) -> List<Range> {
 /// A jump to a JMP goes straight to where that one goes.
 fn thread_jumps(code: Array<Ins>) -> Bool {
   let mut changed = false
-  let moved = Array<Int>.new() // only what the instruction at hand jumps to
-  for _ in code.len() { moved.push(-1) }
+  let moved = Array<Int>.new() // where a jump to each instruction ends up
+  for i in code.len() { moved.push(if jump_target(code[i]) < 0 { i } else { follow(code, i) }) }
   for i in code.len() {
     let ins = code[i]
-    let mut differs = false
-    for to in targets(ins) {
-      let end = follow(code, to)
-      moved[to] = end
-      if end != to { differs = true }
-    }
+    let to = one_target(ins)
+    let mut differs = to >= 0 && moved[to] != to
+    if to == several() { for each in targets(ins) { differs = differs || moved[each] != each } }
     if differs {
       code[i] = retarget(ins, moved)
       changed = true
@@ -5277,22 +5300,27 @@ fn jump_target(ins: Ins) -> Int {
 }
 
 fn remove_unreached(code: Array<Ins>, cleanups: List<Range>) -> Bool {
-  let reached = Set<Int>.new()
-  let queue = Array<Int>.new()
-  visit(0, reached, queue)
-  for range in cleanups { visit(range.handler, reached, queue) }
+  let reached = flags(code.len())
+  let queue = Array.from_list([0])
+  for range in cleanups { queue.push(range.handler) }
   let mut next = 0
   loop {
     if next >= queue.len() { break }
-    let i = queue[next]
-    let ins = code[i]
-    for to in targets(ins) { visit(to, reached, queue) }
-    if !ends(ins) && i + 1 < code.len() { visit(i + 1, reached, queue) }
+    let mut i = queue[next]
     next = next + 1
+    loop {
+      if i >= code.len() || reached[i] { break }
+      reached[i] = true
+      let ins = code[i]
+      let to = one_target(ins)
+      if to >= 0 { queue.push(to) } else if to == several() { for each in targets(ins) { queue.push(each) } }
+      if ends(ins) { break }
+      i = i + 1
+    }
   }
   let mut changed = false
   for i in code.len() {
-    if !reached.contains(i) {
+    if !reached[i] {
       code[i] = Ins.Gone
       changed = true
     }
@@ -5300,15 +5328,8 @@ fn remove_unreached(code: Array<Ins>, cleanups: List<Range>) -> Bool {
   changed
 }
 
-/// Put a number in the queue, the first time it is met.
-fn visit(number: Int, met: Set<Int>, queue: Array<Int>) -> Unit {
-  if met.contains(number) { return }
-  met.insert(number)
-  queue.push(number)
-}
-
 /// Try each rewrite on the instructions that begin at `i`.
-fn rewrite(code: Array<Ins>, targeted: Set<Int>, i: Int) -> Bool {
+fn rewrite(code: Array<Ins>, targeted: Array<Bool>, i: Int) -> Bool {
   let a = code[i]
   if a == Ins.Gone { return false }
   if jump_target(a) == i + 1 {
@@ -5316,7 +5337,7 @@ fn rewrite(code: Array<Ins>, targeted: Set<Int>, i: Int) -> Bool {
     return true
   }
   let b = instruction_at(code, i + 1)
-  let alone = b != Ins.Gone && !targeted.contains(i + 1) // `b` is only reached from `a`
+  let alone = b != Ins.Gone && !targeted[i + 1] // `b` is only reached from `a`
   let to = jump_target(b)
   if to >= 0 && alone {
     // A conditional jump over a jump is the opposite jump.
@@ -5331,11 +5352,11 @@ fn rewrite(code: Array<Ins>, targeted: Set<Int>, i: Int) -> Bool {
   if pushed != Pushed.Nothing {
     if drops(b) == pushed {
       if alone { return fuse(code, i, 2, Ins.Gone) }
-      targeted.insert(i + 2)
+      targeted[i + 2] = true
       return fuse(code, i, 1, Ins.Jump(i + 2))
     }
     if to >= 0 && alone && drops(instruction_at(code, to)) == pushed {
-      targeted.insert(to + 1)
+      targeted[to + 1] = true
       code[i] = Ins.Gone
       return fuse(code, i + 1, 1, Ins.Jump(to + 1))
     }
@@ -5346,7 +5367,7 @@ fn rewrite(code: Array<Ins>, targeted: Set<Int>, i: Int) -> Bool {
     (Number(value), Math(Add)) => fuse(code, i, 2, Ins.AddNumber(value))
     (Number(value), Math(Subtract)) => value >= -0x7fff_ffff_ffff_ffff && fuse(code, i, 2, Ins.AddNumber(-value))
     (Get(Scalar, slot), AddNumber(value)) => match instruction_at(code, i + 2) {
-      Set(Scalar, to) => to == slot && !targeted.contains(i + 2) && fuse(code, i, 3, Ins.Increase(slot, value))
+      Set(Scalar, to) => to == slot && !targeted[i + 2] && fuse(code, i, 3, Ins.Increase(slot, value))
       _ => false
     }
     (Not, JumpIf(when, to)) => fuse(code, i, 2, Ins.JumpIf(!when, to))
@@ -5431,126 +5452,140 @@ fn writes(ins: Ins) -> Int {
   }
 }
 
-/// The instructions that can come after instruction `i`, unless it traps.
-fn successors(code: Array<Ins>, i: Int) -> List<Int> {
-  let ins = code[i]
-  if ends(ins) || i + 1 >= code.len() { targets(ins) } else { targets(ins).append(i + 1) }
-}
-
-/// Each instruction that writes a slot with what is live after it, and the stores
-/// that write one that is not.
-record Live { after: List<Written>; dead: List<Int> }
-
-record Written { at: Int; live: List<Int> }
-
 /// The instructions from `start` up to `end`, which run in order. `live` and
 /// `written` are slots: those live at the start, and those that it writes.
-record Straight { start: Int; end: Int; live: Set<Int>; written: Set<Int>; before: Array<Straight>; guarded: Array<Straight> }
+/// `before` are the blocks that go on to this one, `guarded` those that unwind to it.
+object Straight {
+  start: Int
+  mut end: Int
+  handler: Int // where a trap in it unwinds to, or -1
+  live: Set<Int>
+  written: Set<Int>
+  before: Array<Straight>
+  guarded: Array<Straight>
+}
+
+/// Something to look at again: `slot` was found to be live at the start of `block`.
+record Found { block: Straight; slot: Int }
 
 /// Where control can come in, or a range of a table begins or ends: from each
 /// of these to the next, instructions run in order and unwind to one place.
-fn block_starts(code: Array<Ins>, cleanups: List<Range>) -> List<Int> {
-  let starts = Set<Int>.new()
-  starts.insert(0)
+fn block_starts(code: Array<Ins>, cleanups: List<Range>) -> Array<Bool> {
+  let starts = flags(code.len() + 1)
+  starts[0] = true
   for range in cleanups {
-    starts.insert(range.start)
-    starts.insert(range.end)
-    starts.insert(range.handler)
+    starts[range.start] = true
+    starts[range.end] = true
+    starts[range.handler] = true
   }
-  let mut i = 0
-  for ins in code {
-    i = i + 1
-    let to = targets(ins)
-    for start in to { starts.insert(start) }
-    if to.len() > 0 || ends(ins) { starts.insert(i) }
+  for i in code.len() {
+    let ins = code[i]
+    let to = one_target(ins)
+    if to != -1 { mark_targets(ins, starts) }
+    if to != -1 || ends(ins) { starts[i + 1] = true }
   }
-  let made = Array<Int>.new()
-  for at in code.len() { if starts.contains(at) { made.push(at) } }
-  made.to_list()
+  starts
 }
 
+fn handler_at(cleanups: List<Range>, i: Int) -> Int {
+  for range in cleanups { if range.start <= i && i < range.end { return range.handler } }
+  -1
+}
+
+/// The stores that write a slot which is not live after them. If `clashes` is given,
+/// each instruction that writes a slot adds what is live after it, as slot * width + other.
+///
 /// This finds what is live at the start of each block first, going back from
 /// the blocks that read a slot to those that do not write it, and then goes
 /// back through the instructions of each.
-fn liveness(code: Array<Ins>, cleanups: List<Range>) -> Live {
+fn liveness(code: Array<Ins>, cleanups: List<Range>, clashes: Option<Set<Int>>, width: Int) -> List<Int> {
   let starts = block_starts(code, cleanups)
   let blocks = Array<Straight>.new()
-  let number = Array<Int>.new() // of the block that an instruction is in
-  for k in starts.len() {
-    let end = if k + 1 < starts.len() { starts[k + 1] } else { code.len() }
-    blocks.push(Straight(
-      start = starts[k], end = end, live = Set<Int>.new(), written = Set<Int>.new(),
-      before = Array<Straight>.new(), guarded = Array<Straight>.new() // the blocks that go on to this one, or unwind to it
-    ))
-    for _ in end - starts[k] { number.push(k) }
+  let block_of = Array<Straight>.new() // each instruction's
+  for i in code.len() {
+    if starts[i] {
+      blocks.push(Straight(
+        start = i, end = i, handler = handler_at(cleanups, i), live = Set<Int>.new(), written = Set<Int>.new(),
+        before = Array<Straight>.new(), guarded = Array<Straight>.new()
+      ))
+    }
+    let block = blocks[blocks.len() - 1]
+    block.end = i + 1
+    block_of.push(block)
   }
-  let queue = Array<(Straight, Int)>.new()
+  let queue = Array<Found>.new()
   for block in blocks {
     for at in block.end - block.start {
       let ins = code[block.start + at]
       let read = reads(ins)
       if read >= 0 && !block.written.contains(read) { make_live(queue, block, read) }
-      match waits_for(ins) {
-        Some(events) => for event in events { if !block.written.contains(event.slot) { make_live(queue, block, event.slot) } }
-        None => {}
+      match ins {
+        Wait(events) => for event in events { if !block.written.contains(event.slot) { make_live(queue, block, event.slot) } }
+        _ => {}
       }
       let slot = writes(ins)
       if slot >= 0 { block.written.insert(slot) }
     }
-    for next in successors(code, block.end - 1) { blocks[number[next]].before.push(block) }
-    for range in cleanups {
-      if range.start <= block.start && block.start < range.end { blocks[number[range.handler]].guarded.push(block) }
-    }
+    let last = code[block.end - 1]
+    let to = one_target(last)
+    if to >= 0 { block_of[to].before.push(block) } else if to == several() { for each in targets(last) { block_of[each].before.push(block) } }
+    if !ends(last) && block.end < code.len() { block_of[block.end].before.push(block) }
+    if block.handler >= 0 { block_of[block.handler].guarded.push(block) }
   }
   let mut next = 0
   loop {
     if next == queue.len() { break }
-    let (block, slot) = queue[next]
-    for from in block.before { if !from.written.contains(slot) { make_live(queue, from, slot) } }
-    for from in block.guarded { make_live(queue, from, slot) }
+    let found = queue[next]
+    for from in found.block.before { if !from.written.contains(found.slot) { make_live(queue, from, found.slot) } }
+    for from in found.block.guarded { make_live(queue, from, found.slot) }
     next = next + 1
   }
-  let after = Array<Written>.new()
   let dead = Array<Int>.new()
   for block in blocks {
     let now = Set<Int>.new()
-    let held = Set<Int>.new() // live all through, for the handler
-    for next in successors(code, block.end - 1) { for slot in blocks[number[next]].live.values() { now.insert(slot) } }
-    for range in cleanups {
-      if range.start <= block.start && block.start < range.end {
-        for slot in blocks[number[range.handler]].live.values() { held.insert(slot) }
-      }
-    }
+    let last = code[block.end - 1]
+    let to = one_target(last)
+    if to >= 0 { add_all(now, block_of[to].live) } else if to == several() { for each in targets(last) { add_all(now, block_of[each].live) } }
+    if !ends(last) && block.end < code.len() { add_all(now, block_of[block.end].live) }
     for at in block.end - block.start by -1 {
       let i = block.start + at
       let ins = code[i]
       let slot = writes(ins)
       let read = reads(ins)
       if slot >= 0 && read < 0 && !now.contains(slot) { dead.push(i) }
-      if i == block.end - 1 { for kept in held.values() { now.insert(kept) } }
+      // What the handler reads is live all through.
+      if i == block.end - 1 && block.handler >= 0 { add_all(now, block_of[block.handler].live) }
       if slot >= 0 {
-        after.push(Written(at = i, live = now.values()))
-        if !held.contains(slot) { now.remove(slot) }
+        match clashes {
+          Some(clashes) => for other in now.values() {
+            clashes.insert(slot * width + other)
+            clashes.insert(other * width + slot)
+          }
+          None => {}
+        }
+        if block.handler < 0 || !block_of[block.handler].live.contains(slot) { now.remove(slot) }
       }
       if read >= 0 { now.insert(read) }
-      match waits_for(ins) {
-        Some(events) => for event in events { now.insert(event.slot) }
-        None => {}
+      match ins {
+        Wait(events) => for event in events { now.insert(event.slot) }
+        _ => {}
       }
     }
   }
-  Live(after = after.to_list(), dead = dead.to_list())
+  dead.to_list()
 }
 
-fn make_live(queue: Array<(Straight, Int)>, block: Straight, slot: Int) -> Unit {
+fn add_all(to: Set<Int>, from: Set<Int>) -> Unit { for each in from.values() { to.insert(each) } }
+
+fn make_live(queue: Array<Found>, block: Straight, slot: Int) -> Unit {
   if block.live.contains(slot) { return }
   block.live.insert(slot)
-  queue.push((block, slot))
+  queue.push(Found(block = block, slot = slot))
 }
 
 /// A store that nothing reads again only drops its value.
 fn remove_dead_stores(code: Array<Ins>, cleanups: List<Range>) -> Bool {
-  let dead = liveness(code, cleanups).dead
+  let dead = liveness(code, cleanups, None, 0)
   for i in dead {
     code[i] = match code[i] {
       Set(half, _) => Ins.Drop(half)
@@ -5576,13 +5611,7 @@ fn share_slots(function: Function) -> Function {
       None => {}
     }
   }
-  for each in liveness(code, function.cleanups).after {
-    let slot = writes(code[each.at])
-    for other in each.live {
-      clashes.insert(slot * width + other)
-      clashes.insert(other * width + slot)
-    }
-  }
+  liveness(code, function.cleanups, Some(clashes), width)
   let moved = Array<Int>.new()
   let sharing = Array<Array<Int>>.new() // the locals of each new slot
   let types = Array<Int>.new()

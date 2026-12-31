@@ -48,7 +48,22 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
   `for x in a` visits an array too. It reads the length once, so what the loop pushes is not visited.
 - `xs[i]` reads an item of a `List`, an `Array` or `Bytes`, and stops the program with `IndexOutOfRange` when there is none. `get` still gives an `Option`. `a[i] = x` replaces an item of an `Array`. A `Map` has only `get`, since a missing key is ordinary.
-- **Breaking:** `Array` is now a built-in type name.
+- An `object` is like a record, but it is shared, and its `mut` fields change:
+
+  ```uvs
+  object Cursor {
+    text: Bytes
+    mut at: Int
+  }
+
+  fn next(from: Cursor) -> Int {
+    from.at = from.at + 1
+    from.text[from.at - 1].to_int()
+  }
+  ```
+
+  Passing an object passes the same object, and `==` asks whether two are the same one. A record is still a value that never changes, and is still what goes in a message or a map's key: an object is neither. Before, state that several functions change had to live in a `Map` or an `Array`, which could only hold one type.
+- **Breaking:** `Array` is now a built-in type name, and `object` is a keyword.
 - An enum none of whose cases has a field costs no more than an `Int`. Its values are numbers, on the stack, in a record's field, in a list or as a map's key, where each used to be a reference to an object. So a set of names is best written as an enum, not as strings or as numbers with a comment:
 
   ```uvs
@@ -86,6 +101,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
   - `EQ` compares two scalars of one type. It takes the place of `EQ_INT`, `EQ_BOOL` and `EQ_BYTE`. `JEQ` and `JNE` do the same with a jump, in place of `JIEQ` and `JINE`, which took only Ints.
   - **New:** `IS T case` tells whether a value holds a case, and leaves no fields to drop.
   - **New:** `SELECT T other case:target ...` is a `SWITCH` for some of the cases. The others go to one place with nothing on the stack, so a `match` with a `_` arm needs no code to drop the fields of the cases it doesn't name. The UVStack compiler's module went from 108,439 bytes to 86,991 with these, and with its own instructions written as an enum.
+  - **New:** the type tag `1D` is an object. `PUT` and `PUTR` change one of its fields; `RECORD`, `FIELD` and `FIELDR` make one and read it as they do a record.
 
 ### Examples
 
@@ -107,6 +123,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 ### Compiler
 
+- The JavaScript compiler takes about half the CPU time it did to compile the UVStack compiler. It finds which locals are live for whole blocks before single instructions, keeps them as bits, looks an import up by its key instead of searching the catalog, and reads a token without copying the rest of the source. Its output is unchanged.
 - The compiler works out which locals each instruction may still read, as the verifier does for the collector, including a trap's path to its cleanup handler. A store nothing reads again is removed, such as a wait arm's binding of a field that is used once from the stack, and locals of the same type that are never live together share a slot. Over the examples and the UVBox applets, modules shrink from 17,120 to 16,806 bytes and 2,955 to 2,863 instructions, and the locals they declare from 330 to 209. A parked task's frames are smaller by as much: the echo task's goes from 7 slots to 3. Run times are unchanged within measurement noise. No change to the language or the bytecode.
 - Checking whether a type has a wire schema, can be a map or set key, or can hold a reference takes time in proportion to the declarations. It used to double with each declaration that used another one twice, in the compiler and in the VM's verifier, so sixty such declarations never finished.
 - A pair of the pair before it, such as `let b = (a, a)`, no longer doubles the cost of every pair after it. The compiler and the VM's verifier named a type by a string spelled out from its parts, twice as long each time: 24 such lines took 471 MB to compile and 197 MB to verify, and 26 stopped the compiler with an internal error. A type is now found by its parts, and sixty such lines verify in 3 MB. Modules compile to the same bytes as before. A message that names a type stops after 200 characters. In the JavaScript API a type from `types` has no `sig`: compare two with `===` and print one with `types.show`.
