@@ -3,10 +3,12 @@
 // interpreted, and no other option is recognised.
 task main() -> Unit {
   let all = args()
-  let trailing = all.get(0) != Some("-n")
-  let words = if trailing { all } else { all.slice(1, all.len()) }
-  let line = String.join(words, " ")
-  let text = if trailing { "\(line)\n" } else { line }
+  let text = if all.len() > 0 && all[0] == "-n" {
+    String.join(all.slice(1, all.len()), " ")
+  } else {
+    let line = String.join(all, " ")
+    "\(line)\n"
+  }
 
   let out = io.stdout()
   let writing = out.write(text.bytes())

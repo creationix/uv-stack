@@ -165,15 +165,22 @@ test('wc, head, tee', () => {
   fs.writeFileSync(path.join(dir, 'nums'), nums);
   assert.equal(applet('wc', ['-l', '-c', 'nums'], { cwd: dir }).text, `1000 ${nums.length} nums\n`);
   assert.equal(applet('wc', ['-c'], { input: nums }).text, `${nums.length}\n`);
-  assert.equal(applet('wc', []).status, 2);
+  assert.equal(applet('wc', ['-w'], { input: ' one\ttwo\r\n\n three\u00a0still \v\f' }).text, '3\n');
+  assert.equal(applet('wc', ['-cw', 'nums'], { cwd: dir }).text, `1000 ${nums.length} nums\n`);
+  assert.equal(applet('wc', [], { input: 'a b\nc' }).text, '1 3 5\n');
+  // A word may run from one chunk into the next.
+  assert.equal(applet('wc', ['-lw'], { input: `${'x'.repeat(300_000)} ${'yz '.repeat(100_000)}` }).text, '0 100001\n');
+  for (const bad of [['-m'], ['-lm'], ['a', 'b']]) assert.equal(applet('wc', bad).status, 2);
   assert.equal(applet('head', [], { input: nums }).text, nums.split('\n').slice(0, 10).join('\n') + '\n');
   assert.equal(applet('head', ['-n', '2', 'nums'], { cwd: dir }).text, '1\n2\n');
   assert.equal(applet('head', ['-c', '3'], { input: nums }).text, '1\n2');
   assert.equal(applet('head', ['-c', '0'], { input: nums }).text, '');
-  assert.equal(applet('head', ['-n', 'x']).status, 2);
+  for (const bad of [['-n', 'x'], ['-n'], ['-x'], ['nums', '-n', '1']]) assert.equal(applet('head', bad).status, 2);
   const t1 = path.join(dir, 't1');
   assert.equal(applet('tee', [t1], { input: 'abc' }).text, 'abc');
   assert.equal(applet('tee', ['-a', t1], { input: 'def' }).text, 'def');
+  assert.equal(applet('tee', [path.join(dir, 'none', 't'), t1 + 'b'], { input: 'xyz' }).status, 1); // one fails, the other is written
+  assert.equal(fs.readFileSync(t1 + 'b', 'utf8'), 'xyz');
   assert.equal(fs.readFileSync(t1, 'utf8'), 'abcdefdef'); // applet() runs packed and unpacked: -a appends twice
 });
 

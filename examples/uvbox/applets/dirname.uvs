@@ -13,19 +13,17 @@ task main() -> Unit {
       let parent = trim_slashes(path.slice(0, i))
       if parent.is_empty() { b"/" } else { parent }
     }
-    None => if !path.is_empty() && path.get(0) == Some(47) { b"/" } else { b"." }
+    None => if !path.is_empty() && path[0] == 47 { b"/" } else { b"." }
   }
   print(text(dir))
 }
 
 /// `bytes` without its trailing slashes.
 fn trim_slashes(bytes: Bytes) -> Bytes {
-  let mut end = bytes.len()
-  loop {
-    if end == 0 || bytes.get(end - 1) != Some(47) { break } // '/'
-    end = end - 1
+  for i in bytes.len() by -1 {
+    if bytes[i] != 47 { return bytes.slice(0, i + 1) } // '/'
   }
-  bytes.slice(0, end)
+  b""
 }
 
 /// Paths come from UTF-8 arguments, and splitting at "/" keeps them UTF-8.

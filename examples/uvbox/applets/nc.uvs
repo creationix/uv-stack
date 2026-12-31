@@ -11,11 +11,8 @@
 task main() -> Unit {
   let given = args()
   if given.len() != 2 { usage() }
-  let first = match given.get(0) {
-    Some(a) => a
-    None => usage()
-  }
-  let conn = if first == "-l" { accept(port(given.get(1))) } else { connect(first, port(given.get(1))) }
+  let port = port(given[1])
+  let conn = if given[0] == "-l" { accept(port) } else { connect(given[0], port) }
   defer conn.close()
 
   let sending = spawn send(io.stdin(), conn)
@@ -96,12 +93,9 @@ task accept(port: Int) -> TcpStream {
   }
 }
 
-fn port(text: Option<String>) -> Int {
-  match text {
-    Some(t) => match Int.parse(t) {
-      Some(n) => if n > 0 && n < 65536 { n } else { usage() }
-      None => usage()
-    }
+fn port(text: String) -> Int {
+  match Int.parse(text) {
+    Some(n) => if n > 0 && n < 65536 { n } else { usage() }
     None => usage()
   }
 }

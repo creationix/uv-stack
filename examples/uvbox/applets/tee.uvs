@@ -5,28 +5,19 @@
 // Each chunk is written to every output before the next is read, so memory
 // stays bounded by one chunk whatever the speed of the slowest output.
 
-task open_all(paths: List<String>, mode: OpenMode, outs: Map<String, WriteStream>) -> Bool {
-  let mut ok = true
-  for path in paths {
-    let opening = fs.open(path, mode)
-    wait {
-      opening.Opened(file) => outs.set(path, file.writer())
-      opening.Error(err) => {
-        eprint("tee: \(path): \(err.message)")
-        ok = false
-      }
-    }
-  }
-  ok
+object Output {
+  path: String
+  stream: WriteStream
+  mut open: Bool
 }
 
 task main() -> Unit {
   let all = args()
-  let append = all.get(0) == Some("-a")
+  let append = all.len() > 0 && all[0] == "-a"
   let paths = if append { all.slice(1, all.len()) } else { all }
-  let outs = Map<String, WriteStream>.new()
+  let outs = Array<Output>.new()
+  defer close_all(outs) // whichever are still open, however tee ends
   let mut ok = open_all(paths, if append { CreateAppend } else { CreateTruncate }, outs)
-  defer close_all(paths, outs) // whichever are still open, however tee ends
   let stdout = io.stdout()
   let input = io.stdin()
 
@@ -40,23 +31,18 @@ task main() -> Unit {
         exit(1)
       }
     }
-    // Standard output and every file write at once; then wait for each.
+    // Standard output is written while each file is in turn.
     let to_stdout = stdout.write(chunk)
-    for path in paths {
-      match outs.get(path) {
-        Some(out) => {
-          let writing = out.write(chunk)
-          wait {
-            writing.Done => {}
-            writing.Error(err) => {
-              eprint("tee: \(path): \(err.message)")
-              out.close()
-              outs.remove(path)
-              ok = false
-            }
-          }
+    for out in outs {
+      if !out.open { continue }
+      let writing = out.stream.write(chunk)
+      wait {
+        writing.Done => {}
+        writing.Error(err) => {
+          eprint("tee: \(out.path): \(err.message)")
+          close(out)
+          ok = false
         }
-        None => {}
       }
     }
     wait {
@@ -71,11 +57,27 @@ task main() -> Unit {
   if !ok { exit(1) }
 }
 
-fn close_all(paths: List<String>, outs: Map<String, WriteStream>) -> Unit {
+/// Open each path into `outs`. False if one could not be.
+task open_all(paths: List<String>, mode: OpenMode, outs: Array<Output>) -> Bool {
+  let mut ok = true
   for path in paths {
-    match outs.get(path) {
-      Some(out) => out.close()
-      None => {}
+    let opening = fs.open(path, mode)
+    wait {
+      opening.Opened(file) => outs.push(Output(path = path, stream = file.writer(), open = true))
+      opening.Error(err) => {
+        eprint("tee: \(path): \(err.message)")
+        ok = false
+      }
     }
   }
+  ok
+}
+
+fn close(out: Output) -> Unit {
+  if out.open { out.stream.close() }
+  out.open = false
+}
+
+fn close_all(outs: Array<Output>) -> Unit {
+  for out in outs { close(out) }
 }

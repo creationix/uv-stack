@@ -27,12 +27,10 @@ task main() -> Unit {
 
 /// `bytes` without its trailing slashes.
 fn trim_slashes(bytes: Bytes) -> Bytes {
-  let mut end = bytes.len()
-  loop {
-    if end == 0 || bytes.get(end - 1) != Some(47) { break } // '/'
-    end = end - 1
+  for i in bytes.len() by -1 {
+    if bytes[i] != 47 { return bytes.slice(0, i + 1) } // '/'
   }
-  bytes.slice(0, end)
+  b""
 }
 
 fn strip_suffix(name: Bytes, suffix: Bytes) -> Bytes {

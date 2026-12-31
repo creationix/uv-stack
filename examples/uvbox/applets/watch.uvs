@@ -10,20 +10,16 @@ task main() -> Unit {
   let given = args()
   let mut interval = 2
   let mut first = 0
-  if given.get(0) == Some("-n") {
-    interval = match given.get(1) {
-      Some(t) => match Int.parse(t) {
-        Some(n) => if n > 0 { n } else { usage() }
-        None => usage()
-      }
+  if given.len() > 0 && given[0] == "-n" {
+    if given.len() == 1 { usage() }
+    interval = match Int.parse(given[1]) {
+      Some(n) => if n > 0 { n } else { usage() }
       None => usage()
     }
     first = 2
   }
-  let command = match given.get(first) {
-    Some(c) => c
-    None => usage()
-  }
+  if given.len() == first { usage() }
+  let command = given[first]
   let rest = given.slice(first + 1, given.len())
   let shown = String.join(given.slice(first, given.len()), " ")
 

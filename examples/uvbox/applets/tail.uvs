@@ -9,24 +9,32 @@
 // Only the last N lines are kept while reading, so memory is bounded by
 // their length, not the file's.
 
+/// The arguments, and how many have been read.
+object Args {
+  given: List<String>
+  mut read: Int
+}
+
+fn next(from: Args) -> Option<String> {
+  let arg = from.given.get(from.read)
+  from.read = from.read + 1
+  arg
+}
+
 task main() -> Unit {
-  let given = args()
+  let from = Args(given = args(), read = 0)
   let mut lines = 10
   let mut follow = false
   let mut interval = 1
   let mut path = "-"
-  let mut i = 0
   loop {
-    let arg = match given.get(i) {
-      Some(a) => a
+    match next(from) {
+      Some("-n") => { lines = number(next(from)) }
+      Some("-s") => { interval = number(next(from)) }
+      Some("-f") => { follow = true }
+      Some(arg) => if path == "-" && !is_option(arg) { path = arg } else { usage() }
       None => break
     }
-    i = i + 1
-    if arg == "-n" { lines = number(given.get(i)); i = i + 1 }
-    else if arg == "-s" { interval = number(given.get(i)); i = i + 1 }
-    else if arg == "-f" { follow = true }
-    else if path == "-" && (arg == "-" || arg.bytes().get(0) != Some(45)) { path = arg }
-    else { usage() }
   }
   if follow && (path == "-" || interval == 0) { usage() }
 
@@ -85,15 +93,13 @@ task main() -> Unit {
 
 /// The last `n` lines of `data`; text after the final newline counts as one.
 fn last_lines(data: Bytes, n: Int) -> Bytes {
-  let open_end = !data.is_empty() && data.get(data.len() - 1) != Some(10)
+  let open_end = !data.is_empty() && data[data.len() - 1] != 10
   let total = data.count(10) + if open_end { 1 } else { 0 }
-  let mut drop = total - n
   let mut at = 0
-  loop {
-    if drop <= 0 { break }
+  for _ in total - n {
     match data.find(b"\n", at) {
-      Some(nl) => { at = nl + 1; drop = drop - 1 }
-      None => { at = data.len(); break }
+      Some(nl) => { at = nl + 1 }
+      None => { at = data.len() }
     }
   }
   data.slice(at, data.len())
@@ -140,6 +146,10 @@ task write(out: WriteStream, data: Bytes) -> Unit {
       fail("standard output", err)
     }
   }
+}
+
+fn is_option(arg: String) -> Bool {
+  arg != "-" && arg != "" && arg.bytes()[0] == 45 // '-'
 }
 
 fn number(text: Option<String>) -> Int {

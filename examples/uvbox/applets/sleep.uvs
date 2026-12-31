@@ -2,14 +2,11 @@
 // SIGINT or SIGTERM ends the wait early with status 128 + the signal number.
 task main() -> Unit {
   let given = args()
-  let text = match given.get(0) {
-    Some(t) => if given.len() == 1 { t } else { "" }
-    None => ""
-  }
-  if text == "" {
+  if given.len() != 1 || given[0] == "" {
     eprint("usage: \(program_name()) SECONDS")
     exit(2)
   }
+  let text = given[0]
   let seconds = match Int.parse(text) {
     Some(n) => n
     None => -1

@@ -68,14 +68,14 @@ Statuses: 0 success, 1 an operation failed, 2 usage error, unless noted. A write
 | `sleep SECONDS` | a whole, nonnegative number | no suffixes or fractions |
 | `cat [FILE...]` | `-` or no files for standard input | binary-safe; a missing file is reported and skipped (status 1) |
 | `tee [-a] [FILE...]` | `-a` to append | a file that fails is dropped (status 1); one chunk in flight to all outputs |
-| `wc [-l] [-c] [FILE]` | newlines and bytes | at least one option; no word or character counts |
+| `wc [-l] [-w] [-c] [FILE]` | newlines, words and bytes; options may be joined | all three without an option; a word ends at ASCII whitespace; no character counts |
 | `head [-c N \| -n N] [FILE]` | default `-n 10`; N may be 0 | stops reading as soon as N is reached |
 | `tail [-n N] [-f [-s SECONDS]] [FILE]` | default `-n 10`, `-s 1` | `-f` needs a file and polls; on truncation it says so and rereads the file by name from the start |
 | `timeout [-s SIG] [-k SECONDS] SECONDS CMD [ARG...]` | integer seconds; 0 disables | the child's own status; 124 at the deadline (137 if it had to be killed); 128+N if the child died of signal N; 125 usage; 126 cannot run; 127 not found. SIGINT/SIGTERM are passed to the child. Only the direct child is managed, not its descendants |
 | `nc HOST PORT`, `nc -l PORT` | host names or numeric addresses; listen on all IPv4 addresses for one connection | input EOF half-closes the connection; when the peer closes its side, nc exits. Bounded: one chunk in flight per direction. Some servers (example.com's, for one) drop a client that half-closes before they answer: keep input open, as in `(printf …; sleep 2) \| nc …` |
 | `watch [-n SECONDS] CMD [ARG...]` | default 2 s | runs never overlap; the interval counts from each exit; CMD runs without a shell; stopped, it sends the current run SIGTERM |
 
-Not implemented, and rejected rather than ignored: `wc -w`/`-m`, `tail -c`/`-F`, `head` with several files, `nc -u`/`-z`/`-k`, `timeout` duration suffixes, `watch -d`/`-t`. `echo` prints `-e` and backslashes as they are, as POSIX `echo` does. Process-group management in `timeout` is out of scope.
+Not implemented, and rejected rather than ignored: `wc -m`, `tail -c`/`-F`, `head` with several files, `nc -u`/`-z`/`-k`, `timeout` duration suffixes, `watch -d`/`-t`. `echo` prints `-e` and backslashes as they are, as POSIX `echo` does. Process-group management in `timeout` is out of scope.
 
 ## What the applets needed from the runtime
 
