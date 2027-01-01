@@ -1,6 +1,6 @@
 # UVStack language and bytecode specification
 
-**Version 0.7 · design draft · 1 January 2027** · bytecode UVSB 0.5. The [changelog](../CHANGELOG.md) lists what changed since 0.6.
+**Version 0.8 · design draft · 1 January 2027** · bytecode UVSB 0.5. The [changelog](../CHANGELOG.md) lists what changed since 0.7.
 
 UVStack is a statically typed language for writing event-driven programs on a libuv loop. A task suspends on a table of specific **(source identity, event kind)** pairs. Its next instruction depends on which pair receives an event. The portable target is a stack machine with typed locals. The protocol for sending an algebraic data type (ADT) over a socket is defined independently of the executable module format.
 

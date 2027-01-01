@@ -16,7 +16,7 @@ uvstack unpack uvbox                                      # list what is inside
 `npm run build:runtimes` builds one runtime per Linux target into `dist/runtimes/`, and `uvstack-<target>`, the whole `uvstack` command packed into that runtime. Each runtime has a compatibility manifest:
 
 ```json
-{ "format": 1, "uvsb": "0.5", "catalog": "dde86806…", "target": "x86_64-linux-musl", "bytes": 1153920, "sha256": "33cc0a20…" }
+{ "format": 1, "uvsb": "0.5", "catalog": "2e776bb9…", "target": "x86_64-linux-musl", "bytes": 1157376, "sha256": "272d83fc…" }
 ```
 
 They are ReleaseSafe, stripped, and statically linked against musl, with no ELF interpreter and no shared libraries, so they run on any Linux kernel of the right architecture, even in an empty container. The build is reproducible: the same sources and Zig version give the same bytes.
@@ -49,7 +49,7 @@ The runtime opens its own executable through `uv_exepath` (on Linux, `/proc/self
 - **Single program:** the one module runs with every argument, dashes included. `program_name()` is the executable's base name.
 - **Multicall:** if the executable's base name is an applet's name (a symlink or hard link), that applet runs with every argument. Otherwise the first argument names the applet and the rest are its arguments. `--list` prints the applet names, and `--help` or no arguments print usage, status 0. An unknown name is reported with status 2. `program_name()` is the applet's name.
 
-The selected module is decoded, verified and linked against the runtime's catalog before anything runs, exactly as for a module file; a module that fails is reported with status 126, and the other applets still run. See [Programs as commands](UVStack-0.7.md#programs-as-commands) for exit statuses.
+The selected module is decoded, verified and linked against the runtime's catalog before anything runs, exactly as for a module file; a module that fails is reported with status 126, and the other applets still run. See [Programs as commands](UVStack-0.8.md#programs-as-commands) for exit statuses.
 
 ## The JavaScript API
 

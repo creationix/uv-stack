@@ -14,7 +14,7 @@ let chunk = wait {
 
 The website, with examples, the [changelog](CHANGELOG.md) and a blog, is <https://uv-stack.revision.site/>.
 
-This repository implements the [UVStack 0.7 specification](docs/UVStack-0.7.md) in parts that meet at the
+This repository implements the [UVStack 0.8 specification](docs/UVStack-0.8.md) in parts that meet at the
 UVSB binary module format:
 
 * **The `uvstack` command in UVStack** (`compiler/uvstack.uvs`): the compiler, the assembler and

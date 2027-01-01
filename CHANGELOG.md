@@ -5,20 +5,24 @@ description: Every version of the UVStack language, bytecode and VM. Breaking ch
 
 Each version of the specification, the UVSB bytecode and the tools that implement them. **Breaking** marks a change that makes existing modules or source stop working: a VM rejects a module whose version it doesn't implement. The [blog](/blog/) explains the reasoning behind the bigger changes.
 
-## Unreleased
+## 0.8 · 2027-01-01
+
+`uvstack` is one executable, written in UVStack, and the tools in JavaScript are gone. **Modules are still UVSB 0.5:** those made for 0.7 run unless they use `fs.stat`. The language and the wire encodings are unchanged. `uvstack pack` needs a 0.8 runtime.
 
 ### The `uvstack` command
 
 - **New:** `uvstack` is one executable of about 1.3 MB that needs neither Node nor anything else. All of it is written in UVStack, in `compiler/uvstack.uvs`: the compiler, the assembler and disassembler, the packer and the command line. `npm run build:runtimes` makes one for each target, beside the runtimes. `bin/uvstack.js` is now only a launcher for who has the package from npm.
-- What it makes is the same, byte for byte, as what the JavaScript compiler, assembler and packer of 0.7 made. A small program builds in about a seventh of the time the JavaScript compiler takes under Node. The compiled module, `compiler/uvstack.uvsb`, is in the repository, and `npm run build:compiler` has it make itself again.
+- What it makes is the same, byte for byte, as what the JavaScript tools that it replaces made. A small program builds in about a seventh of the time the JavaScript compiler takes under Node. The compiled module, `compiler/uvstack.uvsb`, is in the repository, and `npm run build:compiler` has it make itself again.
 - An error in a source names its file, as in `hello.uvs:2:7: unknown function prnt`, and has no `uvstack:` in front.
 - `uvstack pack --with-vm` makes an executable that is the plain runtime too, when it is started as `uvstack-vm` or with `--vm`. `uvstack` itself is one, so a link to it by that name runs modules that start with `#!/usr/bin/env uvstack-vm`.
 - `uvstack run` leaves SIGINT to the program. It used to pass it on, so that a program in a terminal got Ctrl-C twice and could end before its cleanup.
 - The assembler names the right line when `.entry` or a type names a function that doesn't exist. It used to name the last line of the file. A module whose strings run past their section is reported as that, and no longer as one that is not UTF-8.
+- The assembler takes time in proportion to its input. It copied the rest of the text for each line, and looked through every function for each name.
+
+### The library and the browser
 
 - **New:** the VM can be built for WebAssembly, in 265 KB, to run programs that turn files into files. With it the [toolbox builder](/examples/uvbox/builder.html) compiles and packs in the page with `uvstack` itself. It has files in memory and no other host operation: it is a way to run the compiler, and not a second host. See [Packaging](/docs/Packaging.md).
 - **Breaking:** the compiler, assembler, disassembler and packer in JavaScript are gone. The npm package still has `compile`, `assemble`, `disassemble` and `pack`, which now run `uvstack` through WebAssembly. `compile` and `assemble` return a module's bytes, `disassemble` takes them, and `pack` is no longer a promise. `encodeModule`, `decodeModule`, `unpack`, `runtimeInfo`, `catalogFingerprint`, `types` and `std` have no replacement, and every error is a `UvstackError`.
-- The assembler takes time in proportion to its input. It copied the rest of the text for each line, and looked through every function for each name.
 
 ### Host
 
@@ -222,7 +226,7 @@ Cleanup belongs to blocks, and handles can no longer leak for the life of a run.
 
 - **Breaking:** exit statuses. A runtime fault (a trap at the root, an unobserved failure, a stall) is 70, not 1; an invalid or unverifiable module is 126; a run stopped by SIGINT or SIGTERM is 128 + the signal number, not 0. A second signal ends the process at once, and a signal ignored at startup stays ignored.
 - One host catalog, [native/src/catalog.txt](native/src/catalog.txt), read by the VM and (as a generated copy) by the compiler, in place of two hand-kept lists. Its SHA-256 identifies the catalog a runtime implements.
-- New operations: `exit`, `eprint`, `program_name`, `String.join`, `Int.parse`, `bytes.get/slice/find/rfind/count`, `list.slice`, `io.stdin/stdout/stderr`, `file.reader/writer`, `fs.stat`, `process.cwd`, `process.spawn_inherit`, `process.signal_number`, `signal.watch` and `dns.resolve`. See [Programs as commands](docs/UVStack-0.7.md#programs-as-commands).
+- New operations: `exit`, `eprint`, `program_name`, `String.join`, `Int.parse`, `bytes.get/slice/find/rfind/count`, `list.slice`, `io.stdin/stdout/stderr`, `file.reader/writer`, `fs.stat`, `process.cwd`, `process.spawn_inherit`, `process.signal_number`, `signal.watch` and `dns.resolve`. See [Programs as commands](docs/UVStack-0.8.md#programs-as-commands).
 
 ### Packaging
 
