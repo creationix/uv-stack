@@ -8,6 +8,8 @@ description: The UVStack compiler, written in UVStack, against the same compiler
 <link rel="stylesheet" href="/site/compiler.css">
 <script type="module" src="/site/compiler.js"></script>
 
+*Update, 2027-01-01: the JavaScript compiler has done its job and is gone. Since [0.8](/CHANGELOG.md) the compiler in this article is the only one, and it has grown into the whole `uvstack` command. The race below is from when there were two.*
+
 There are two UVStack compilers. One is JavaScript. The other is a port of it to UVStack, 6,292 lines long, and it compiles itself. Given the same source they write the same module, byte for byte, which makes them a rare thing: one real program in two languages, doing exactly the same work.
 
 So they can race. The JavaScript one runs under Bun and Node, on two of the best just-in-time compilers there are. The UVStack one runs on a bytecode interpreter, with no JIT at all.
@@ -290,4 +292,4 @@ It is not five times as fast, though the function that finds the end of a word i
 
 Everything ran on one Linux machine, an AMD Ryzen AI 9 HX 370, with Bun 1.4.5 and Node 22.22.1. Other work was running on it, so read small differences as none. Every run started a new process, read the source, compiled it and wrote the module, and every module was compared with the others.
 
-The programs of 19 and 180 lines are [examples](/examples/), and the one of 6,292 lines is the compiler. The other sizes are the 180-line broker or the compiler with more copies of its routines under other names, so they are longer but no more varied. [`bench/compiler/race.py`](https://github.com/creationix/uv-stack/blob/main/bench/compiler/race.py) makes them and runs the race.
+The programs of 19 and 180 lines are [examples](/examples/), and the one of 6,292 lines is the compiler. The other sizes are the 180-line broker or the compiler with more copies of its routines under other names, so they are longer but no more varied. [`bench/compiler/race.py`](https://github.com/creationix/uv-stack/blob/main/bench/compiler/race.py) makes them and runs the race. It now takes the JavaScript compiler from the last commit that has it. The UVStack compiler in that commit is longer, at 8,117 lines, because it holds the assembler, the disassembler and the packer too.

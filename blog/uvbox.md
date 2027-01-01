@@ -51,6 +51,8 @@ Every host operation is a line in [catalog.txt](/native/src/catalog.txt), which 
 
 A packed executable is the runtime, then the modules, then a 16-byte trailer that says where they start. Building one compiles and appends; it needs no Zig, C compiler or linker. The packer is plain JavaScript with no Node APIs, so the browser builder and the command line run the same function. For the same inputs they produced byte-identical executables. The runtimes are reproducible too: building one twice gives the same bytes, so a published checksum means something.
 
+*Update:* since 0.8 the packer is written in UVStack, like the rest of `uvstack`. The builder page runs that same program, on the VM built for WebAssembly.
+
 ### Verification at the boundary
 
 The runtime verifies the selected module every time it starts, exactly as it does a module file. A damaged archive is refused with status 126 instead of being run as a plain VM. A bad applet doesn't stop the others from running, because only the one that was asked for is verified.

@@ -38,7 +38,16 @@ The compiler resolves names against its copy of the VM's catalog (`native/src/ca
 
 ## Try it
 
-Requires Node.js 20 or newer and Zig 0.17. libuv is fetched and compiled by `zig build`; Linux and macOS
+On Linux, [the latest release](https://github.com/creationix/uv-stack/releases/latest) has `uvstack` as one
+static executable that needs nothing else, for x86-64 and ARM64:
+
+```sh
+curl -fL -o uvstack https://github.com/creationix/uv-stack/releases/latest/download/uvstack-x86_64-linux-musl
+chmod +x uvstack
+./uvstack run hello.uvs
+```
+
+To build from source, you need Node.js 20 or newer and Zig 0.17. libuv is fetched and compiled by `zig build`; Linux and macOS
 are supported.
 
 ```sh
@@ -65,8 +74,8 @@ uvstack-vm --codec <module.uvsb> <type> <binary|json> <hex | @file>
                                      decode a packet and print its canonical encodings
 ```
 
-`node bin/uvstack.js` starts `uvstack-vm` on the compiled command. To have `uvstack` as one executable,
-without Node:
+`node bin/uvstack.js` starts `uvstack-vm` on the compiled command. To make `uvstack` one executable
+of your own build:
 
 ```sh
 node bin/uvstack.js pack --with-vm compiler/uvstack.uvsb -o uvstack

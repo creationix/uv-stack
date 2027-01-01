@@ -5,6 +5,8 @@ description: An outside review of 0.3, checked against the code. What holds up, 
 ---
 # What comes after 0.3
 
+*Since this was written, the first three items on the list at the end are done. [Handles that clean up after themselves](handles.md) tells how the first two went, and the [changelog](/CHANGELOG.md) has the rest.*
+
 After 0.3 the project got its first outside review: a static read of the specification, compiler, verifier, scheduler, collector and tests. Its summary was that the execution model is the interesting part. Waits, typed events and resource lifetime belong to the language and the VM, not to a library on top. It also listed problems. Each one below was checked against the code before going on this list.
 
 ## Unclosed handles never become garbage
