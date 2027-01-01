@@ -1,4 +1,4 @@
-//! UVSB 0.3 binary module reader.
+//! UVSB 0.5 binary module reader.
 const std = @import("std");
 const util = @import("util.zig");
 const invalid = util.invalid;
@@ -266,7 +266,7 @@ fn signedLength(value: i64) usize {
 }
 
 pub fn decode(bytes: []const u8) Invalid!Module {
-    if (bytes.len < 6 or !std.mem.eql(u8, bytes[0..6], &magic)) return invalid("not a UVSB 0.3 module", .{});
+    if (bytes.len < 6 or !std.mem.eql(u8, bytes[0..6], &magic)) return invalid("not a UVSB 0.5 module", .{});
     var top: Reader = .{ .buf = bytes, .pos = 6, .end = bytes.len };
     var sections: [6]Reader = undefined;
     for (&sections, 1..) |*s, id| {

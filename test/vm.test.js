@@ -1,8 +1,9 @@
 // Language semantics, scheduling, waits, cleanup and cancellation.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { compile, CompileError } from '../src/index.js';
-import { runSource } from './helpers.js';
+import { runSource, tempFile, vmSync, build } from './helpers.js';
 
 test('expressions, control flow and collections', async () => {
   const out = await runSource(`
@@ -1510,4 +1511,16 @@ test('a handle a let owns must be closed in its block, unless handed on', () => 
   accepts('let _ = timer.start(1, 0)');
   accepts('let out = io.stdout()\nlet input = io.stdin()'); // views of the runtime's own
   accepts('let t = timer.start(1, 0)\ndefer t.close()\nlet u = t.released()');
+});
+
+test('the calculator example', () => {
+  const file = tempFile(build(fs.readFileSync(new URL('../examples/calc.uvs', import.meta.url), 'utf8')));
+  const calc = (...args) => { const r = vmSync([file, ...args]); return [r.status, r.stdout + r.stderr]; };
+  assert.deepEqual(calc('2 * (3 + 4) - 10 / 3'), [0, '((2 * (3 + 4)) - (10 / 3)) = 11\n']);
+  assert.deepEqual(calc('8', '-', '3', '-', '2'), [0, '((8 - 3) - 2) = 3\n']);
+  assert.deepEqual(calc('-(2+3)*4'), [0, '(-(2 + 3) * 4) = -20\n']);
+  for (const [text, error] of [['(1', 'expected )'], ['1 2', 'expected an operator'], ['2*', 'expected a number'],
+    ['3 $ 4', 'unexpected character at 3'], ['4/(2-2)', 'division by zero'], ['99999999999999999999', '99999999999999999999 is too large']]) {
+    assert.deepEqual(calc(text), [2, `calc: ${error}\n`]);
+  }
 });

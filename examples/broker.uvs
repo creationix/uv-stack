@@ -15,7 +15,7 @@ fn valid_topic(s: String) -> Bool {
   for b in s.bytes().to_list() {
     if !byte.is_ascii_alnum(b) && !b"._-".contains(b) { return false }
   }
-  return true
+  true
 }
 
 @wire newtype Topic(String) where valid_topic
@@ -32,6 +32,21 @@ fn valid_topic(s: String) -> Bool {
   Pong = 2
 }
 
+/// What every connection shares: each open one by its id, and the ids
+/// subscribed to each topic.
+object Broker {
+  clients: Map<Int, TcpStream>
+  members: Map<Topic, Set<Int>>
+}
+
+/// One connection, and what it has sent that is not a whole frame yet.
+object Session {
+  id: Int
+  peer: TcpStream
+  topics: Set<Topic>
+  mut pending: Bytes
+}
+
 task main() -> Unit {
   let given = args()
   let port = match given.get(0) {
@@ -41,16 +56,11 @@ task main() -> Unit {
     }
     None => 9000
   }
-  let host = match given.get(1) {
-    Some(h) => h
-    None => "127.0.0.1"
-  }
+  let host = if given.len() > 1 { given[1] } else { "127.0.0.1" }
   let listener = tcp.listen(host, port, 4096)
   defer listener.close()
 
-  // Every open connection by id, and the ids subscribed to each topic.
-  let clients = Map<Int, TcpStream>.new()
-  let members = Map<Topic, Set<Int>>.new()
+  let broker = Broker(clients = Map<Int, TcpStream>.new(), members = Map<Topic, Set<Int>>.new())
   let mut next = 0
   loop {
     let peer = wait {
@@ -59,35 +69,32 @@ task main() -> Unit {
       listener.Error(err) => { log(err); return }
     }
     next = next + 1
-    clients.set(next, peer)
-    spawn session(next, peer, clients, members)
+    broker.clients.set(next, peer)
+    spawn serve(broker, Session(id = next, peer = peer, topics = Set<Topic>.new(), pending = b""))
   }
 }
 
-/// One connection: read frames until it ends, then forget it.
-task session(id: Int, peer: TcpStream, clients: Map<Int, TcpStream>, members: Map<Topic, Set<Int>>) -> Unit {
-  defer peer.close()
-  let mine = Set<Topic>.new()
-  defer leave(id, mine, clients, members)
-
-  let mut pending = b""
+/// Read one connection's frames until it ends, then forget it.
+task serve(broker: Broker, session: Session) -> Unit {
+  defer session.peer.close()
+  defer leave(broker, session)
   loop {
-    let reading = peer.read()
+    let reading = session.peer.read()
     let chunk = wait {
       reading.Data(chunk) => chunk
       reading.Eof => return
       reading.Error(_) => return
     }
-    pending = if pending.is_empty() { chunk } else { Bytes.concat([pending, chunk]) }
+    session.pending = if session.pending.is_empty() { chunk } else { Bytes.concat([session.pending, chunk]) }
     loop {
-      match next_frame(pending) {
+      match next_frame(session.pending) {
         Partial => break
         Invalid => return
         Whole(packet, rest) => {
-          pending = rest
+          session.pending = rest
           match Command.decode(packet) {
             Err(_) => return
-            Ok(command) => handle(id, peer, command, mine, clients, members)
+            Ok(command) => handle(broker, session, command)
           }
         }
       }
@@ -95,31 +102,31 @@ task session(id: Int, peer: TcpStream, clients: Map<Int, TcpStream>, members: Ma
   }
 }
 
-fn handle(id: Int, peer: TcpStream, command: Command, mine: Set<Topic>, clients: Map<Int, TcpStream>, members: Map<Topic, Set<Int>>) -> Unit {
+fn handle(broker: Broker, session: Session, command: Command) -> Unit {
   match command {
     Subscribe(topic) => {
-      mine.insert(topic)
-      match members.get(topic) {
-        Some(group) => { group.insert(id) }
+      session.topics.insert(topic)
+      match broker.members.get(topic) {
+        Some(group) => { group.insert(session.id) }
         None => {
           let group = Set<Int>.new()
-          group.insert(id)
-          members.set(topic, group)
+          group.insert(session.id)
+          broker.members.set(topic, group)
         }
       }
     }
     Unsubscribe(topic) => {
-      mine.remove(topic)
-      unsubscribe(id, topic, members)
+      session.topics.remove(topic)
+      unsubscribe(broker, session.id, topic)
     }
-    Ping => { let _ = peer.write(Reply.Pong.encode().encode()) }
+    Ping => { let _ = session.peer.write(Reply.Pong.encode().encode()) }
     Publish(topic, body) => {
-      match members.get(topic) {
+      match broker.members.get(topic) {
         None => {}
         Some(group) => {
           let frame = Reply.Message(topic, body).encode().encode()
           for member in group.values() {
-            match clients.get(member) {
+            match broker.clients.get(member) {
               Some(stream) => { let _ = stream.write(frame) }
               None => {}
             }
@@ -130,19 +137,19 @@ fn handle(id: Int, peer: TcpStream, command: Command, mine: Set<Topic>, clients:
   }
 }
 
-fn unsubscribe(id: Int, topic: Topic, members: Map<Topic, Set<Int>>) -> Unit {
-  match members.get(topic) {
+fn unsubscribe(broker: Broker, id: Int, topic: Topic) -> Unit {
+  match broker.members.get(topic) {
     None => {}
     Some(group) => {
       group.remove(id)
-      if group.is_empty() { members.remove(topic) }
+      if group.is_empty() { broker.members.remove(topic) }
     }
   }
 }
 
-fn leave(id: Int, mine: Set<Topic>, clients: Map<Int, TcpStream>, members: Map<Topic, Set<Int>>) -> Unit {
-  clients.remove(id)
-  for topic in mine.values() { unsubscribe(id, topic, members) }
+fn leave(broker: Broker, session: Session) -> Unit {
+  broker.clients.remove(session.id)
+  for topic in session.topics.values() { unsubscribe(broker, session.id, topic) }
 }
 
 enum Frame {
@@ -156,22 +163,20 @@ enum Frame {
 fn next_frame(buffer: Bytes) -> Frame {
   let mut size = 0
   let mut scale = 1
-  let mut at = 0
-  loop {
-    if at == 3 { return Invalid }
-    let b = match buffer.get(at) {
-      Some(b) => b.to_int()
-      None => return Partial
-    }
-    size = size + (b % 128) * scale
+  for at in 3 {
+    if at == buffer.len() { return Partial }
+    let b = buffer[at].to_int()
+    size = size + b % 128 * scale
     scale = scale * 128
-    at = at + 1
-    if b < 128 { break }
+    if b < 128 {
+      let start = at + 1
+      let end = start + size
+      if size > 1048576 { return Invalid }
+      if buffer.len() < end { return Partial }
+      return Whole(buffer.slice(start, end), buffer.slice(end, buffer.len()))
+    }
   }
-  if size > 1048576 { return Invalid }
-  let end = at + size
-  if buffer.len() < end { return Partial }
-  Whole(buffer.slice(at, end), buffer.slice(end, buffer.len()))
+  Invalid
 }
 
 fn usage() -> Never {
