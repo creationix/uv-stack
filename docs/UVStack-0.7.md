@@ -1,6 +1,6 @@
 # UVStack language and bytecode specification
 
-**Version 0.6 · design draft · 9 December 2026** · bytecode UVSB 0.5. The [changelog](../CHANGELOG.md) lists what changed since 0.5.
+**Version 0.7 · design draft · 1 January 2027** · bytecode UVSB 0.5. The [changelog](../CHANGELOG.md) lists what changed since 0.6.
 
 UVStack is a statically typed language for writing event-driven programs on a libuv loop. A task suspends on a table of specific **(source identity, event kind)** pairs. Its next instruction depends on which pair receives an event. The portable target is a stack machine with typed locals. The protocol for sending an algebraic data type (ADT) over a socket is defined independently of the executable module format.
 
@@ -657,7 +657,7 @@ fn valid_topic(s: String) -> Bool {
   for b in s.bytes().to_list() {
     if !byte.is_ascii_alnum(b) && !b"._-".contains(b) { return false }
   }
-  return true
+  true
 }
 
 @wire newtype Topic(String) where valid_topic

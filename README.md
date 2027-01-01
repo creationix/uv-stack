@@ -14,7 +14,7 @@ let chunk = wait {
 
 The website, with examples, the [changelog](CHANGELOG.md) and a blog, is <https://uv-stack.revision.site/>.
 
-This repository implements the [UVStack 0.6 specification](docs/UVStack-0.6.md) in two halves that meet
+This repository implements the [UVStack 0.7 specification](docs/UVStack-0.7.md) in two halves that meet
 at the UVSB binary module format:
 
 * **Tooling in JavaScript** (`src/`, no dependencies): the source compiler, the assembler and
@@ -48,6 +48,7 @@ node bin/uvstack.js run examples/timers.uvs
 node bin/uvstack.js run examples/tcp-echo.uvs   # then: nc 127.0.0.1 1337
 node bin/uvstack.js run examples/udp-pubsub.uvs # UDP server on 127.0.0.1:9000
 node bin/uvstack.js run examples/cat.uvs README.md
+node bin/uvstack.js run examples/calc.uvs '2 * (3 + 4)'
 ```
 
 ```text
@@ -89,7 +90,7 @@ console.log(disassemble(decodeModule(bytes)));  // the same module as text assem
 
 ## What is covered
 
-* Every instruction in the 0.3 catalog, the module format, and the minimal module fixture.
+* Every instruction in the 0.5 catalog, the module format, and the minimal module fixture.
 * All binary and JSON interoperability vectors from the specification, plus 581 golden codec vectors in
   `test/fixtures/codec-vectors.json` (edge cases and mutated packets) covering every `DecodeError`.
 * The negative verifier cases and the behavioral conformance table from the specification, including

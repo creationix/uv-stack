@@ -1,0 +1,141 @@
+// A calculator for whole numbers. It reads an expression into a tree, then
+// prints the tree with every pair of parentheses, and its value.
+//
+//   calc '2 * (3 + 4) - 10 / 3'    ((2 * (3 + 4)) - (10 / 3)) = 11
+
+enum Op { Add; Sub; Mul; Div }
+
+enum Token { Number(Int); Operator(Op); Open; Close }
+
+/// An expression holds the expressions that it is made of.
+enum Expr {
+  Num(Int)
+  Negate(Expr)
+  Binary(Op, Expr, Expr)
+}
+
+/// Every function that is given the parser moves the same one along.
+object Parser {
+  tokens: Array<Token>
+  mut at: Int
+}
+
+task main() -> Unit {
+  let parser = Parser(tokens = tokens(String.join(args(), " ").bytes()), at = 0)
+  if parser.tokens.len() == 0 { fail("usage: calc EXPRESSION") }
+  let expr = expression(parser, 1)
+  if parser.at < parser.tokens.len() { fail("calc: expected an operator") }
+  print("\(show(expr)) = \(value(expr))")
+}
+
+fn tokens(text: Bytes) -> Array<Token> {
+  let found = Array<Token>.new()
+  let mut at = 0
+  loop {
+    if at == text.len() { return found }
+    let start = at
+    at = at + 1
+    match text[start].to_int() {
+      32 => {} // a space
+      40 => found.push(Open)
+      41 => found.push(Close)
+      42 => found.push(Operator(Mul))
+      43 => found.push(Operator(Add))
+      45 => found.push(Operator(Sub))
+      47 => found.push(Operator(Div))
+      _ => {
+        at = start + digits(text, start)
+        if at == start { fail("calc: unexpected character at \(start + 1)") }
+        found.push(Number(number(text.slice(start, at))))
+      }
+    }
+  }
+}
+
+/// How many digits there are from `start`.
+fn digits(text: Bytes, start: Int) -> Int {
+  let left = text.len() - start
+  for i in left {
+    let b = text[start + i].to_int()
+    if b < 48 || b > 57 { return i }
+  }
+  left
+}
+
+fn number(digits: Bytes) -> Int {
+  match String.from_utf8(digits) {
+    Some(text) => match Int.parse(text) {
+      Some(n) => n
+      None => fail("calc: \(text) is too large")
+    }
+    None => fail("calc: not a number")
+  }
+}
+
+/// Operands joined by operators that bind at least as tightly as `least`.
+fn expression(parser: Parser, least: Int) -> Expr {
+  let mut left = operand(parser)
+  loop {
+    match parser.tokens.get(parser.at) {
+      Some(Operator(op)) => {
+        if binding(op) < least { return left }
+        parser.at = parser.at + 1
+        left = Binary(op, left, expression(parser, binding(op) + 1))
+      }
+      _ => return left
+    }
+  }
+}
+
+fn operand(parser: Parser) -> Expr {
+  let token = parser.tokens.get(parser.at)
+  parser.at = parser.at + 1
+  match token {
+    Some(Number(n)) => Num(n)
+    Some(Operator(Sub)) => Negate(operand(parser))
+    Some(Open) => {
+      let inner = expression(parser, 1)
+      if parser.tokens.get(parser.at) != Some(Close) { fail("calc: expected )") }
+      parser.at = parser.at + 1
+      inner
+    }
+    _ => fail("calc: expected a number")
+  }
+}
+
+fn binding(op: Op) -> Int {
+  match op { Add => 1; Sub => 1; Mul => 2; Div => 2 }
+}
+
+fn value(expr: Expr) -> Int {
+  match expr {
+    Num(n) => n
+    Negate(inner) => 0 - value(inner)
+    Binary(op, a, b) => {
+      let left = value(a)
+      let right = value(b)
+      match op {
+        Add => left + right
+        Sub => left - right
+        Mul => left * right
+        Div => if right == 0 { fail("calc: division by zero") } else { left / right }
+      }
+    }
+  }
+}
+
+fn show(expr: Expr) -> String {
+  match expr {
+    Num(n) => "\(n)"
+    Negate(inner) => "-\(show(inner))"
+    Binary(op, a, b) => {
+      let sign = match op { Add => "+"; Sub => "-"; Mul => "*"; Div => "/" }
+      "(\(show(a)) \(sign) \(show(b)))"
+    }
+  }
+}
+
+fn fail(message: String) -> Never {
+  eprint(message)
+  exit(2)
+}

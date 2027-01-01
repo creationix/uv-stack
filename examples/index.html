@@ -33,7 +33,7 @@
     <a class="brand" href="/"><img src="/site/mark.svg" alt="">uvstack</a>
     <nav class="site-nav">
       <a href="/examples/" aria-current="page">Examples</a>
-      <a href="/docs/UVStack-0.6.md">Spec</a>
+      <a href="/docs/UVStack-0.7.md">Spec</a>
       <a href="/CHANGELOG.md">Changelog</a>
       <a href="/blog/">Blog</a>
       <a class="wide-only" href="https://github.com/creationix/uv-stack">GitHub</a>
@@ -50,6 +50,7 @@
       <li><a href="#broker">broker.uvs</a></li>
       <li><a href="#timers">timers.uvs</a></li>
       <li><a href="#cat">cat.uvs</a></li>
+      <li><a href="#calc">calc.uvs</a></li>
       <li><a href="#hello">hello.uva</a></li>
     </ol>
   </nav>
@@ -82,7 +83,7 @@
     <article class="example" id="broker">
       <header>
         <h2>broker.uvs</h2>
-        <p>The same protocol over TCP, with one task per connection. Each frame is a packet encoded as a wire <code>Bytes</code> value, so its length comes first, and <code>next_frame</code> cuts frames out of whatever the reads deliver. The tasks share two collections: every open connection by id, and the ids subscribed to each topic. A session's deferred <code>leave</code> removes it from both, however the connection ends. The <a href="/bench/broker/README.md">broker comparison</a> measures it against the same broker in Go and Node.</p>
+        <p>The same protocol over TCP, with one task per connection. Each frame is a packet encoded as a wire <code>Bytes</code> value, so its length comes first, and <code>next_frame</code> cuts frames out of whatever the reads deliver. The tasks share one <code>Broker</code>, an <code>object</code> with two collections: every open connection by id, and the ids subscribed to each topic. Each connection has a <code>Session</code> of its own. A session's deferred <code>leave</code> removes it from both, however the connection ends. The <a href="/bench/broker/README.md">broker comparison</a> measures it against the same broker in Go and Node.</p>
         <div class="meta"><span>waits on <span class="src ch1">listener</span> <span class="src ch2">reading</span></span><span>$ uvstack run examples/broker.uvs, listens on 127.0.0.1:9000</span></div>
       </header>
       <pre><code class="language-uvs" data-src="broker.uvs" data-channels="listener:1 reading:2"></code></pre>
@@ -106,6 +107,15 @@
       <pre><code class="language-uvs" data-src="cat.uvs" data-channels="opening:1 reading:2 writing:3"></code></pre>
     </article>
 
+    <article class="example" id="calc">
+      <header>
+        <h2>calc.uvs</h2>
+        <p>A calculator that waits on nothing. It cuts its arguments into an <code>Array</code> of tokens, parses them into an <code>Expr</code>, a type that contains itself, and then walks that tree twice: once to print it and once for its value. The parser is an <code>object</code>, so each function that reads a token moves the same position along.</p>
+        <div class="meta"><span>$ uvstack run examples/calc.uvs '2 * (3 + 4) - 10 / 3'</span></div>
+      </header>
+      <pre><code class="language-uvs" data-src="calc.uvs"></code></pre>
+    </article>
+
     <article class="example" id="hello">
       <header>
         <h2>hello.uva</h2>
@@ -120,7 +130,7 @@
 <footer class="site-footer">
   <div class="wrap">
     <span>uvstack · a language and bytecode for event loops</span>
-    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.6.md">Spec</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/CHANGELOG.md">Changelog</a><a href="/blog/">Blog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
+    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.7.md">Spec</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/CHANGELOG.md">Changelog</a><a href="/blog/">Blog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
   </div>
 </footer>
 

@@ -4,7 +4,7 @@ fn valid_topic(s: String) -> Bool {
   for b in s.bytes().to_list() {
     if !byte.is_ascii_alnum(b) && !b"._-".contains(b) { return false }
   }
-  return true
+  true
 }
 
 @wire newtype Topic(String) where valid_topic

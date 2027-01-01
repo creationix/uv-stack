@@ -5,7 +5,9 @@ description: Every version of the UVStack language, bytecode and VM. Breaking ch
 
 Each version of the specification, the UVSB bytecode and the tools that implement them. **Breaking** marks a change that makes existing modules or source stop working: a VM rejects a module whose version it doesn't implement. The [blog](/blog/) explains the reasoning behind the bigger changes.
 
-## Unreleased
+## 0.7 · 2027-01-01
+
+Recursive types, arrays, objects and counting loops in the language, machine code in the VM, and a UVStack compiler written in UVStack. **Modules are UVSB 0.5:** a 0.7 runtime rejects UVSB 0.4 modules, so rebuild them from source. The wire encodings are unchanged, so packets from 0.6 still decode.
 
 ### Language
 
@@ -105,6 +107,7 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 ### Examples
 
+- `examples/calc.uvs`: a calculator, with an expression tree that contains itself, an `Array` of tokens, and a parser that is an `object`.
 - `examples/broker.uvs`: the publish/subscribe protocol over TCP, with one task per connection, length-prefixed frames, and subscriptions shared between tasks. [`bench/broker`](/bench/broker/README.md) measures it against the same broker in Go and Node, at 10,000 and 100,000 connections: memory per idle connection, fanout time, and connection churn, each connection waiting for its pong before it is reset, with the time of each cycle.
 
 - UVBox's applets are written in today's language: arguments are read through an `object`, a list or bytes are indexed, and a scan from the end is a `for` that counts down. `wc` also counts words, joins its options as in `wc -lw`, and gives all three counts when it is given none. [`bench/uvbox`](https://github.com/creationix/uv-stack/blob/main/bench/uvbox/run.sh) times the applets, with machine code and without, against BusyBox and the system's own tools. Going through 64 MB a byte at a time, `wc -w` takes 0.38 seconds with machine code and 1.15 without.
@@ -198,7 +201,7 @@ Cleanup belongs to blocks, and handles can no longer leak for the life of a run.
 
 - **Breaking:** exit statuses. A runtime fault (a trap at the root, an unobserved failure, a stall) is 70, not 1; an invalid or unverifiable module is 126; a run stopped by SIGINT or SIGTERM is 128 + the signal number, not 0. A second signal ends the process at once, and a signal ignored at startup stays ignored.
 - One host catalog, [native/src/catalog.txt](native/src/catalog.txt), read by the VM and (as a generated copy) by the compiler, in place of two hand-kept lists. Its SHA-256 identifies the catalog a runtime implements.
-- New operations: `exit`, `eprint`, `program_name`, `String.join`, `Int.parse`, `bytes.get/slice/find/rfind/count`, `list.slice`, `io.stdin/stdout/stderr`, `file.reader/writer`, `fs.stat`, `process.cwd`, `process.spawn_inherit`, `process.signal_number`, `signal.watch` and `dns.resolve`. See [Programs as commands](docs/UVStack-0.6.md#programs-as-commands).
+- New operations: `exit`, `eprint`, `program_name`, `String.join`, `Int.parse`, `bytes.get/slice/find/rfind/count`, `list.slice`, `io.stdin/stdout/stderr`, `file.reader/writer`, `fs.stat`, `process.cwd`, `process.spawn_inherit`, `process.signal_number`, `signal.watch` and `dns.resolve`. See [Programs as commands](docs/UVStack-0.7.md#programs-as-commands).
 
 ### Packaging
 
