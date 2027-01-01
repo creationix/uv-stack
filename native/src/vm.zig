@@ -32,6 +32,9 @@ const call_depth = 10_000;
 /// A minor collection is due after this many bytes, or a quarter of what is in
 /// use if that is more.
 const gc_step = 4 << 20;
+/// What large blobs take makes one due sooner, since marking goes past them and what they leave is used
+/// again at once: few enough to stay in the processor's cache.
+const gc_blobs = 1 << 20;
 /// The first collection, with nothing to go by, is due after this many.
 const gc_first = 16 << 20;
 /// Until there has been a collection of its kind, one is taken to mark an object for each of this
@@ -278,8 +281,6 @@ pub const Task = struct {
     next: ?*Task = null,
     /// The queues of `src.kinds`, Done and Error, kept in the task itself.
     queues: [2]KindQ = .{ .{}, .{} },
-    /// On `Runtime.retrace`.
-    retrace: bool = false,
     /// No collection has started since it was made.
     young: bool = true,
 
@@ -354,7 +355,8 @@ pub const Runtime = struct {
     task_cursor: ?*Task = null,
     handle_cursor: ?*host.Handle = null,
     /// Marked tasks that have run since: traced again when marking ends.
-    retrace: util.Vec(*Task) = .{},
+    /// So are, when the next minor collection starts, old sources that have published between collections.
+    retrace: util.Vec(*Obj) = .{},
     /// How many objects and list entries the last minor and the last major
     /// collection went through.
     gc_work: [2]usize = .{ 0, 0 },
@@ -423,7 +425,9 @@ pub const Runtime = struct {
         ev.seq = rt.seq;
         if (src.disposed) return rt.discard(ev);
         rt.seq += 1;
-        if (ev.payload) |v| if (!ev.scalar) rt.heap.shade(&src.obj, v.obj);
+        // The program soon takes most of what is published, and lets go of it. So between collections it
+        // isn't marked: the next one looks at what is still in the queue.
+        if (ev.payload) |v| if (!ev.scalar) if (rt.heap.color == .white) rt.lookAgain(&src.obj) else rt.heap.shade(&src.obj, v.obj);
         const k = &src.kinds[kind];
         k.q.push(ev);
         if (src.one_shot) rt.spend(src, &.{}) else if (k.waiter) |w| rt.reevaluate(w);
@@ -507,7 +511,7 @@ pub const Runtime = struct {
         const g = &rt.gc;
         if (g.phase == .idle) {
             // Waiting longer for the first saves marking, and large blobs take next to none.
-            const due = rt.heap.recent > rt.gc_threshold or rt.heap.recent_blobs > gc_step or rt.handles_new > rt.handle_threshold;
+            const due = rt.heap.recent > rt.gc_threshold or rt.heap.recent_blobs > @max(gc_blobs, @min(rt.in_use / 4, gc_step)) or rt.handles_new > rt.handle_threshold;
             // A dropped handle may be old, so handles call for a major one, and
             // minor ones leave the count alone.
             // The first finds nothing marked, which is what makes one major.
@@ -569,6 +573,7 @@ pub const Runtime = struct {
         if (rt.scheduled or rt.gc.phase != .idle) return;
         rt.startCycle(true);
         rt.gc.quiet = true;
+        rt.heap.trimBlocks(0);
         rt.schedule(); // turns run its slices
 
     }
@@ -1508,7 +1513,8 @@ pub const Runtime = struct {
     /// Most collections are minor. What the last one marked is still marked,
     /// and marking passes over it, so the work is in proportion to what is new
     /// and still in use. The same two rules, kept between collections too, see
-    /// to what is old and has changed. A major collection starts with nothing
+    /// to what is old and has changed, but for an old source: it is itself
+    /// traced again, as a task is, since most of what it publishes is soon gone. A major collection starts with nothing
     /// marked, and finds what was old and has died since.
     ///
     /// Then the handles nothing reached are closed, a slice at a time, and
@@ -1521,6 +1527,7 @@ pub const Runtime = struct {
     /// until libuv has released it. A closed handle stays a root until then.
     fn startCycle(rt: *Runtime, major: bool) void {
         rt.sweep(std.math.maxInt(usize));
+        rt.heap.trimBlocks(rt.heap.spare.len() - rt.heap.spare_least);
         rt.cycles += 1;
         const g = &rt.gc;
         g.* = .{
@@ -1539,9 +1546,9 @@ pub const Runtime = struct {
         }
         // Tasks that have run are marked, or were: a minor collection traces
         // them again, and once more those that run while it marks.
-        for (rt.retrace.slice()) |task| {
-            task.retrace = false;
-            if (!major) rt.heap.gray.push(&task.src.obj);
+        for (rt.retrace.slice()) |obj| {
+            obj.flags.retrace = false;
+            if (!major) rt.heap.gray.push(obj);
         }
         rt.retrace.clear();
         for (rt.stdio) |s| if (s) |handle| rt.heap.root(&handle.src.obj);
@@ -1677,9 +1684,9 @@ pub const Runtime = struct {
     fn finishMarking(rt: *Runtime) void {
         const t0 = uv.uv_hrtime();
         const gray = &rt.heap.gray;
-        for (rt.retrace.slice()) |task| {
-            task.retrace = false;
-            gray.push(&task.src.obj); // marked already: queue it directly
+        for (rt.retrace.slice()) |obj| {
+            obj.flags.retrace = false;
+            gray.push(obj); // marked already: queue it directly
         }
         rt.gc.retraced = rt.retrace.len();
         rt.retrace.clear();
@@ -1753,8 +1760,8 @@ pub const Runtime = struct {
     }
 
     /// Under stress, between turns: no object marking has
-    /// traced may refer to one it has not marked, except a task whose stack
-    /// will be traced again. A missing barrier breaks this at once, though
+    /// traced may refer to one it has not marked, except a task or
+    /// another source that will be traced again. A missing barrier breaks this at once, though
     /// it may lose an object only rarely.
     fn checkEdges(rt: *Runtime) void {
         const gray = &rt.heap.gray;
@@ -1775,20 +1782,19 @@ pub const Runtime = struct {
         }.each);
     }
     fn checkEdgesOf(rt: *Runtime, obj: *Obj) void {
-        if (obj.flags.seen or obj == rt.gc.big) return;
-        if (obj.kind == .source) {
-            const src: *Source = @fieldParentPtr("obj", obj);
-            if (src.role == .task and @as(*Task, @fieldParentPtr("src", src)).retrace) return;
-        }
+        if (obj.flags.seen or obj.flags.retrace or obj == rt.gc.big) return;
         var none: util.Vec(*Obj) = .{};
         trace(&none, obj);
     }
 
     /// A task's stack is about to change: if marking has been there, it must look again.
     fn touch(rt: *Runtime, task: *Task) void {
-        if (task.retrace or !task.src.obj.marked()) return;
-        task.retrace = true;
-        rt.retrace.push(task);
+        rt.lookAgain(&task.src.obj);
+    }
+    fn lookAgain(rt: *Runtime, obj: *Obj) void {
+        if (obj.flags.retrace or !obj.marked()) return;
+        obj.flags.retrace = true;
+        rt.retrace.push(obj);
     }
 
     /// Whether the last collection left anything to sweep.
@@ -1932,9 +1938,12 @@ pub const Runtime = struct {
             .source => @sizeOf(Task),
         };
     }
-    fn freeObj(_: *Runtime, obj: *Obj) void {
+    fn freeObj(rt: *Runtime, obj: *Obj) void {
         switch (obj.kind) {
-            .blob => std.c.free(@as(*value.Blob, @fieldParentPtr("obj", obj))),
+            .blob => {
+                const blob: *value.Blob = @fieldParentPtr("obj", obj);
+                if (rt.heap.inBlock(blob.len) and !rt.gc.quiet) rt.heap.giveBlock(blob) else std.c.free(blob);
+            },
             .array => std.c.free(@as(*value.Array, @fieldParentPtr("obj", obj))),
             .variant => std.c.free(@as(*value.Variant, @fieldParentPtr("obj", obj))),
             .map => std.c.free(@as(*map.Map, @fieldParentPtr("obj", obj))),
