@@ -414,11 +414,24 @@ L18:
     </div>
     <div class="terminal">
 <pre><code><span class="c"># on Linux, x86-64</span>
-<span class="p">$ </span>curl -fL -o uvstack https://github.com/creationix/uv-stack/releases/latest/download/uvstack-x86_64-linux-musl
+<span class="p">$ </span>curl -fL -o uvstack \
+    https://github.com/creationix/uv-stack/releases/\
+latest/download/uvstack-x86_64-linux-musl
 <span class="p">$ </span>chmod +x uvstack
 <span class="p">$ </span>echo 'task main() -> Unit { print("hello") }' > hello.uvs
 <span class="p">$ </span>./uvstack run hello.uvs
-hello</code></pre>
+hello
+
+<span class="c"># the command</span>
+uvstack run   &lt;file&gt; [args]   <span class="c"># .uvs, .uva or .uvsb</span>
+uvstack build &lt;file&gt; [-o out] <span class="c"># compile to a verified module</span>
+uvstack dis   &lt;file&gt;          <span class="c"># a module as assembly</span>
+uvstack check &lt;file&gt;          <span class="c"># compile or decode, then verify</span>
+uvstack pack  &lt;file&gt; [-o out] <span class="c"># make a standalone executable</span>
+
+<span class="c"># the VM alone</span>
+uvstack-vm &lt;module.uvsb&gt; [args]
+uvstack-vm --check &lt;module.uvsb&gt;</code></pre>
 <pre><code><span class="c"># from source</span>
 <span class="p">$ </span>git clone https://github.com/creationix/uv-stack
 <span class="p">$ </span>cd uv-stack
@@ -432,16 +445,6 @@ tick 3
 tick 4
 tick 5
 deadline after 5 ticks</code></pre>
-<pre><code><span class="c"># the command</span>
-uvstack run   &lt;file&gt; [args]   <span class="c"># .uvs, .uva or .uvsb</span>
-uvstack build &lt;file&gt; [-o out] <span class="c"># compile to a verified module</span>
-uvstack dis   &lt;file&gt;          <span class="c"># a module as assembly</span>
-uvstack check &lt;file&gt;          <span class="c"># compile or decode, then verify</span>
-uvstack pack  &lt;file&gt; [-o out] <span class="c"># make a standalone executable</span>
-
-<span class="c"># the VM alone</span>
-uvstack-vm &lt;module.uvsb&gt; [args]
-uvstack-vm --check &lt;module.uvsb&gt;</code></pre>
     </div>
   </div>
 </section>

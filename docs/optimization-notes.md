@@ -176,7 +176,7 @@ The fused instructions and the peephole pass gave `loop` the rest.
   2,863 instructions, 330 to 209 locals. Run times didn't move beyond noise; the gain is smaller
   frames for parked tasks.
 
-* **Enums without fields are numbers** (0.7), and so is a comparison with a case that has none.
+* **Enums without fields are numbers** (0.7), and comparing with a case that has no fields makes no value.
 * **Match compilation** (0.7). A `match` tests each part of its subject once, however many arms ask about it.
 * **One catalog** (0.4). The VM reads `native/src/catalog.txt`, and the compiler's copy is generated from it.
 
