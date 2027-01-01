@@ -7,11 +7,12 @@ pub fn build(b: *std.Build) void {
     const os = target.result.os.tag;
     const strip = b.option(bool, "strip", "Omit debug information (for distributed runtimes)") orelse false;
 
-    // The VM for a page, with files in memory and nothing else (src/wasm.zig).
+    // The VM for a page, with files in memory and nothing else (src/wasm.zig): always the smallest one,
+    // which is compiler/uvstack.wasm.
     const wasm = b.addExecutable(.{ .name = "uvstack", .root_module = b.createModule(.{
         .root_source_file = b.path("src/wasm.zig"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .link_libc = true,
         .strip = true,
         .stack_protector = false,

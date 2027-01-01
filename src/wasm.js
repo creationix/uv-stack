@@ -1,5 +1,9 @@
 // Runs a UVStack program on the VM built for WebAssembly (native/src/wasm.zig), in a page or in Node:
 // one that turns files into files, as `uvstack` does. There is no network, no clock and no process.
+//
+//   const vm = await WebAssembly.compile(bytes of compiler/uvstack.wasm);
+//   const made = await runProgram(vm, bytes of compiler/uvstack.uvsb, ['emit', 'a.uvs', 'a.uvsb'], { 'a.uvs': source });
+//   made.status === 0 ? made.file('a.uvsb') : made.stderr
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 /**

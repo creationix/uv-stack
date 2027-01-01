@@ -28,6 +28,7 @@
   "scripts": {
     "build:native": "cd native && zig build -Doptimize=ReleaseSafe",
     "build:compiler": "node scripts/build-compiler.mjs",
+    "build:wasm": "node scripts/build-wasm.mjs",
     "test": "node --test test/*.test.js",
     "gen:catalog": "node scripts/gen-catalog.mjs",
     "build:runtimes": "node scripts/build-runtimes.mjs"

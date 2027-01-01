@@ -66,7 +66,19 @@ const exe = await pack({
 });                              // Uint8Array: write it out and chmod +x
 ```
 
-`pack` checks names, decodes every module and compiles sources (reporting compile errors with the applet's name), and checks the runtime's archive format and catalog. It does not run the native verifier; the runtime does that when the module is selected. `unpack(bytes)` returns `{ runtime, multicall, manifest, modules }` or null. `runtimeInfo(bytes)` returns the embedded compatibility information. Nothing in this API uses Node: [examples/uvbox/builder.html](../examples/uvbox/builder.html) is a static page that builds a toolbox with it.
+`pack` checks names, decodes every module and compiles sources (reporting compile errors with the applet's name), and checks the runtime's archive format and catalog. It does not run the native verifier; the runtime does that when the module is selected. `unpack(bytes)` returns `{ runtime, multicall, manifest, modules }` or null. `runtimeInfo(bytes)` returns the embedded compatibility information. Nothing in this API uses Node.
+
+## In a page
+
+`compiler/uvstack.wasm` is the VM built for WebAssembly, and `compiler/uvstack.uvsb` is the `uvstack` command, so a page can run the same compiler and packer as the command line. `runProgram` in `src/wasm.js` runs a program on it with arguments and files, which are held in memory:
+
+```js
+const vm = await WebAssembly.compile(wasmBytes);
+const made = await runProgram(vm, uvsbBytes, ['emit', 'a.uvs', 'a.uvsb'], { 'a.uvs': source });
+made.status === 0 ? made.file('a.uvsb') : made.stderr;
+```
+
+It is there to run programs that turn files into files. It has no network, timers or processes, and an operation that needs one traps with `ENOSYS`. It interprets, without machine code. [examples/uvbox/builder.html](../examples/uvbox/builder.html) is a static page that builds a toolbox with it. `npm run build:wasm` makes the `.wasm` from `native/`, which needs Zig.
 
 ## Modules as commands
 
