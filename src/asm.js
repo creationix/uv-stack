@@ -14,7 +14,8 @@ const TAG_ARITY = { [TAG.OPTION]: 1, [TAG.RESULT]: 2, [TAG.LIST]: 1, [TAG.MAP]: 
 export function assemble(text) {
   const mod = { types: [], imports: [], functions: [], entry: -1 };
   const funcs = []; // { fn, names: Map local -> slot, lines: [{ text, no }] }
-  let current = null, sawModule = false, entryName = null, lineNo = 0;
+  const typeLines = [];
+  let current = null, sawModule = false, entryName = null, entryLine = 0, lineNo = 0;
   const err = (msg, no = lineNo) => { throw new AsmError(msg, no); };
   const json = (s) => { try { return JSON.parse(s); } catch { return err(`malformed JSON: ${s}`); } };
   const uint = (v, what) => (Number.isInteger(v) && v >= 0 ? v : err(`${what} must be a nonnegative integer`));
@@ -38,6 +39,7 @@ export function assemble(text) {
     if (dir === '.type') {
       if (funcs.length) err('metadata must precede function declarations');
       const a = json(rest), tag = a[0];
+      typeLines.push(lineNo);
       if (tag === TAG.OBJECT) mod.types.push({ tag, key: a[1], fields: a[2].map(([name, type, mut]) => ({ name, type, mut: !!mut })) });
       else if (tag === TAG.RECORD) mod.types.push({ tag, key: a[1], flags: a[2], fields: a[3].map(([name, type]) => ({ name, type })) });
       else if (tag === TAG.ENUM) mod.types.push({ tag, key: a[1], flags: a[2], cases: a[3].map(([name, wireTag, fields]) => ({ name, wireTag, fields })) });
@@ -63,7 +65,7 @@ export function assemble(text) {
       current = { fn, names, lines: [], no: lineNo };
       funcs.push(current);
       mod.functions.push(fn);
-    } else if (dir === '.entry') entryName = rest;
+    } else if (dir === '.entry') { entryName = rest; entryLine = lineNo; }
     else err(`unknown directive ${dir}`);
   }
   if (!sawModule) err('empty module', 0);
@@ -75,8 +77,13 @@ export function assemble(text) {
     const i = mod.functions.findIndex((f) => f.name === name);
     return i >= 0 ? i : err(`unknown function ${name}`);
   };
+  mod.types.forEach((t, i) => {
+    if (t.tag !== TAG.NEWTYPE || typeof t.validator !== 'string') return;
+    lineNo = typeLines[i];
+    t.validator = fnIndex(t.validator);
+  });
+  lineNo = entryLine;
   mod.entry = fnIndex(entryName);
-  for (const t of mod.types) if (t.tag === TAG.NEWTYPE && typeof t.validator === 'string') t.validator = fnIndex(t.validator);
   const importIndex = (tok, kind) => {
     if (/^\d+$/.test(tok)) return +tok;
     const hits = mod.imports.map((m, i) => [m, i]).filter(([m]) => m.key === tok && (kind === undefined || m.kind === kind));

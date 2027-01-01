@@ -223,7 +223,8 @@ export function decodeModule(bytes) {
   const done = (r, id) => { if (r.p !== r.end) throw new FormatError(`unconsumed bytes in section ${id}`); };
 
   const pool = rs.vec(() => {
-    try { return utf8.decode(rs.blob()); } catch { throw new FormatError('string pool entry is not UTF-8'); }
+    const chars = rs.blob();
+    try { return utf8.decode(chars); } catch { throw new FormatError('string pool entry is not UTF-8'); }
   });
   done(rs, 1);
   const str = (r, allowEmpty) => {
