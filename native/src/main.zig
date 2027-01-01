@@ -225,10 +225,12 @@ fn cli(loop: *uv.uv_loop_t, args: []const [:0]const u8) u8 {
         print(2, "uvstack-vm: cannot read {s}", .{argv[0]});
         return status.usage;
     };
+    // The line that makes the file a command, `#!/usr/bin/env uvstack-vm`, is not part of the module.
+    const line = if (std.mem.startsWith(u8, bytes, "#!")) (std.mem.indexOfScalar(u8, bytes, '\n') orelse bytes.len - 1) + 1 else 0;
     // The program's name is its module's file name without the extension.
     const file = basename(argv[0]);
     const name = if (std.mem.lastIndexOfScalar(u8, file, '.')) |dot| (if (dot > 0) file[0..dot] else file) else file;
-    return run(loop, bytes, name, argv[1..], mode);
+    return run(loop, bytes[line..], name, argv[1..], mode);
 }
 
 fn run(loop: *uv.uv_loop_t, bytes: []const u8, name: []const u8, argv: []const [:0]const u8, mode: Mode) u8 {

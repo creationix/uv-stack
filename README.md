@@ -53,6 +53,7 @@ node bin/uvstack.js run examples/cat.uvs README.md
 ```text
 uvstack run <file> [args...]         run .uvs source, .uva assembly or .uvsb bytecode
 uvstack build <file> [-o out.uvsb]   compile or assemble to a verified module
+uvstack build --exec <file> [-o out] the same, as a command that runs on the installed VM
 uvstack dis <file>                   print a module as assembly
 uvstack check <file>                 compile or decode, then verify
 
