@@ -1,6 +1,7 @@
 // Regenerate the copies of native/src/catalog.txt, the catalog the VM embeds:
-// src/catalog-data.js, catalog() in compiler/uvstack.uvs, and handles() in compiler/tools.uvs.
+// src/catalog-data.js, catalog() in compiler/uvstack.uvs, and the end of compiler/tools.uvs.
 // `node scripts/gen-catalog.mjs --check` fails if one is stale.
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const root = new URL('..', import.meta.url);
@@ -25,7 +26,7 @@ const handles = lines.map((l) => l.split(' ')).filter((w) => w[0] === 'handle' &
 const copies = {
   'src/catalog-data.js': `// Generated from native/src/catalog.txt by scripts/gen-catalog.mjs: do not edit.\nexport default ${JSON.stringify(text)};\n`,
   'compiler/uvstack.uvs': between('compiler/uvstack.uvs', 'catalog', `fn catalog() -> List<String> {\n${list(lines)}}\n`),
-  'compiler/tools.uvs': between('compiler/tools.uvs', 'handles', `/// The handles that are sources, each with its events.\nfn handles() -> List<String> {\n${list(handles)}}\n`),
+  'compiler/tools.uvs': between('compiler/tools.uvs', 'catalog', `/// What a runtime with this catalog gives as its hash.\nfn catalog_hash() -> String { "${createHash('sha256').update(lines.join('\n')).digest('hex')}" }\n\n/// The handles that are sources, each with its events.\nfn handles() -> List<String> {\n${list(handles)}}\n`),
 };
 for (const [path, made] of Object.entries(copies)) {
   if (!process.argv.includes('--check')) writeFileSync(new URL(path, root), made);

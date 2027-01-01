@@ -7,4 +7,4 @@ agent.mjs
 examples/uvbox/out/
 dist/
 examples/uvbox/sandbox/uvbox
-!compiler/uvstack.uvsb
+!compiler/*.uvsb

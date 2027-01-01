@@ -1,9 +1,12 @@
-// The module tools, in UVStack: what src/asm.js and the reader in src/module.js
-// do, with the same output and the same errors. The compiler, which needs none
+// The module tools, in UVStack: what src/asm.js, src/pack.js and the reader in
+// src/module.js do, with the same output and the same errors. The compiler, which needs none
 // of this, is uvstack.uvs.
 //
 //   tools dis FILE         print a module as assembly
 //   tools asm FILE OUT     assemble FILE to a module
+//   tools pack [--multicall] [--allow-catalog-mismatch] RUNTIME OUT NAME FILE [NAME FILE]...
+//                          make a copy of a runtime that carries modules
+//   tools unpack FILE      list the modules that an executable carries
 
 // ---- modules
 
@@ -90,14 +93,16 @@ fn modes() -> List<String> { ["fn", "task", "pure"] }
 
 // ---- reading a module
 
-/// `end` is where the section that is being read ends.
-object Reader { bytes: Bytes; mut at: Int; mut end: Int }
+/// `end` is where the section that is being read ends. An error starts with `name`.
+object Reader { name: String; bytes: Bytes; mut at: Int; mut end: Int }
 
 /// Where the contents of a section are.
 record Extent { start: Int; end: Int }
 
+fn damaged(r: Reader, message: String) -> Never { fail("\(r.name)\(message)") }
+
 fn read_byte(r: Reader) -> Int {
-  if r.at >= r.end { fail("unexpected end of module") }
+  if r.at >= r.end { damaged(r, "unexpected end of module") }
   r.at = r.at + 1
   r.bytes[r.at - 1].to_int()
 }
@@ -108,11 +113,11 @@ fn read_number(r: Reader) -> Int {
   let mut scale = 1
   for i in 5 {
     let byte = read_byte(r)
-    if i == 4 && byte > 15 { fail("u32 varint overflow") }
+    if i == 4 && byte > 15 { damaged(r, "u32 varint overflow") }
     value = value + byte % 128 * scale
     scale = scale * 128
     if byte < 128 {
-      if i > 0 && byte == 0 { fail("overlong varint") }
+      if i > 0 && byte == 0 { damaged(r, "overlong varint") }
       return value
     }
   }
@@ -128,13 +133,13 @@ fn read_signed(r: Reader) -> Int {
     let byte = read_byte(r)
     if i == 9 {
       // Nine bytes hold 63 bits, so this one is only the sign.
-      if byte != 0 && byte != 127 { fail("i64 varint overflow") }
-      if byte == 0 && before < 192 || byte == 127 && before >= 192 { fail("overlong signed varint") }
+      if byte != 0 && byte != 127 { damaged(r, "i64 varint overflow") }
+      if byte == 0 && before < 192 || byte == 127 && before >= 192 { damaged(r, "overlong signed varint") }
       return if byte == 0 { value } else { value - 9223372036854775807 - 1 }
     }
     value = value + byte % 128 * scale
     if byte < 128 {
-      if i > 0 && (byte == 0 && before < 192 || byte == 127 && before >= 192) { fail("overlong signed varint") }
+      if i > 0 && (byte == 0 && before < 192 || byte == 127 && before >= 192) { damaged(r, "overlong signed varint") }
       return if byte < 64 { value } else { value - scale * 64 - scale * 64 }
     }
     if i < 8 { scale = scale * 128 }
@@ -146,7 +151,7 @@ fn read_signed(r: Reader) -> Int {
 /// The length of what follows, each part of which takes a byte at least.
 fn read_count(r: Reader, what: String) -> Int {
   let count = read_number(r)
-  if count > r.end - r.at { fail("\(what) exceeds its section") }
+  if count > r.end - r.at { damaged(r, "\(what) exceeds its section") }
   count
 }
 
@@ -158,7 +163,7 @@ fn read_bytes(r: Reader) -> Bytes {
 
 fn read_flag(r: Reader, what: String) -> Bool {
   let byte = read_byte(r)
-  if byte > 1 { fail("invalid \(what)") }
+  if byte > 1 { damaged(r, "invalid \(what)") }
   byte == 1
 }
 
@@ -181,13 +186,13 @@ fn read_rows(r: Reader, width: Int) -> List<List<Int>> {
 fn read_text(r: Reader, pool: Array<String>) -> String {
   match pool.get(read_number(r)) {
     Some(chars) => chars
-    None => fail("string index out of range")
+    None => damaged(r, "string index out of range")
   }
 }
 
 fn read_name(r: Reader, pool: Array<String>) -> String {
   let name = read_text(r, pool)
-  if name.is_empty() { fail("names and keys must be nonempty") }
+  if name.is_empty() { damaged(r, "names and keys must be nonempty") }
   name
 }
 
@@ -195,13 +200,13 @@ fn read_name(r: Reader, pool: Array<String>) -> String {
 fn read_sections(r: Reader) -> List<Extent> {
   let sections = Array<Extent>.new()
   for i in 6 {
-    if read_byte(r) != i + 1 { fail("expected section \(i + 1)") }
+    if read_byte(r) != i + 1 { damaged(r, "expected section \(i + 1)") }
     let size = read_number(r)
-    if size > r.end - r.at { fail("section \(i + 1) exceeds the module") }
+    if size > r.end - r.at { damaged(r, "section \(i + 1) exceeds the module") }
     sections.push(Extent(start = r.at, end = r.at + size))
     r.at = r.at + size
   }
-  if r.at != r.end { fail("trailing bytes after the last section") }
+  if r.at != r.end { damaged(r, "trailing bytes after the last section") }
   sections.to_list()
 }
 
@@ -211,12 +216,12 @@ fn enter(r: Reader, section: Extent) -> Unit {
 }
 
 fn leave(r: Reader, id: Int) -> Unit {
-  if r.at != r.end { fail("unconsumed bytes in section \(id)") }
+  if r.at != r.end { damaged(r, "unconsumed bytes in section \(id)") }
 }
 
-fn decode_module(bytes: Bytes) -> Module {
-  if bytes.slice(0, 6) != b"UVSB\x00\x05" { fail("not a UVSB 0.5 module") }
-  let r = Reader(bytes = bytes, at = 6, end = bytes.len())
+fn decode_module(name: String, bytes: Bytes) -> Module {
+  let r = Reader(name = name, bytes = bytes, at = 6, end = bytes.len())
+  if bytes.slice(0, 6) != b"UVSB\x00\x05" { damaged(r, "not a UVSB 0.5 module") }
   let sections = read_sections(r)
 
   enter(r, sections[0])
@@ -224,7 +229,7 @@ fn decode_module(bytes: Bytes) -> Module {
   for i in read_count(r, "vector count") {
     match String.from_utf8(read_bytes(r)) {
       Some(chars) => pool.push(chars)
-      None => fail("string pool entry is not UTF-8")
+      None => damaged(r, "string pool entry is not UTF-8")
     }
   }
   leave(r, 1)
@@ -250,7 +255,7 @@ fn decode_module(bytes: Bytes) -> Module {
   for i in read_count(r, "vector count") {
     let name = read_name(r, pool)
     let mode = read_byte(r)
-    if mode > 2 { fail("invalid definition mode") }
+    if mode > 2 { damaged(r, "invalid definition mode") }
     let params = read_numbers(r)
     let result = read_number(r)
     heads.push(Head(name = name, mode = mode, params = params, result = result, locals = read_numbers(r)))
@@ -268,7 +273,7 @@ fn decode_module(bytes: Bytes) -> Module {
     functions.push(read_function(r, pool, known, head))
   }
   leave(r, 5)
-  if functions.len() != heads.len() { fail("body count differs from function count") }
+  if functions.len() != heads.len() { damaged(r, "body count differs from function count") }
 
   enter(r, sections[5])
   let entry = read_number(r)
@@ -297,7 +302,7 @@ fn read_type(r: Reader, pool: Array<String>) -> Def {
     return Enum(key, wire, cases.to_list())
   }
   if tag == 27 { return Tuple(read_numbers(r)) }
-  if arity(tag) == 0 { fail("reserved type tag 0x\(hex_number(tag))") }
+  if arity(tag) == 0 { damaged(r, "reserved type tag 0x\(hex_number(tag))") }
   let args = Array<Int>.new()
   for i in arity(tag) { args.push(read_number(r)) }
   Applied(tag, args.to_list())
@@ -318,8 +323,8 @@ fn read_function(r: Reader, pool: Array<String>, known: List<Operation>, head: H
   for i in read_count(r, "vector count") {
     let number = read_byte(r)
     let operation = match known.get(number) {
-      Some(operation) => if operation.name == "-" { unknown_opcode(number) } else { operation }
-      None => unknown_opcode(number)
+      Some(operation) => if operation.name == "-" { unknown_opcode(r, number) } else { operation }
+      None => unknown_opcode(r, number)
     }
     let operands = Array<Operand>.new()
     for kind in operation.kinds.to_list() {
@@ -337,25 +342,25 @@ fn read_function(r: Reader, pool: Array<String>, known: List<Operation>, head: H
     }
     code.push(Ins(operation = operation, operands = operands.to_list()))
   }
-  if code.len() == 0 { fail("a body needs at least one instruction") }
+  if code.len() == 0 { damaged(r, "a body needs at least one instruction") }
   let cleanups = read_rows(r, 3)
   let masked = read_rows(r, 2)
-  check_ranges(cleanups, code.len())
-  check_ranges(masked, code.len())
+  check_ranges(r, cleanups, code.len())
+  check_ranges(r, masked, code.len())
   // Unwinding only moves forward through a body, so it ends.
   for range in cleanups {
-    if range[2] < range[1] || range[2] >= code.len() { fail("a cleanup handler must follow its range") }
+    if range[2] < range[1] || range[2] >= code.len() { damaged(r, "a cleanup handler must follow its range") }
   }
   Function(head = head, code = code.to_list(), cleanups = cleanups, masked = masked)
 }
 
-fn unknown_opcode(number: Int) -> Never { fail("unknown opcode 0x\(hex_number(number))") }
+fn unknown_opcode(r: Reader, number: Int) -> Never { damaged(r, "unknown opcode 0x\(hex_number(number))") }
 
 /// Ranges are nonempty, in order, and do not overlap.
-fn check_ranges(ranges: List<List<Int>>, size: Int) -> Unit {
+fn check_ranges(r: Reader, ranges: List<List<Int>>, size: Int) -> Unit {
   let mut after = 0
   for range in ranges {
-    if range[0] < after || range[0] >= range[1] || range[1] > size { fail("cleanup ranges must be nonempty, ordered and disjoint") }
+    if range[0] < after || range[0] >= range[1] || range[1] > size { damaged(r, "cleanup ranges must be nonempty, ordered and disjoint") }
     after = range[1]
   }
 }
@@ -1330,6 +1335,155 @@ fn wholes(json: Json, line: Line) -> List<Int> {
   numbers.to_list()
 }
 
+// ---- packed executables: docs/Packaging.md has the layout
+
+record Applet { name: String; module: Bytes }
+
+/// An executable in two: the runtime, and the modules after it if it has any.
+record Packed { runtime: Bytes; payload: Option<Bytes> }
+
+fn split_executable(file: Bytes) -> Packed {
+  let size = file.len() - 16
+  if size < 0 || file.slice(size + 8, file.len()) != b"UVSTKPK1" { return Packed(runtime = file, payload = None) }
+  let length = little_endian(file, size, 7)
+  if file[size + 7].to_int() > 0 || length > size { fail("corrupt archive: payload length exceeds the file") }
+  Packed(runtime = file.slice(0, size - length), payload = Some(file.slice(size - length, size)))
+}
+
+fn little_endian(bytes: Bytes, at: Int, width: Int) -> Int {
+  let mut value = 0
+  for i in width by -1 { value = value * 256 + bytes[at + i].to_int() }
+  value
+}
+
+/// What a runtime says of itself, as JSON, read without running it.
+fn runtime_info(runtime: Bytes) -> Bytes {
+  match runtime.find(b"UVSTACK-RUNTIME {") {
+    Some(at) => match runtime.find(b"\0", at) {
+      Some(end) => runtime.slice(at + 16, end)
+      None => fail("corrupt runtime: its compatibility information has no end")
+    }
+    None => fail("not a UVStack runtime: it has no compatibility information")
+  }
+}
+
+/// A member of that information, as it is written but without quotes.
+fn member(info: Bytes, name: String) -> String {
+  match info.find("\"\(name)\":".bytes()) {
+    Some(at) => {
+      let start = at + name.bytes().len() + 3
+      let mut end = start
+      loop {
+        match info.get(end) { Some(44) => break; Some(125) => break; None => break; _ => { end = end + 1 } } // ',' and '}'
+      }
+      let value = info.slice(start, end)
+      text(if value.slice(0, 1) == b"\"" { value.slice(1, value.len() - 1) } else { value })
+    }
+    None => ""
+  }
+}
+
+/// The start of a hash, which is enough to tell two apart.
+fn short(hash: String) -> String { text(hash.bytes().slice(0, 12)) }
+
+/// A runtime with modules after it. What it makes depends on nothing else.
+fn pack(executable: Bytes, given: List<Applet>, multicall: Bool, any_catalog: Bool) -> Bytes {
+  let runtime = split_executable(executable).runtime
+  let info = runtime_info(runtime)
+  if member(info, "format") != "1" { fail("runtime archive format \(member(info, "format")) is not supported (expected 1)") }
+  let theirs = member(info, "catalog")
+  if !any_catalog && theirs != catalog_hash() {
+    fail("runtime catalog \(short(theirs))… does not match this compiler's \(short(catalog_hash()))…: use a runtime built from the same catalog")
+  }
+  if given.len() == 0 { fail("nothing to pack") }
+  if !multicall && given.len() != 1 { fail("a single-module executable takes exactly one module; use multicall") }
+
+  let applets = by_name(given)
+  let listing = Array<String>.new()
+  let parts = Array<Bytes>.new()
+  for i in applets.len() {
+    let applet = applets[i]
+    let name = applet.name.bytes()
+    if !is_applet_name(name) { fail("invalid applet name \(quoted(applet.name))") }
+    if i > 0 && applets[i - 1].name == applet.name { fail("duplicate applet \(applet.name)") }
+    decode_module("\(applet.name): ", applet.module)
+    listing.push("{\"name\":\(quoted(applet.name)),\"bytes\":\(applet.module.len())}")
+    for part in [fixed(name.len(), 2), name, fixed(applet.module.len(), 4), applet.module] { parts.push(part) }
+  }
+  let manifest = "{\"format\":1,\"multicall\":\(multicall),\"runtime\":\(text(info)),\"applets\":\(listed(listing))}".bytes()
+  let payload = Bytes.concat([
+    b"UVPK\x01", if multicall { b"\x01" } else { b"\x00" }, fixed(applets.len(), 2),
+    fixed(manifest.len(), 4), manifest, Bytes.concat(parts.to_list())
+  ])
+  Bytes.concat([runtime, payload, fixed(payload.len(), 8), b"UVSTKPK1"])
+}
+
+/// A number in so many bytes, the lowest first.
+fn fixed(number: Int, width: Int) -> Bytes {
+  let bytes = Array<Byte>.new()
+  let mut rest = number
+  for i in width {
+    bytes.push(rest.low_byte())
+    rest = rest / 256
+  }
+  if rest > 0 { fail("too large to pack") }
+  Bytes.from_list(bytes.to_list())
+}
+
+fn by_name(given: List<Applet>) -> Array<Applet> {
+  let sorted = Array<Applet>.new()
+  for applet in given {
+    sorted.push(applet)
+    for i in sorted.len() - 1 by -1 {
+      if !comes_before(applet.name.bytes(), sorted[i].name.bytes()) { break }
+      sorted[i + 1] = sorted[i]
+      sorted[i] = applet
+    }
+  }
+  sorted
+}
+
+fn comes_before(a: Bytes, b: Bytes) -> Bool {
+  for i in b.len() {
+    if i == a.len() { return true }
+    if a[i] != b[i] { return a[i] < b[i] }
+  }
+  false
+}
+
+fn is_applet_name(name: Bytes) -> Bool {
+  for i in name.len() {
+    let c = name[i]
+    if word_end(name.slice(i, i + 1), 0) == 0 && (i == 0 || !b".+-".contains(c)) { return false }
+  }
+  !name.is_empty()
+}
+
+/// List the modules in an executable. False if it has none.
+fn show_packed(file: Bytes) -> Bool {
+  let packed = split_executable(file)
+  let payload = match packed.payload { Some(payload) => payload; None => return false }
+  if payload.slice(0, 5) != b"UVPK\x01" { fail("corrupt archive: unknown payload format") }
+  let multicall = take_number(payload, 5, 1) % 2 == 1
+  let count = take_number(payload, 6, 2)
+  let info = runtime_info(packed.runtime)
+  print("\(if multicall { "multicall" } else { "single" }) · runtime \(packed.runtime.len()) bytes · \(member(info, "target")) · catalog \(short(member(info, "catalog")))")
+  let mut at = 12 + take_number(payload, 8, 4)
+  for i in count {
+    let name_end = at + 2 + take_number(payload, at, 2)
+    let size = take_number(payload, name_end, 4)
+    print("\(text(payload.slice(at + 2, name_end)))\t\(size)")
+    at = name_end + 4 + size
+    if at > payload.len() { fail("corrupt archive: truncated payload") }
+  }
+  true
+}
+
+fn take_number(payload: Bytes, at: Int, width: Int) -> Int {
+  if at + width > payload.len() { fail("corrupt archive: truncated payload") }
+  little_endian(payload, at, width)
+}
+
 // ---- text
 
 fn is_space(c: Int) -> Bool { c == 32 || c >= 9 && c <= 13 }
@@ -1450,7 +1604,10 @@ fn text(bytes: Bytes) -> String {
   match String.from_utf8(bytes) { Some(chars) => chars; None => "\u{fffd}" }
 }
 
-// ---- handles: generated from native/src/catalog.txt by scripts/gen-catalog.mjs, do not edit
+// ---- catalog: generated from native/src/catalog.txt by scripts/gen-catalog.mjs, do not edit
+
+/// What a runtime with this catalog gives as its hash.
+fn catalog_hash() -> String { "dde868061c6dc6e9c6613bf626e03776daeea165b7baf2cbbc19210fb7fa2828" }
 
 /// The handles that are sources, each with its events.
 fn handles() -> List<String> {
@@ -1463,7 +1620,7 @@ fn handles() -> List<String> {
   ]
 }
 
-// ---- end of the handles
+// ---- end of the catalog
 
 // ---- command line
 
@@ -1473,25 +1630,45 @@ task main() -> Unit {
   if command == "dis" && given.len() == 2 {
     let out = fs.stdout()
     defer out.close()
-    write(out, "standard output", disassemble(decode_module(module_in(read(given[1])))).bytes())
+    write(out, "standard output", disassemble(decode_module("", module_in(read(given[1])))).bytes())
   } else if command == "asm" && given.len() == 3 {
     let source = read(given[1])
     if String.from_utf8(source) == None { fail("\(given[1]): not UTF-8") }
-    let made = encode_module(assemble(source))
-    let opening = fs.open(given[2], CreateTruncate)
-    let file = wait {
-      opening.Opened(file) => file
-      opening.Error(err) => fail("\(given[2]): \(err.message)")
-    }
-    defer file.close()
-    write(file, given[2], made)
+    create(given[2], encode_module(assemble(source)))
+  } else if command == "pack" {
+    pack_command(given.slice(1, given.len()))
+  } else if command == "unpack" && given.len() == 2 {
+    if !show_packed(read(given[1])) { fail("\(given[1]) carries no modules") }
   } else {
     usage()
   }
 }
 
+task pack_command(given: List<String>) -> Unit {
+  let mut multicall = false
+  let mut any_catalog = false
+  let mut first = 0
+  for word in given {
+    if word == "--multicall" { multicall = true } else if word == "--allow-catalog-mismatch" { any_catalog = true } else { break }
+    first = first + 1
+  }
+  let rest = given.slice(first, given.len())
+  if rest.len() < 4 || rest.len() % 2 == 1 { usage() }
+  let runtime = read(rest[0])
+  let applets = Array<Applet>.new()
+  let sizes = Array<String>.new()
+  for i in (rest.len() - 2) / 2 {
+    let module = module_in(read(rest[i * 2 + 3]))
+    applets.push(Applet(name = rest[i * 2 + 2], module = module))
+    sizes.push("\(rest[i * 2 + 2]) \(module.len())")
+  }
+  let made = pack(runtime, applets.to_list(), multicall, any_catalog)
+  create(rest[1], made)
+  eprint("wrote \(rest[1]): \(made.len()) bytes (runtime \(runtime.len()); \(String.join(sizes.to_list(), ", ")))")
+}
+
 fn usage() -> Never {
-  eprint("usage: tools dis FILE, or tools asm FILE OUT")
+  eprint("usage: tools dis FILE, tools asm FILE OUT, tools pack [OPTION]... RUNTIME OUT [NAME FILE]..., or tools unpack FILE")
   exit(2)
 }
 
@@ -1523,6 +1700,17 @@ task read(path: String) -> Bytes {
     }
   }
   Bytes.concat(chunks.to_list())
+}
+
+/// Make a file with these bytes, or replace what it holds.
+task create(path: String, bytes: Bytes) -> Unit {
+  let opening = fs.open(path, CreateTruncate)
+  let file = wait {
+    opening.Opened(file) => file
+    opening.Error(err) => fail("\(path): \(err.message)")
+  }
+  defer file.close()
+  write(file, path, bytes)
 }
 
 task write(file: File, name: String, bytes: Bytes) -> Unit {

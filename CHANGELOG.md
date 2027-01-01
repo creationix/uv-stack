@@ -9,7 +9,9 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 ### Compiler
 
-- `uvstack` compiles with the compiler written in UVStack, which runs on the VM like any program. A small program builds in about a seventh of the time the JavaScript compiler takes under Node. What it makes is the same, byte for byte, and so are its errors. Its compiled module, `compiler/uvstack.uvsb`, is in the repository, and `npm run build:compiler` has it make itself again. Every command that reads a `.uvs` source now needs the VM, `dis` and `pack` included. `UVSTACK_COMPILER=js` still uses the JavaScript compiler.
+- `uvstack` compiles with the compiler written in UVStack, which runs on the VM like any program. A small program builds in about a seventh of the time the JavaScript compiler takes under Node. What it makes is the same, byte for byte, and so are its errors. Its compiled module, `compiler/uvstack.uvsb`, is in the repository, and `npm run build:compiler` has it make itself again. `UVSTACK_COMPILER=js` still uses the JavaScript compiler.
+- The assembler, the disassembler and the packer are written in UVStack too, in `compiler/tools.uvs`, and make the same output as the ones in JavaScript. So every `uvstack` command now needs the VM, `dis`, `pack` and `unpack` included.
+- The assembler names the right line when `.entry` or a type names a function that doesn't exist. It used to name the last line of the file. A module whose strings run past their section is reported as that, and no longer as one that is not UTF-8.
 
 ## 0.7 · 2027-01-01
 

@@ -1,8 +1,9 @@
-// Build compiler/uvstack.uvsb, the compiled UVStack compiler that `uvstack` runs, from its source.
+// Build compiler/uvstack.uvsb and compiler/tools.uvsb, the compiled UVStack compiler and module
+// tools that `uvstack` runs, from their sources.
 //
 //   node scripts/build-compiler.mjs     (the VM: UVSTACK_VM_BIN, or native/zig-out/bin/uvstack-vm)
 //
-// The module in the repository compiles the source, and what that makes compiles it again, until a
+// The compiler in the repository compiles its source, and what that makes compiles it again, until a
 // compiler makes itself. So a change to the code it generates takes one round more. To start over
 // without the module, have the JavaScript compiler make one:
 //
@@ -17,6 +18,12 @@ const at = (name) => fileURLToPath(new URL(`../${name}`, import.meta.url));
 const VM = process.env.UVSTACK_VM_BIN ?? at('native/zig-out/bin/uvstack-vm');
 const source = at('compiler/uvstack.uvs'), module = at('compiler/uvstack.uvsb');
 
+function keep(made, to) {
+  const bytes = fs.readFileSync(made), same = fs.existsSync(to) && fs.readFileSync(to).equals(bytes);
+  if (!same) fs.writeFileSync(to, bytes);
+  console.log(`${path.basename(to)}: ${bytes.length} bytes, ${same ? 'up to date' : 'rebuilt'}`);
+}
+
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-compiler-'));
 try {
   let by = module;
@@ -27,9 +34,10 @@ try {
     if (fs.readFileSync(made).equals(fs.readFileSync(by))) break;
     by = made;
   }
-  const changed = by !== module;
-  if (changed) fs.copyFileSync(by, module);
-  console.log(`compiler/uvstack.uvsb: ${fs.statSync(module).size} bytes, ${changed ? 'rebuilt' : 'up to date'}`);
+  keep(by, module);
+  const tools = path.join(dir, 'tools.uvsb');
+  execFileSync(VM, [module, 'build', at('compiler/tools.uvs'), tools], { stdio: 'inherit' });
+  keep(tools, at('compiler/tools.uvsb'));
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

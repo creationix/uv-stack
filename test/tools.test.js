@@ -3,9 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { assemble, disassemble, encodeModule, decodeModule, compile } from '../src/index.js';
-import { build, tempFile, vmSync } from './helpers.js';
+import { assemble, disassemble, encodeModule, decodeModule, compile, pack, unpack } from '../src/index.js';
+import { build, tempFile, vmSync, VM_PATH } from './helpers.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const tools = tempFile(build(fs.readFileSync(path.join(root, 'compiler/tools.uvs'), 'utf8')));
@@ -152,4 +153,46 @@ test('both readers refuse the same damaged modules', () => {
   const at = Buffer.from(whole).indexOf(Buffer.from([0x03, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]));
   assert.ok(at > 0);
   for (const [i, byte] of [[10, 0x01], [10, 0x7f], [10, 0x80], [9, 0x80], [9, 0xbf]]) { const bytes = whole.slice(); bytes[at + i] = byte; sameText(bytes, `byte ${i} as ${byte}`); }
+});
+
+test('both packers make the same executables, and refuse the same', async () => {
+  const runtime = new Uint8Array(fs.readFileSync(VM_PATH));
+  const [hello, calc] = ['bench/calls.uvs', 'examples/calc.uvs'].map((f) => encodeModule(compile(fs.readFileSync(path.join(root, f), 'utf8'))));
+  const same = async (base, modules, { multicall = false, allow = false } = {}) => {
+    let theirs;
+    try { theirs = Buffer.from(await pack({ runtime: base, modules: modules.map(([name, bytes]) => ({ name, bytes })), multicall, allowCatalogMismatch: allow })); } catch (e) { theirs = `error: ${e.message}`; }
+    const out = tempFile('');
+    const r = vmSync([tools, 'pack', ...(multicall ? ['--multicall'] : []), ...(allow ? ['--allow-catalog-mismatch'] : []), tempFile(base), out, ...modules.flatMap(([name, bytes]) => [name, tempFile(bytes)])]);
+    const ours = result(r, () => fs.readFileSync(out));
+    if (typeof ours === 'string' || typeof theirs === 'string') assert.equal(ours, theirs);
+    else assert.ok(ours.equals(theirs));
+    return theirs;
+  };
+  const one = await same(runtime, [['calc', calc]]);
+  const box = await same(runtime, [['zed', hello], ['calc', calc], ['Zed', hello], ['a', calc], ['ab', calc], ['a-b', hello]], { multicall: true });
+  assert.ok((await same(box, [['calc', calc]])).equals(one)); // a packed runtime is packed anew
+  const file = tempFile(one);
+  fs.chmodSync(file, 0o755);
+  assert.equal(spawnSync(file, ['6 * 7'], { encoding: 'utf8' }).stdout, '(6 * 7) = 42\n');
+
+  const other = Buffer.from(runtime), at = other.indexOf('"catalog":"') + 11;
+  other.write('0123456789abcdef', at);
+  assert.match(await same(new Uint8Array(other), [['calc', calc]]), /does not match/);
+  await same(new Uint8Array(other), [['calc', calc]], { allow: true });
+  assert.match(await same(calc, [['calc', calc]]), /not a UVStack runtime/);
+  assert.match(await same(runtime, [['a', calc], ['b', calc]]), /exactly one module/);
+  assert.match(await same(runtime, [['a', calc], ['a', hello]], { multicall: true }), /duplicate applet/);
+  for (const name of ['-a', '', 'a/b', '.a', 'a b']) assert.match(await same(runtime, [[name, calc]]), /invalid applet name/);
+  assert.match(await same(runtime, [['a', calc.slice(0, 50)]]), /^error: a: /);
+
+  for (const exe of [one, box]) {
+    const a = unpack(new Uint8Array(exe));
+    assert.equal(vmSync([tools, 'unpack', tempFile(exe)]).stdout, [
+      `${a.multicall ? 'multicall' : 'single'} · runtime ${a.runtime.length} bytes · ${a.manifest.runtime.target} · catalog ${a.manifest.runtime.catalog.slice(0, 12)}`,
+      ...a.modules.map((m) => `${m.name}\t${m.bytes.length}`), ''].join('\n'));
+  }
+  assert.match(vmSync([tools, 'unpack', tempFile(runtime)]).stderr, /carries no modules/);
+  const torn = Buffer.from(one);
+  torn.fill(0xff, torn.length - 16, torn.length - 8);
+  assert.match(vmSync([tools, 'unpack', tempFile(torn)]).stderr, /payload length exceeds the file/);
 });

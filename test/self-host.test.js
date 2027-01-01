@@ -457,8 +457,11 @@ test('the compiler compiles itself, and that copy does it again', () => {
   assert.equal(vmSync([hello]).stdout, 'hello 1\nhello 2\n');
 });
 
-test('`uvstack` compiles with the compiler in UVStack, and its module is up to date', () => {
-  assert.ok(fs.readFileSync(path.join(root, 'compiler/uvstack.uvsb')).equals(fs.readFileSync(compiler)), 'run "npm run build:compiler"');
+test('`uvstack` uses the tools in UVStack, and their modules are up to date', () => {
+  for (const name of ['uvstack', 'tools']) {
+    const [source, module] = ['uvs', 'uvsb'].map((ext) => fs.readFileSync(path.join(root, `compiler/${name}.${ext}`)));
+    assert.ok(module.equals(encodeModule(compile(source.toString()))), `${name}.uvsb: run "npm run build:compiler"`);
+  }
   const tool = (by, ...args) => spawnSync(process.execPath, [path.join(root, 'bin/uvstack.js'), ...args], { encoding: 'utf8', env: { ...process.env, UVSTACK_COMPILER: by } });
   const same = (...args) => {
     const [ours, theirs] = ['', 'js'].map((by) => { const r = tool(by, ...args); return [r.status, r.stdout, r.stderr]; });
@@ -468,6 +471,11 @@ test('`uvstack` compiles with the compiler in UVStack, and its module is up to d
   const broker = path.join(root, 'examples/broker.uvs');
   assert.equal(same('dis', broker)[0], 0);
   assert.equal(same('check', broker)[0], 0);
+  assert.equal(same('dis', path.join(root, 'examples/hello.uva'))[0], 0);
+  const packed = ['', 'js'].map((by) => { const out = tempFile(''); assert.equal(tool(by, 'pack', '--applet', `b=${broker}`, '--applet', `a=${broker}`, '-o', out).status, 0); return out; });
+  assert.ok(fs.readFileSync(packed[0]).equals(fs.readFileSync(packed[1])));
+  assert.equal(spawnSync(packed[0], ['--list'], { encoding: 'utf8' }).stdout, 'a\nb\n');
+  assert.equal(same('unpack', packed[0])[0], 0);
   assert.deepEqual(same('run', path.join(root, 'examples/calc.uvs'), '6 * 7'), [0, '(6 * 7) = 42\n', '']);
   assert.deepEqual(same('build', tempFile('task main() -> Unit {\n  prnt(1)\n}', 'uvs')), [1, '', 'uvstack: 2:7: unknown function prnt\n']);
   assert.equal(same('run', tempFile(Buffer.from('caf\u00e9', 'latin1'), 'uvs'))[0], 1);

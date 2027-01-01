@@ -26,7 +26,7 @@ at the UVSB binary module format:
 |---|---|---|
 | Source compiler | `src/compiler/` | Lexer, parser, type and effect checking, lowering to typed stack code, peephole pass |
 | Compiler in UVStack | `compiler/uvstack.uvs` | The compiler that `uvstack` runs, on the VM, from `compiler/uvstack.uvsb`. It makes the same modules as the one in JavaScript, byte for byte, and compiles itself: `npm run build:compiler` after changing it |
-| Assembler | `src/asm.js` | Text assembly with labels and named wait tables, plus a disassembler |
+| Module tools | `compiler/tools.uvs` | The assembler, disassembler and packer that `uvstack` runs, in UVStack. `src/asm.js` and `src/pack.js` do the same in JavaScript, for the browser and the tests |
 | Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.5 writer and reader |
 | Verifier and linker | `native/src/verify.zig`, `catalog.zig` | Declaration checks, import linking, forward-worklist body verification |
 | VM | `native/src/vm.zig` | Interpreter, source-specific waits, tasks, `defer`, cancellation, stall detection, garbage collector |

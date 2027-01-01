@@ -28,12 +28,14 @@ pack options: --runtime <path> (default: the native VM, or UVSTACK_RUNTIME),
 paths relative to it. A packed file is executable as is: no compiler,
 linker or toolchain is involved, only the prebuilt runtime.
 
-The compiler is written in UVStack and runs on the native VM, as programs do: build
-that with "npm run build:native". UVSTACK_COMPILER=js uses the one in JavaScript.`;
+The compiler and the other tools are written in UVStack and run on the native VM, as
+programs do: build that with "npm run build:native". UVSTACK_COMPILER=js uses the ones
+in JavaScript.`;
 
 const VM = process.env.UVSTACK_VM_BIN ?? fileURLToPath(new URL('../native/zig-out/bin/uvstack-vm', import.meta.url));
 
-const COMPILER = fileURLToPath(new URL('../compiler/uvstack.uvsb', import.meta.url));
+const [COMPILER, TOOLS] = ['uvstack', 'tools'].map((name) => fileURLToPath(new URL(`../compiler/${name}.uvsb`, import.meta.url)));
+const IN_JS = process.env.UVSTACK_COMPILER === 'js';
 
 /** Read a source file, which must be UTF-8. */
 function readText(file) {
@@ -42,23 +44,26 @@ function readText(file) {
   return bytes.toString('utf8');
 }
 
-/** Compile a source with the compiler written in UVStack, which runs on the VM. */
-function compileFile(file) {
-  if (process.env.UVSTACK_COMPILER === 'js') return encodeModule(compile(readText(file)));
+/** Run one of the programs in compiler/ and return what it prints, or throw the error it gives. */
+function runTool(...args) {
   needVm();
-  return withDir((dir) => {
-    const out = path.join(dir, 'out.uvsb');
-    const r = spawnSync(VM, [COMPILER, 'build', file, out], { encoding: 'utf8' });
-    if (r.error) throw r.error;
-    if (r.status !== 0) throw new Error(r.stderr.trimEnd() || `the compiler ended with status ${r.status ?? r.signal}`);
-    return new Uint8Array(fs.readFileSync(out));
-  });
+  const r = spawnSync(VM, args, { encoding: 'utf8', maxBuffer: 1 << 30 });
+  if (r.error) throw r.error;
+  if (r.status !== 0) throw new Error(r.stderr.trimEnd() || `${path.basename(args[0])} ended with status ${r.status ?? r.signal}`);
+  return r;
 }
+
+/** The module that `args` makes of a source, given a file to write it to. */
+const made = (...args) => withDir((dir) => {
+  const out = path.join(dir, 'out.uvsb');
+  runTool(...args, out);
+  return new Uint8Array(fs.readFileSync(out));
+});
 
 /** Load any supported input as module bytes. */
 function load(file) {
-  if (file.endsWith('.uvs')) return compileFile(file);
-  if (file.endsWith('.uva')) return encodeModule(assemble(readText(file)));
+  if (file.endsWith('.uvs')) return IN_JS ? encodeModule(compile(readText(file))) : made(COMPILER, 'build', file);
+  if (file.endsWith('.uva')) return IN_JS ? encodeModule(assemble(readText(file))) : made(TOOLS, 'asm', file);
   const bytes = new Uint8Array(fs.readFileSync(file));
   // The line that makes the file a command is not part of the module.
   return bytes[0] === 0x23 && bytes[1] === 0x21 ? bytes.subarray((bytes.indexOf(10) + 1) || bytes.length) : bytes;
@@ -135,6 +140,19 @@ async function packCmd(args) {
   const modules = applets.map(([name, file]) => ({ name, bytes: load(file) }));
   const out = opts.out ?? (opts.multicall ? null : modules[0].name);
   if (!out) throw new Error('a multicall executable needs -o <out>');
+  if (!IN_JS) {
+    return withDir((dir) => {
+      const files = modules.flatMap(({ name, bytes }, i) => {
+        const file = path.join(dir, `${i}.uvsb`);
+        fs.writeFileSync(file, bytes);
+        return [name, file];
+      });
+      const r = runTool(TOOLS, 'pack', ...(opts.multicall ? ['--multicall'] : []), ...(opts.allow ? ['--allow-catalog-mismatch'] : []), opts.runtime, out, ...files);
+      fs.chmodSync(out, 0o777 & ~process.umask());
+      process.stderr.write(r.stderr);
+      return 0;
+    });
+  }
   const runtime = new Uint8Array(fs.readFileSync(opts.runtime));
   const exe = await pack({ runtime, modules, multicall: opts.multicall, allowCatalogMismatch: opts.allow });
   fs.writeFileSync(out, exe, { mode: 0o755 });
@@ -147,6 +165,10 @@ async function main([cmd, ...args]) {
   const [file, ...rest] = exec ? args.filter((a) => a !== '--exec') : args;
   if (cmd === 'pack') return packCmd([file, ...rest].filter((a) => a !== undefined));
   if (cmd === 'unpack' && file) {
+    if (!IN_JS) {
+      process.stdout.write(runTool(TOOLS, 'unpack', file).stdout);
+      return 0;
+    }
     const a = unpack(new Uint8Array(fs.readFileSync(file)));
     if (!a) { console.error(`${file} carries no modules`); return 1; }
     console.log(`${a.multicall ? 'multicall' : 'single'} · runtime ${a.runtime.length} bytes · ${a.manifest.runtime.target} · catalog ${a.manifest.runtime.catalog.slice(0, 12)}`);
@@ -160,7 +182,7 @@ async function main([cmd, ...args]) {
   const bytes = load(file);
   if (cmd === 'run') return run(bytes, rest, path.basename(file).replace(/\.[^.]+$/, '')); // the VM verifies before it executes
   if (cmd === 'dis') {
-    process.stdout.write(disassemble(decodeModule(bytes)));
+    process.stdout.write(IN_JS ? disassemble(decodeModule(bytes)) : withModule(bytes, (at) => runTool(TOOLS, 'dis', at).stdout));
     return 0;
   }
   const status = await verify(bytes);
