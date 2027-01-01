@@ -22,7 +22,7 @@ examples/uvbox/out/uvbox --list
 
 ## Try it in a container
 
-[sandbox/](sandbox/) is a BusyBox image with UVBox's applets first on PATH and a login message listing what to try:
+[sandbox/](https://github.com/creationix/uv-stack/tree/main/examples/uvbox/sandbox) is a BusyBox image with UVBox's applets first on PATH and a login message listing what to try:
 
 ```sh
 node examples/uvbox/build.mjs --runtime dist/runtimes/uvstack-vm-x86_64-linux-musl -o examples/uvbox/sandbox/uvbox
