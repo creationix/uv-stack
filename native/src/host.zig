@@ -612,7 +612,7 @@ pub const Handle = struct {
     // ---- files: operations on one file run strictly in submission order
 
     const FileOpKind = enum { read, write, close_request, close_native, stream_read, stream_write, stream_shutdown, stat };
-    const FileOp = struct { req: uv.uv_fs_t, h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, len: usize, buf: []u8 = &.{}, off: usize = 0, read_ms: i64 = 0 };
+    const FileOp = struct { req: uv.uv_fs_t, h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, len: usize, block: ?*value.Blob = null, buf: []u8 = &.{}, off: usize = 0, read_ms: i64 = 0 };
 
     fn submit(h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, read_len: usize) void {
         const op = util.create(FileOp);
@@ -683,8 +683,10 @@ pub const Handle = struct {
         op.req.data = op;
         const rc: c_int = switch (op.kind) {
             .read, .stream_read => blk: {
-                // What is read right here is copied out before anything else can use the VM's own buffer.
-                op.buf = if (done == null and op.len <= h.rt.scratch.len) h.rt.scratch[0..op.len] else util.alloc(u8, op.len);
+                // A chunk is read to where it stays. What is read right here is otherwise copied out before
+                // anything else can use the VM's own buffer.
+                if (h.rt.heap.inBlock(op.len)) op.block = h.rt.heap.takeBlock();
+                op.buf = if (op.block) |block| value.Heap.room(block)[0..op.len] else if (done == null and op.len <= h.rt.scratch.len) h.rt.scratch[0..op.len] else util.alloc(u8, op.len);
                 var buf = bufOf(op.buf);
                 break :blk uv.uv_fs_read(loop, &op.req, fd, &buf, 1, -1, done);
             },
@@ -719,8 +721,17 @@ pub const Handle = struct {
         h.impl.file.busy = false;
         h.pump();
     }
+    /// What a read got, of `len` bytes.
+    fn readBytes(h: *Handle, op: *FileOp, len: usize) Value {
+        const block = op.block orelse return h.rt.heap.bytes(op.buf[0..len]);
+        if (!h.rt.heap.inBlock(len)) return h.rt.heap.bytes(op.buf[0..len]);
+        op.block = null;
+        op.buf = &.{};
+        return .{ .obj = &h.rt.heap.blobIn(block, len).obj };
+    }
     fn freeBuffer(h: *Handle, op: *FileOp) void {
-        if (op.buf.ptr != &h.rt.scratch) util.gpa.free(op.buf);
+        if (op.block) |block| return h.rt.heap.giveBlock(block);
+        if (op.buf.len > 0 and op.buf.ptr != &h.rt.scratch) util.gpa.free(op.buf);
     }
     /// `result` is a negative libuv error, or positive for success (bytes read + 1 for a read).
     fn finishOp(h: *Handle, op: *FileOp, result: isize) void {
@@ -731,7 +742,7 @@ pub const Handle = struct {
         if (op.blob) |b| unpin(b);
         switch (op.kind) {
             .read => {
-                if (failed) settle(rt, op.src.?, K.fs_read_error, err) else if (result == 1) settle(rt, op.src.?, K.fs_eof, null) else settle(rt, op.src.?, K.fs_data, rt.heap.bytes(op.buf[0..@intCast(result - 1)]));
+                if (failed) settle(rt, op.src.?, K.fs_read_error, err) else if (result == 1) settle(rt, op.src.?, K.fs_eof, null) else settle(rt, op.src.?, K.fs_data, h.readBytes(op, @intCast(result - 1)));
                 h.freeBuffer(op);
             },
             .write => if (failed) settle(rt, op.src.?, K.fs_write_error, err) else settleScalar(rt, op.src.?, K.fs_written, .{ .int = @intCast(op.off) }),
@@ -741,7 +752,7 @@ pub const Handle = struct {
             },
             .close_native => h.didRelease(if (failed) @intCast(result) else 0),
             .stream_read => {
-                h.finishFileStreamRead(if (failed) K.stream_error else if (result == 1) K.stream_eof else K.stream_data, if (failed) err else if (result == 1) null else rt.heap.bytes(op.buf[0..@intCast(result - 1)]));
+                h.finishFileStreamRead(if (failed) K.stream_error else if (result == 1) K.stream_eof else K.stream_data, if (failed) err else if (result == 1) null else h.readBytes(op, @intCast(result - 1)));
                 h.freeBuffer(op);
             },
             .stream_write => if (failed) settle(rt, op.src.?, K.write_error, err) else settle(rt, op.src.?, K.write_done, null),

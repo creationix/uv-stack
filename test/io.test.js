@@ -640,6 +640,31 @@ task main() -> Unit {
   assert.equal(r.stdout, 'released\n', r.stderr);
 });
 
+test('what a stream reads is collected once the program is done with it', { skip: process.platform === 'win32' }, () => {
+  // Chunks come through a source that is soon old. One in every 64 is kept, and has to stay as it was read.
+  const input = tempFile(Buffer.concat(Array.from({ length: 512 }, (_, i) => Buffer.alloc(65536, i))), 'bin');
+  const r = runShell(`
+task main() -> Unit {
+  let input = io.stdin()
+  let kept = Array<Bytes>.new()
+  let mut n = 0
+  loop {
+    let reading = input.read()
+    wait {
+      reading.Data(chunk) => { if n % 64 == 0 { kept.push(chunk) } }
+      reading.Eof => break
+      reading.Error(err) => { log(err); exit(1) }
+    }
+    n = n + 1
+  }
+  for chunk in kept { print("\\(chunk.len()) \\(chunk.count(chunk[0])) \\(chunk[0].to_int())") }
+}`, { limit: `exec <"${input}";`, env: { UVSTACK_GC_TRACE: '1' } });
+  assert.equal(r.stdout, Array.from({ length: 8 }, (_, i) => `65536 65536 ${(i * 64) % 256}\n`).join(''), r.stderr);
+  if (+process.env.UVSTACK_GC_STRESS) return; // which marks more slowly than this reads
+  const live = [...r.stderr.matchAll(/^gc: live (\d+)KB/gm)].map((m) => +m[1]);
+  assert.ok(live.length > 2 && Math.max(...live) < 6000, `in use after each collection, in KB: ${live}`);
+});
+
 test('a request or read in flight keeps its handle open', { skip: process.platform === 'win32' }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-handles-'));
   const file = path.join(dir, 'out.txt');

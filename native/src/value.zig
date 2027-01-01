@@ -28,7 +28,9 @@ pub const Obj = extern struct {
         listed: bool = false,
         /// Visited by the stress check that marking missed nothing.
         seen: bool = false,
-        _: u3 = 0,
+        /// A source that is on `Runtime.retrace`.
+        retrace: bool = false,
+        _: u2 = 0,
     } = .{},
     /// Nonzero while native code (an in-flight request) refers to the object.
     pins: u32 = 0,
@@ -148,6 +150,11 @@ pub const Heap = struct {
     recent: usize = 0,
     /// Those of them in blobs too large for a page, such as what a stream reads.
     recent_blobs: usize = 0,
+    /// Blocks of `block_len` bytes that blobs have left, for the next ones: a new one costs the system
+    /// far more, a page at a time, than what a program does with it. And the fewest there have been
+    /// since the last collection began, which are more than the program needs.
+    spare: util.Vec(*Blob) = .{},
+    spare_least: usize = 0,
     /// Where `recent` ends the running task's slice, and the turn with it.
     pause_at: usize = std.math.maxInt(usize),
     /// The instructions left to the task that is running, if one is.
@@ -222,8 +229,43 @@ pub const Heap = struct {
         return @sizeOf(Variant) + len * @sizeOf(Value);
     }
 
+    /// The most that one read of a stream gives.
+    pub const block_len = 65536;
+    /// Is a blob of `len` bytes in a block of `block_len`? One less than half as long would waste it.
+    pub fn inBlock(h: *const Heap, len: usize) bool {
+        return len > block_len / 2 and len <= block_len and h.pooled;
+    }
+    /// A block to read into, which is no object yet. It becomes one with `blobIn`, or goes back with `giveBlock`.
+    pub fn takeBlock(h: *Heap) *Blob {
+        const block = h.spare.pop() orelse return @ptrCast(@alignCast(std.c.malloc(blobSize(block_len)) orelse util.oom()));
+        h.spare_least = @min(h.spare_least, h.spare.len());
+        return block;
+    }
+    /// Where the bytes of a blob in `block` go.
+    pub fn room(block: *Blob) []u8 {
+        return @as([*]u8, @ptrCast(block))[@sizeOf(Blob)..][0..block_len];
+    }
+    pub fn giveBlock(h: *Heap, block: *Blob) void {
+        if (h.pages.poison) @memset(@as([*]u8, @ptrCast(block))[0..blobSize(block_len)], 0xaa);
+        h.spare.push(block);
+    }
+    /// Give the system back all but `keep` of the spare blocks.
+    pub fn trimBlocks(h: *Heap, keep: usize) void {
+        while (h.spare.len() > keep) std.c.free(h.spare.pop().?);
+        h.spare_least = h.spare.len();
+    }
+    /// The blob that `block` holds, `len` bytes that `inBlock` allows.
+    pub fn blobIn(h: *Heap, block: *Blob, len: usize) *Blob {
+        h.grew(blobSize(len));
+        h.recent_blobs += len;
+        block.* = .{ .obj = .{ .kind = .blob, .flags = .{ .large = true } }, .len = len };
+        h.adopt(&block.obj);
+        return block;
+    }
+
     /// A new blob of `len` bytes for the caller to fill.
     pub fn newBlob(h: *Heap, len: usize) *Blob {
+        if (h.inBlock(len)) return h.blobIn(h.takeBlock(), len);
         const b, const obj = h.alloc(Blob, .blob, blobSize(len));
         if (len > pages.small_max) h.recent_blobs += len;
         b.* = .{ .obj = obj, .len = len };

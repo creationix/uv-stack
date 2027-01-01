@@ -101,8 +101,8 @@ Static, stripped ReleaseSafe builds of the runtime with all fifteen applets:
 
 | | x86_64 | aarch64 |
 |---|---|---|
-| Runtime alone | 1,151,488 bytes | 997,184 bytes |
-| Toolbox | 1,165,960 bytes | 1,011,657 bytes |
+| Runtime alone | 1,153,792 bytes | 999,104 bytes |
+| Toolbox | 1,168,264 bytes | 1,013,577 bytes |
 
 The applets themselves are small: `true` 38 bytes, `echo` 416, `cat` 877, `nc` 1,412, `timeout` 1,571, `wc` 1,704 and `tail` 2,108. BusyBox 1.37, static for x86_64 and with about 400 applets, is 2,190,672 bytes.
 
@@ -110,17 +110,17 @@ The applets themselves are small: `true` 38 bytes, `echo` 416, `cat` 877, `nc` 1
 
 | | UVBox | UVBox, interpreted | BusyBox | System |
 |---|---|---|---|---|
-| `true`: start and exit | 0.9 ms, 1.4 MB | 0.8 ms, 1.4 MB | 0.3 ms, 1.3 MB | 0.5 ms, 1.5 MB |
-| `echo hello` | 2.1 ms, 1.5 MB | 2.0 ms, 1.5 MB | 0.4 ms, 1.3 MB | 2.7 ms, 7.7 MB |
-| `cat` a file | 51 ms, 14.4 MB | 44 ms, 14.4 MB | 3 ms, 1.3 MB | 7 ms, 7.6 MB |
-| `wc -c` | 53 ms, 14.4 MB | 48 ms, 14.6 MB | 335 ms, 1.3 MB | 6 ms, 7.7 MB |
-| `wc -l` | 57 ms, 14.4 MB | 52 ms, 14.4 MB | 305 ms, 1.3 MB | 13 ms, 7.7 MB |
-| `wc -w` | 380 ms, 14.5 MB | 1,153 ms, 14.2 MB | 353 ms, 1.3 MB | 469 ms, 7.8 MB |
-| `tail -n 10` | 44 ms, 18.8 MB | 51 ms, 19.0 MB | 3 ms, 1.3 MB | 2 ms, 8.1 MB |
-| `head -n 100000` | 21 ms, 13.5 MB | 30 ms, 13.5 MB | 51 ms, 1.3 MB | 6 ms, 7.9 MB |
+| `true`: start and exit | 1.9 ms, 1.4 MB | 1.9 ms, 1.4 MB | 0.5 ms, 1.3 MB | 0.7 ms, 1.5 MB |
+| `echo hello` | 4.1 ms, 1.5 MB | 4.6 ms, 1.4 MB | 0.4 ms, 1.3 MB | 3.3 ms, 7.6 MB |
+| `cat` a file | 23 ms, 6.6 MB | 26 ms, 6.6 MB | 6 ms, 1.3 MB | 7 ms, 7.6 MB |
+| `wc -c` | 15 ms, 6.6 MB | 17 ms, 6.6 MB | 380 ms, 1.3 MB | 8 ms, 7.7 MB |
+| `wc -l` | 24 ms, 6.6 MB | 22 ms, 6.6 MB | 292 ms, 1.3 MB | 16 ms, 7.8 MB |
+| `wc -w` | 367 ms, 6.6 MB | 1,063 ms, 6.6 MB | 266 ms, 1.3 MB | 462 ms, 7.7 MB |
+| `tail -n 10` | 27 ms, 7.5 MB | 32 ms, 7.4 MB | 4 ms, 1.3 MB | 6 ms, 8.1 MB |
+| `head -n 100000` | 14 ms, 3.6 MB | 11 ms, 3.6 MB | 44 ms, 1.3 MB | 9 ms, 7.9 MB |
 
-The machine, a Ryzen AI 9 HX 370, was busy with other work, so read small differences as none: in shuffled pairs, `cat` and `wc -c` took the same processor time with machine code as without. `wc -w` is the applet that looks at each byte in UVStack code, and there machine code is three times as fast. BusyBox and the system's `cat` are far ahead because their bytes never leave the kernel, and both `tail`s because they skip to the end of the file, for which UVStack has no operation.
+The machine, a Ryzen AI 9 HX 370, was busy with other work, so read small differences as none: in shuffled pairs, `cat` and `wc -c` took the same processor time with machine code as without. `wc -w` is the applet that looks at each byte in UVStack code, and there machine code is three times as fast. BusyBox and the system's `cat` are ahead because their bytes never leave the kernel, and both `tail`s because they skip to the end of the file, for which UVStack has no operation.
 
-A file is read and written in place when that is all the program waits for, as it is in `cat`, `wc`, `head` and `tail`. Handing each 64 KB to a worker thread and back used to be most of the time that `cat` took.
+A file is read and written in place when that is all the program waits for, as it is in `cat`, `wc`, `head` and `tail`. Handing each 64 KB to a worker thread and back used to be most of the time that `cat` took, and a new block of memory for each was most of the rest.
 
-Peak memory does not grow with the input. `cat` peaks at 14 MB for 64 MB and for 1 GB, because every applet keeps at most one chunk in flight per direction. Most of that is spent chunks waiting for the collector, which starts once 4 MB of them have piled up; collecting all the time, `cat` peaks at 3.4 MB. The test suite runs every applet packed and unpacked and compares their bytes and statuses, with machine code and without, and under the collector's stress modes.
+Peak memory does not grow with the input: `cat` stays at 12 MB for 256 MB and for 8 GB, because every applet keeps at most one chunk in flight per direction. Most of that is spent chunks waiting for the collector. The test suite runs every applet packed and unpacked and compares their bytes and statuses, with machine code and without, and under the collector's stress modes.
