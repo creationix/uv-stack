@@ -1,6 +1,6 @@
 //! The VM as a WebAssembly module, for a page to run a program like the compiler: it loads and verifies
 //! a module, and runs it with arguments and files (host_wasm.zig). It imports nothing. An instance is
-//! for one run.
+//! for one run, as what a run allocates is never given back.
 const std = @import("std");
 const uv = @import("uv");
 const util = @import("util.zig");
@@ -56,12 +56,17 @@ var mod: module.Module = undefined;
 var program: verify.Program = undefined;
 var loop: uv.uv_loop_t = .{};
 
-/// Verify a module and run it. Returns its status, as the plain runtime does.
-export fn run(bytes: [*]const u8, len: usize) u8 {
+/// Verify the module to run. Returns 0, or the plain runtime's status for one that is refused. What this
+/// leaves in memory is all that there is to it, so a page can keep that, and start each run from it.
+export fn load(bytes: [*]const u8, len: usize) u8 {
     store = types.Store.init();
     catalog = cat.Catalog.init(&store);
     mod = module.decode(bytes[0..len]) catch return invalid("invalid module");
     program = verify.verify(&mod, &store, &catalog) catch return invalid("verification failed");
+    return 0;
+}
+/// Run it. Returns its status, as the plain runtime does.
+export fn run() u8 {
     const rt = util.create(vm.Runtime);
     rt.init(&program, &loop, args.slice(), false, true);
     rt.start();

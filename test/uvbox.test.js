@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { VM_PATH, tempFile } from './helpers.js';
-import { compile, encodeModule, pack, unpack, runtimeInfo, catalogFingerprint, PackError, CompileError } from '../src/index.js';
+import { compile, pack, UvstackError } from '../src/index.js';
+import { takeApart } from './packed.js';
 
 const root = new URL('../examples/uvbox/', import.meta.url);
 const manifest = JSON.parse(fs.readFileSync(new URL('manifest.json', root), 'utf8'));
@@ -16,9 +17,9 @@ const runtime = new Uint8Array(fs.readFileSync(VM_PATH));
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvbox-test-'));
 process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
 
-const modules = Object.keys(manifest.applets).map((name) => ({ name, bytes: encodeModule(compile(source(name))) }));
+const modules = Object.keys(manifest.applets).map((name) => ({ name, bytes: compile(source(name)) }));
 const box = path.join(dir, 'uvbox');
-fs.writeFileSync(box, await pack({ runtime, modules, multicall: true }), { mode: 0o755 });
+fs.writeFileSync(box, pack({ runtime, modules, multicall: true }), { mode: 0o755 });
 
 /** Run a command with a 10 s ceiling, so a regression fails instead of hanging. */
 function exec(file, args, { input, cwd } = {}) {
@@ -36,34 +37,34 @@ function applet(name, args = [], opts = {}) {
   return { ...packed, text: packed.stdout.toString() };
 }
 
-test('runtime compatibility info is readable from the bytes', async () => {
-  const info = runtimeInfo(runtime);
+test('a packed executable says what runtime it has', () => {
+  const info = takeApart(fs.readFileSync(box)).manifest.runtime;
   assert.equal(info.format, 1);
   assert.equal(info.uvsb, '0.5');
-  assert.equal(info.catalog, await catalogFingerprint());
-  assert.match(exec(VM_PATH, ['--version']).stdout.toString(), /"catalog":"[0-9a-f]{64}"/);
+  assert.match(info.catalog, /^[0-9a-f]{64}$/);
+  assert.ok(exec(VM_PATH, ['--version']).stdout.toString().includes(`"catalog":"${info.catalog}"`));
 });
 
-test('pack is deterministic and round-trips', async () => {
-  const again = await pack({ runtime, modules: [...modules].reverse(), multicall: true });
+test('pack is deterministic and round-trips', () => {
+  const again = pack({ runtime, modules: [...modules].reverse(), multicall: true });
   assert.deepEqual(again, new Uint8Array(fs.readFileSync(box)));
-  const a = unpack(again);
+  const a = takeApart(again);
   assert.deepEqual(a.modules.map((m) => m.name), Object.keys(manifest.applets).sort());
   assert.deepEqual(a.runtime, runtime);
   // Repacking a packed executable starts from its bare runtime.
-  const one = await pack({ runtime: again, modules: [modules[0]] });
-  assert.equal(unpack(one).modules.length, 1);
+  const one = pack({ runtime: again, modules: [modules[0]] });
+  assert.equal(takeApart(one).modules.length, 1);
 });
 
-test('pack rejects bad input', async () => {
-  const reject = (opts, re) => assert.rejects(pack({ runtime, multicall: true, ...opts }), (e) => e instanceof PackError && re.test(e.message));
-  await reject({ modules: [] }, /nothing to pack/);
-  await reject({ modules: [modules[0], modules[0]] }, /duplicate/);
-  await reject({ modules: [{ name: '../x', bytes: modules[0].bytes }] }, /invalid applet name/);
-  await reject({ modules: [{ name: 'x', bytes: Uint8Array.of(1, 2, 3) }] }, /x:/);
-  await reject({ modules: [{ name: 'x', source: 'task main() -> Unit { nope() }' }] }, /x:.*unknown function/);
-  await reject({ modules: modules.slice(0, 2), multicall: false }, /exactly one/);
-  await assert.rejects(pack({ runtime: Uint8Array.of(1, 2, 3), modules }), /not a UVStack runtime/);
+test('pack rejects bad input', () => {
+  const reject = (opts, re) => assert.throws(() => pack({ runtime, multicall: true, ...opts }), (e) => e instanceof UvstackError && re.test(e.message));
+  reject({ modules: [] }, /nothing to pack/);
+  reject({ modules: [modules[0], modules[0]] }, /duplicate/);
+  reject({ modules: [{ name: '../x', bytes: modules[0].bytes }] }, /invalid applet name/);
+  reject({ modules: [{ name: 'x', bytes: Uint8Array.of(1, 2, 3) }] }, /x:/);
+  reject({ modules: [{ name: 'x', source: 'task main() -> Unit { nope() }' }] }, /x:.*unknown function/);
+  reject({ modules: modules.slice(0, 2), multicall: false }, /exactly one/);
+  assert.throws(() => pack({ runtime: Uint8Array.of(1, 2, 3), modules }), /not a UVStack runtime/);
 });
 
 test('a corrupt archive is refused, not run as a plain VM', () => {
@@ -108,7 +109,7 @@ test('multicall dispatch: subcommand, link name, --list, unknown applets', () =>
 
 test('a single-module executable gives the program every argument', async () => {
   const exe = path.join(dir, 'greet');
-  fs.writeFileSync(exe, await pack({ runtime, modules: [{ name: 'greet', source: 'task main() -> Unit { print("\\(program_name()): \\(String.join(args(), ","))") }' }] }), { mode: 0o755 });
+  fs.writeFileSync(exe, pack({ runtime, modules: [{ name: 'greet', source: 'task main() -> Unit { print("\\(program_name()): \\(String.join(args(), ","))") }' }] }), { mode: 0o755 });
   assert.equal(exec(exe, ['--list', '-n', 'x']).stdout.toString(), 'greet: --list,-n,x\n');
 });
 
@@ -197,12 +198,12 @@ test('pwd, basename, dirname', () => {
 
 test('exit() and -> Never in the compiler', () => {
   compile('fn die() -> Never { exit(3) }\ntask main() -> Unit { let n: Int = if true { 1 } else { die() }\nprint("\\(n)") }');
-  assert.throws(() => compile('fn f() -> Never { print("x") }\ntask main() -> Unit { f() }'), (e) => e instanceof CompileError && /can complete/.test(e.message));
+  assert.throws(() => compile('fn f() -> Never { print("x") }\ntask main() -> Unit { f() }'), (e) => e instanceof UvstackError && /can complete/.test(e.message));
   assert.throws(() => compile('fn f() -> Never { return }\ntask main() -> Unit { f() }'), /cannot return/);
-  const r = exec(VM_PATH, [tempFile(encodeModule(compile('task main() -> Unit {\n  defer print("cleanup")\n  exit(7)\n}')))]);
+  const r = exec(VM_PATH, [tempFile(compile('task main() -> Unit {\n  defer print("cleanup")\n  exit(7)\n}'))]);
   assert.equal(r.status, 7);
   assert.equal(r.stdout.toString(), 'cleanup\n');
-  assert.equal(exec(VM_PATH, [tempFile(encodeModule(compile('task main() -> Unit { exit(256) }')))]).status, 70);
+  assert.equal(exec(VM_PATH, [tempFile(compile('task main() -> Unit { exit(256) }'))]).status, 70);
 });
 
 // ---- milestone B: process supervision, sockets and following files

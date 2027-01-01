@@ -5,27 +5,27 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { assemble, disassemble, encodeModule, decodeModule, compile, FormatError } from '../src/index.js';
+import { assemble, disassemble, compile, UvstackError } from '../src/index.js';
+import { listing } from './listing.js';
 import { hex, runSource, tempFile, vmSync, check as checkBytes, VerifyError, LoadError, VM_PATH } from './helpers.js';
 
 const MINIMAL = hex(`55 56 53 42 00 05  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00
   04 06 01 00 01 00 00 00  05 06 01 02 00 42 00 00  06 01 00`);
 const asm = (body, meta = '') => `.module 0.5\n${meta}\n${body}\n.entry main`;
-const check = (text) => checkBytes(encodeModule(assemble(text)));
+const check = (text) => checkBytes(assemble(text));
 
 test('minimal module from the specification', () => {
-  const mod = decodeModule(MINIMAL);
-  assert.deepEqual(mod.functions[0].code, [['UNIT'], ['RET']]);
+  assert.deepEqual(listing(MINIMAL).functions[0].code, [['UNIT'], ['RET']]);
   checkBytes(MINIMAL);
-  assert.deepEqual(encodeModule(mod), MINIMAL);
+  assert.deepEqual(assemble(disassemble(MINIMAL)), MINIMAL);
 });
 
 test('hello assembly runs; INT -1 encodes as 03 7f', async () => {
   const text = asm('.func task main [] -> 0 locals []\n CONST "hello"\n NATIVE core.print\n RET\n.end', '.import [0,"core.print",[4],0,0]');
   assert.deepEqual(await runSource(text), ['hello']);
-  const bytes = encodeModule(assemble(asm('.func task main [] -> 0 locals []\n INT -1\n DROP\n UNIT\n RET\n.end')));
+  const bytes = assemble(asm('.func task main [] -> 0 locals []\n INT -1\n DROP\n UNIT\n RET\n.end'));
   assert.ok(Buffer.from(bytes).includes(Buffer.from([0x03, 0x7f, 0x08])));
-  assert.equal(decodeModule(bytes).functions[0].code[0][1], -1n);
+  assert.equal(listing(bytes).functions[0].code[0][1], '-1');
 });
 
 /** MINIMAL with another body section payload. */
@@ -49,10 +49,10 @@ test('malformed binaries are rejected', () => {
     withBody('01 02 00 42 00 01 01 01'),                           // an empty masked range
   ];
   for (const b of bad) assert.throws(() => checkBytes(b), LoadError);
-  for (const b of bad) assert.throws(() => decodeModule(b), FormatError); // the disassembler's reader agrees
+  for (const b of bad) assert.throws(() => disassemble(b), UvstackError); // the disassembler's reader agrees
   // a reserved type tag
   const withType = Uint8Array.from([...MINIMAL.slice(0, 14), 0x02, 0x02, 0x01, 0x1e, ...MINIMAL.slice(17)]);
-  assert.throws(() => decodeModule(withType), /reserved type tag/);
+  assert.throws(() => disassemble(withType), /reserved type tag/);
   assert.throws(() => checkBytes(withType), LoadError);
 });
 
@@ -81,12 +81,11 @@ save:
   RET
 .end`, '.type [19,"uv.Timer"]\n.import [1,"timer.start",[3,3],6,0]');
   const mod = assemble(text);
-  const code = mod.functions[0].code;
-  assert.deepEqual(code[8], ['WAIT_EVENT', [[0, 0, 9], [1, 0, 11]]]);
-  checkBytes(encodeModule(mod));
+  assert.deepEqual(listing(mod).functions[0].code[8], ['WAIT_EVENT', '0:0:9', '1:0:11']);
+  checkBytes(mod);
   // the one-line form, with a kind given by name or by ordinal
   const compact = text.replace(/WAIT_EVENT \[[^\]]*\]/, 'WAIT_EVENT interval:Tick:tick deadline:0:expired_tick');
-  assert.deepEqual(assemble(compact).functions[0].code, code);
+  assert.deepEqual(assemble(compact), mod);
   assert.deepEqual(assemble(disassemble(mod)), mod);
   assert.throws(() => assemble(text.replace('interval Tick', 'interval Exit')), /no event kind Exit/);
 });
@@ -257,7 +256,7 @@ test('the peephole pass threads jumps and fuses pairs without changing behavior'
   }
   print("\\(acc) \\(i)")
 }`;
-  const mod = compile(src), ops = mod.functions[0].code.map((ins) => ins[0]);
+  const ops = listing(compile(src)).functions[0].code.map((ins) => ins[0]);
   for (const op of ['INC', 'JEQ', 'IADDI']) assert.ok(ops.includes(op), op);
   assert.ok(!ops.includes('UNIT'), 'no value is pushed just to be dropped');
   assert.deepEqual(await runSource(src), ['6 5']);
@@ -290,7 +289,7 @@ test('the compiler drops stores nothing reads and lets dead locals share a slot'
     done.Error(err) => print("error")
   }
 }`;
-  const fn = compile(src).functions[0];
+  const fn = listing(compile(src)).functions[0];
   const names = { 4: 'String', 3: 'Int' };
   assert.deepEqual(fn.locals.map((t) => names[t] ?? 'handle or source').sort(),
     ['Int', 'String', 'handle or source', 'handle or source', 'handle or source']);
@@ -357,7 +356,7 @@ failed:
 .end`, RELEASE);
   assert.deepEqual(await runSource(program('  AWAIT handle.released done failed')), ['released']);
   const mod = assemble(program('  AWAIT handle.released done failed'));
-  assert.deepEqual(mod.functions[0].code[8], ['AWAIT', 1, [9, 12]]);
+  assert.deepEqual(listing(mod).functions[0].code[8], ['AWAIT', '1', '9', '12']);
   assert.deepEqual(assemble(disassemble(mod)), mod);
   for (const [name, tail] of Object.entries({
     'a target per event kind': '  AWAIT handle.released done',
@@ -368,7 +367,7 @@ failed:
 });
 
 test('the compiler turns a request and the wait on it into AWAIT', () => {
-  const ops = (body) => compile(`task main() -> Unit {\n let t = timer.start(1, 0)\n defer t.close()\n${body}\n}`).functions[0].code.map((i) => i[0]);
+  const ops = (body) => listing(compile(`task main() -> Unit {\n let t = timer.start(1, 0)\n defer t.close()\n${body}\n}`)).functions[0].code.map((i) => i[0]);
   const both = 'wait { r.Done => {}\n r.Error(e) => log(e) }';
   assert.ok(ops(` let r = t.released()\n ${both}`).includes('AWAIT'));
   assert.ok(ops(` let r = t.released()\n let n = ${both.replace('{}', '1').replace('log(e)', '2')}`).includes('AWAIT'));
@@ -497,58 +496,38 @@ test('verifier rejects invalid modules before execution', () => {
 test('the verifier follows a chain as long as the module without recursing', { timeout: 60000 }, () => {
   // A module can build each type from the next, or have each function call the next, as many
   // times as it has bytes. Followed on the native stack, such a chain overflows it.
-  const base = () => assemble(asm('.func pure valid [["s",4]] -> 1 locals [["deep",6]]\n BOOL 1\n RET\n.end\n.func task main [] -> 0 locals []\n UNIT\n RET\n.end'));
-  const OPTION = 0x14, MAP = 0x17, RECORD = 0x10, n = 100000;
+  const n = 100000, many = (count, line) => Array.from({ length: count }, (_, i) => line(i)).join('\n');
+  const base = (types) => asm('.func pure valid [["s",4]] -> 1 locals [["deep",6]]\n BOOL 1\n RET\n.end\n.func task main [] -> 0 locals []\n UNIT\n RET\n.end', types);
 
   // Each type is an Option of the one after it. The pure function's local asks whether the
   // first can hold a reference, and the map whether it can be a key.
-  const options = base();
-  options.types = Array.from({ length: n }, (_, i) => ({ tag: OPTION, args: [i + 1 < n ? i + 7 : 3] }));
-  options.types.push({ tag: MAP, args: [6, 3] });
-  checkBytes(encodeModule(options));
+  check(base(`${many(n, (i) => `.type [20,${i + 1 < n ? i + 7 : 3}]`)}\n.type [23,6,3]`));
 
   // Each @wire record holds the one after it. Asking each in turn whether everything it
   // holds has a wire schema must not walk the rest of the chain every time.
-  const records = base();
-  records.types = Array.from({ length: n }, (_, i) => ({ tag: RECORD, key: `app.R${i}`, flags: 1, fields: [{ name: 'next', type: i + 1 < n ? i + 7 : 3 }] }));
-  checkBytes(encodeModule(records));
-  records.types[n - 1].fields[0].type = n + 6;
-  records.types.push({ tag: MAP, args: [3, 3] });
-  assert.throws(() => checkBytes(encodeModule(records)), (e) => e instanceof VerifyError && /@wire type app\.R\d+ has a component without a wire schema/.test(e.message));
+  const records = (last) => many(n, (i) => `.type [16,"app.R${i}",1,[["next",${i + 1 < n ? i + 7 : last}]]]`);
+  check(base(records(3)));
+  assert.throws(() => check(base(`${records(n + 6)}\n.type [23,3,3]`)), (e) => e instanceof VerifyError && /@wire type app\.R\d+ has a component without a wire schema/.test(e.message));
 
   // Each function calls the one after it.
-  const calls = base();
-  calls.types = [{ tag: OPTION, args: [3] }];
-  calls.functions = Array.from({ length: n }, (_, i) => ({
-    name: `f${i}`, mode: i ? 0 : 1, params: [], result: 0, locals: [], code: i + 1 < n ? [['CALL', i + 1], ['RET']] : [['UNIT'], ['RET']], cleanups: [], masked: [],
-  }));
-  calls.entry = 0;
-  checkBytes(encodeModule(calls));
+  check(asm(many(n, (i) => `.func ${i ? 'fn f' : 'task main'}${i || ''} [] -> 0 locals []\n ${i + 1 < n ? `CALL ${i + 1}` : 'UNIT'}\n RET\n.end`), '.type [20,3]'));
 });
 
 test('verifying a module costs in proportion to its size', { timeout: 60000 }, () => {
   // Each of these was small for what it asked of the verifier: memory or time that grew
   // with the square of its size.
-  const base = () => assemble(asm('.func pure valid [["s",4]] -> 1 locals []\n BOOL 1\n RET\n.end\n.func task main [] -> 0 locals [["x",4]]\n CONST "s"\n SETR x\n UNIT\n DROP\n UNIT\n RET\n.end'));
-  const [push, set, unit, drop, , ret] = base().functions[1].code;
-  const OPTION = 0x14, LIST = 0x16, ENUM = 0x11, n = 50000;
-  const verifies = (change) => { const mod = base(); change(mod, mod.functions[1]); checkBytes(encodeModule(mod)); };
+  const n = 50000, many = (count, line) => Array.from({ length: count }, (_, i) => line(i)).join('\n');
+  const program = ({ types = '', locals = '[]', body = ' UNIT\n RET', own = '[["x",4]]' }) =>
+    check(asm(`.func pure valid [["s",4]] -> 1 locals ${locals}\n BOOL 1\n RET\n.end\n.func task main [] -> 0 locals ${own}\n${body}\n.end`, types));
 
   // Operands pushed one after another, as a list literal pushes its items.
-  verifies((mod, main) => { main.code = [...Array(n).fill(unit), ...Array(n).fill(drop), unit, ret]; });
+  program({ body: `${many(n, () => ' UNIT')}\n${many(n, () => ' DROP')}\n UNIT\n RET` });
   // As many imports of one operation as there are types to make a list of.
-  verifies((mod) => {
-    mod.types = [];
-    for (let i = 0; i < n; i++) mod.types.push({ tag: OPTION, args: [i ? 4 + 2 * i : 3] }, { tag: LIST, args: [6 + 2 * i] });
-    mod.imports = Array.from({ length: n }, (_, i) => ({ kind: 0, key: 'core.list.new', params: [], result: 7 + 2 * i, pure: 1 }));
-  });
+  program({ types: `${many(n, (i) => `.type [20,${i ? 4 + 2 * i : 3}]\n.type [22,${6 + 2 * i}]`)}\n${many(n, (i) => `.import [0,"core.list.new",[],${7 + 2 * i},1]`)}` });
   // One enum with that many cases.
-  verifies((mod) => { mod.types = [{ tag: ENUM, key: 'app.E', flags: 0, cases: Array.from({ length: 2 * n }, (_, i) => ({ name: `C${i}`, wireTag: i, fields: [] })) }]; });
+  program({ types: `.type ${JSON.stringify([17, 'app.E', 0, Array.from({ length: 2 * n }, (_, i) => [`C${i}`, i, []])])}` });
   // A pure function whose every local is of a type that deep.
-  verifies((mod) => {
-    mod.types = Array.from({ length: n }, (_, i) => ({ tag: OPTION, args: [i ? i + 5 : 3] }));
-    mod.functions[0].locals = Array(n).fill(n + 5);
-  });
+  program({ types: many(n, (i) => `.type [20,${i ? i + 5 : 3}]`), locals: JSON.stringify(Array.from({ length: n }, (_, i) => [`v${i}`, n + 5])) });
   // Blocks laid out backwards: each jumps to the one before it, and the first reads a local.
   const blocks = ['.func task main [] -> 0 locals [["x",4]]', ' CONST "s"', ' SETR x', ` JMP b${n - 1}`, 'b0:', ' GETR x', ' DROPR', ' UNIT', ' RET'];
   for (let i = 1; i < n; i++) blocks.push(`b${i}:`, ` JMP b${i - 1}`);
@@ -557,14 +536,9 @@ test('verifying a module costs in proportion to its size', { timeout: 60000 }, (
   // What does grow with the square is a function's locals times its length. A function may
   // have thousands of locals; one with so many that checking it would take more than the
   // module's size allows is refused.
-  const locals = (count) => (mod, main) => {
-    main.locals = Array(count).fill(4);
-    main.code = [];
-    for (let i = 0; i < count; i++) main.code.push(push, [set[0], i]);
-    main.code.push(unit, ret);
-  };
-  verifies(locals(5000));
-  assert.throws(() => verifies(locals(40000)), (e) => e instanceof VerifyError && /too many locals for a module of this size/.test(e.message));
+  const locals = (count) => program({ own: JSON.stringify(Array.from({ length: count }, (_, i) => [`v${i}`, 4])), body: `${many(count, (i) => ` CONST "s"\n SETR ${i}`)}\n UNIT\n RET` });
+  locals(5000);
+  assert.throws(() => locals(40000), (e) => e instanceof VerifyError && /too many locals for a module of this size/.test(e.message));
 });
 
 test('every example verifies and survives an assembly round trip', async () => {
@@ -572,9 +546,9 @@ test('every example verifies and survives an assembly round trip', async () => {
   const dir = new URL('../examples/', import.meta.url);
   for (const name of fs.readdirSync(dir).filter((n) => /\.uv[sa]$/.test(n))) {
     const text = fs.readFileSync(new URL(name, dir), 'utf8');
-    const bytes = encodeModule(name.endsWith('.uva') ? assemble(text) : compile(text));
+    const bytes = name.endsWith('.uva') ? assemble(text) : compile(text);
     checkBytes(bytes);
-    assert.deepEqual(encodeModule(assemble(disassemble(decodeModule(bytes)))), bytes, name);
+    assert.deepEqual(assemble(disassemble(bytes)), bytes, name);
   }
 });
 

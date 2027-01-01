@@ -4,54 +4,60 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compile, encodeModule, disassemble, decodeModule, pack } from '../src/index.js';
-import { runProgram } from '../src/wasm.js';
-import { build, VM_PATH } from './helpers.js';
+import { compile, disassemble, pack, uvstack } from '../src/index.js';
+import { loadProgram } from '../src/wasm.js';
+import { build, tempFile, vmSync, VM_PATH } from './helpers.js';
 import { matches } from './matches.js';
+import { takeApart } from './packed.js';
 
 const at = (name) => fileURLToPath(new URL(`../${name}`, import.meta.url));
 const vm = await WebAssembly.compile(fs.readFileSync(at('compiler/uvstack.wasm')));
-const program = new Uint8Array(fs.readFileSync(at('compiler/uvstack.uvsb')));
-const uvstack = (args, files) => runProgram(vm, program, args, files);
-const made = (source) => encodeModule(compile(source));
+const PROGRAM = at('compiler/uvstack.uvsb');
+/** What the same compiler makes of a source on the native VM. */
+function native(source) {
+  const out = tempFile(''), r = vmSync([PROGRAM, 'emit', tempFile(source, 'uvs'), out]);
+  assert.equal(r.status, 0, r.stderr);
+  return fs.readFileSync(out);
+}
 
 test('it needs nothing from the page', () => {
   assert.deepEqual(WebAssembly.Module.imports(vm), []);
 });
 
-test('it compiles every program in the repository to the same module', async () => {
+test('it compiles every program in the repository to the module that the native VM does', () => {
   const sources = ['bench', 'compiler', 'examples'].flatMap((dir) => fs.readdirSync(at(dir), { recursive: true }).filter((f) => f.endsWith('.uvs')).map((f) => path.join(dir, f)));
   assert.ok(sources.length > 20 && sources.includes('compiler/uvstack.uvs'));
   for (const name of sources) {
     const source = fs.readFileSync(at(name), 'utf8');
-    const r = await uvstack(['emit', 'a.uvs', 'a.uvsb'], { 'a.uvs': source });
+    const r = uvstack(['emit', 'a.uvs', 'a.uvsb'], { 'a.uvs': source });
     assert.deepEqual([r.status, r.stderr], [0, ''], name);
-    assert.ok(Buffer.from(made(source)).equals(r.file('a.uvsb')), name);
+    assert.ok(native(source).equals(r.file('a.uvsb')), name);
   }
   const { source } = matches(+(process.env.UVSTACK_TEST_SEED || 1), 40);
-  assert.ok(Buffer.from(made(source)).equals((await uvstack(['emit', 'a.uvs', 'b'], { 'a.uvs': source })).file('b')));
+  assert.ok(native(source).equals(compile(source)));
 });
 
-test('it packs, unpacks and disassembles, and says what is wrong', async () => {
-  const hello = 'task main() -> Unit { print("hello") }', listing = disassemble(decodeModule(made(hello)));
-  assert.equal((await uvstack(['dis', 'a.uvs'], { 'a.uvs': hello })).stdout, listing);
-  assert.ok(Buffer.from(made(hello)).equals((await uvstack(['emit', 'a.uva', 'b'], { 'a.uva': listing })).file('b')));
-  const wrong = await uvstack(['emit', 'a.uvs', 'b'], { 'a.uvs': 'task main() -> Unit {\n  prnt(1)\n}' });
+test('it packs, unpacks and disassembles, and says what is wrong', () => {
+  const hello = 'task main() -> Unit { print("hello") }', listing = disassemble(compile(hello));
+  assert.equal((uvstack(['dis', 'a.uvs'], { 'a.uvs': hello })).stdout, listing);
+  assert.ok(native(hello).equals((uvstack(['emit', 'a.uva', 'b'], { 'a.uva': listing })).file('b')));
+  const wrong = uvstack(['emit', 'a.uvs', 'b'], { 'a.uvs': 'task main() -> Unit {\n  prnt(1)\n}' });
   assert.deepEqual([wrong.status, wrong.stdout, wrong.stderr, wrong.file('b')], [1, '', 'a.uvs:2:7: unknown function prnt\n', null]);
-  assert.equal((await uvstack(['dis', 'none.uvs'])).stderr, 'none.uvs: no such file or directory\n');
-  assert.equal((await uvstack([])).status, 2);
+  assert.equal((uvstack(['dis', 'none.uvs'])).stderr, 'none.uvs: no such file or directory\n');
+  assert.equal((uvstack([])).status, 2);
 
   const runtime = new Uint8Array(fs.readFileSync(VM_PATH));
   if (runtime[0] === 35) return; // a wrapper that starts the VM some other way is no runtime to pack
-  const box = await uvstack(['pack', '--runtime', 'vm', '--applet', 'b=a.uvs', '--applet', 'a=a.uvs', '-o', 'box'], { vm: runtime, 'a.uvs': hello });
+  const box = uvstack(['pack', '--runtime', 'vm', '--applet', 'b=a.uvs', '--applet', 'a=a.uvs', '-o', 'box'], { vm: runtime, 'a.uvs': hello });
   assert.equal(box.status, 0, box.stderr);
-  assert.ok(Buffer.from(await pack({ runtime, modules: ['a', 'b'].map((name) => ({ name, source: hello })), multicall: true })).equals(box.file('box')));
-  assert.match((await uvstack(['unpack', 'box'], { box: box.file('box') })).stdout, /^multicall .*\na\t\d+\nb\t\d+\n$/);
+  assert.deepEqual(takeApart(box.file('box')).modules, ['a', 'b'].map((name) => ({ name, bytes: compile(hello) })));
+  assert.deepEqual(pack({ runtime, modules: ['a', 'b'].map((name) => ({ name, source: hello })), multicall: true }), box.file('box'));
+  assert.match((uvstack(['unpack', 'box'], { box: box.file('box') })).stdout, /^multicall .*\na\t\d+\nb\t\d+\n$/);
 });
 
-test('a program of any kind runs, as far as it needs no more than files', async () => {
-  const run = (source, args, files) => runProgram(vm, build(source), args, files);
-  const r = await run(`task work(n: Int) -> Int { n * n }
+test('a program of any kind runs, as far as it needs no more than files', () => {
+  const run = (source, args, files) => loadProgram(vm, build(source))(args, files);
+  const r = run(`task work(n: Int) -> Int { n * n }
 task main() -> Unit {
   let job = spawn work(12)
   wait { job.Done(n) => print("\\(n)"); job.Error(err) => exit(1) }
@@ -67,8 +73,15 @@ task main() -> Unit {
 }`, ['caf\u00e9'], { out: 'some' });
   assert.deepEqual([r.status, r.stdout, r.stderr, Buffer.from(r.file('out')).toString()], [7, '144\n500 true\n', '5\n', 'some more']);
 
-  assert.deepEqual(await run('task main() -> Unit { print("\\(process.cwd())") }').then((r) => [r.status, r.stderr]), [70, 'ENOSYS: process.cwd is not available here\n']);
-  assert.match((await run('task main() -> Unit { print("\\([1][args().len()])") }', ['x'])).stderr, /out of range/);
-  const bad = made('task main() -> Unit { print("x") }').slice(0, 40);
-  assert.equal((await runProgram(vm, bad)).status, 126);
+  const cwd = run('task main() -> Unit { print("\\(process.cwd())") }');
+  assert.deepEqual([cwd.status, cwd.stderr], [70, 'ENOSYS: process.cwd is not available here\n']);
+  assert.match((run('task main() -> Unit { print("\\([1][args().len()])") }', ['x'])).stderr, /out of range/);
+  const bad = compile('task main() -> Unit { print("x") }');
+  assert.throws(() => loadProgram(vm, bad.slice(0, 40)), /^Error: invalid module: /);
+  // A run leaves nothing for the next.
+  const count = loadProgram(vm, build(`task main() -> Unit {
+  let opening = fs.open("log", Read)
+  wait { opening.Opened(file) => { file.close(); print("found") }; opening.Error(err) => print("none") }
+}`));
+  assert.deepEqual([{ log: '' }, {}, { log: 'x' }, {}].map((files) => count([], files).stdout), ['found\n', 'none\n', 'found\n', 'none\n']);
 });

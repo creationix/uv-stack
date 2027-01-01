@@ -1,6 +1,6 @@
 //! Reserved standard declarations: nominal types, event sets and the
 //! signatures of the import catalog, read from catalog.txt, which the
-//! compiler shares (src/catalog-data.js is generated from it).
+//! compiler shares (its copy in compiler/uvstack.uvs is generated from it).
 const std = @import("std");
 const util = @import("util.zig");
 const types = @import("types.zig");

@@ -1,11 +1,10 @@
 // What compiled programs do, against an interpreter that walks their trees.
-// The two compilers are ports of each other and can share a mistake. This one
-// shares only the parser with them.
+// It shares only the parser with the compiler, so a mistake in what follows shows.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compile, encodeModule, CompileError } from '../src/index.js';
-import { parse } from '../src/compiler/parser.js';
+import { compile, UvstackError } from '../src/index.js';
 import { tempFile, vmSync } from './helpers.js';
+import { routines } from './listing.js';
 import { matches } from './matches.js';
 
 const PROGRAMS = 400;
@@ -263,9 +262,9 @@ test('random programs do what an interpreter of their source does', { timeout: 1
   for (let i = 0; i < PROGRAMS; i++) {
     const body = next(), source = around(body), told = `seed ${seed}, program ${i}: ${body}`;
     let module;
-    try { module = encodeModule(compile(source)); } catch (e) { if (e instanceof CompileError) continue; throw e; }
+    try { module = compile(source); } catch (e) { if (e instanceof UvstackError) continue; throw e; }
     let expected = null;
-    try { expected = interpret(parse(source)); } catch (e) { if (!(e instanceof TooLong)) throw e; }
+    try { expected = interpret(routines(source)); } catch (e) { if (!(e instanceof TooLong)) throw e; }
     if (expected) {
       const { status, stdout, stderr } = run(module);
       assert.deepEqual({ status, stdout }, expected, `${told}\n${stderr}`);
@@ -282,7 +281,7 @@ test('a random match takes the first arm that fits, and binds what it names', { 
   const seed = +(process.env.UVSTACK_TEST_SEED || 1);
   for (let i = 0; i < 6; i++) {
     const { source, expected } = matches(seed * 100 + i, 40);
-    const { status, stdout, stderr } = vmSync([tempFile(encodeModule(compile(source)))]);
+    const { status, stdout, stderr } = vmSync([tempFile(compile(source))]);
     assert.equal(status, 0, stderr);
     const got = stdout.split('\n').slice(0, -1);
     const wrong = expected.findIndex((line, k) => line !== got[k]);
