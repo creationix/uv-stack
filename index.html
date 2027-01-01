@@ -169,7 +169,7 @@ section { padding: 4.5rem 0; }
     <a class="brand" href="/"><img src="/site/mark.svg" alt="">uvstack</a>
     <nav class="site-nav">
       <a href="/examples/">Examples</a>
-      <a href="/docs/UVStack-0.7.md">Spec</a>
+      <a href="/docs/UVStack-0.8.md">Spec</a>
       <a href="/CHANGELOG.md">Changelog</a>
       <a href="/blog/">Blog</a>
       <a class="wide-only" href="https://github.com/creationix/uv-stack">GitHub</a>
@@ -190,7 +190,7 @@ section { padding: 4.5rem 0; }
         <div class="actions">
           <a class="button primary" href="#run">Run it</a>
           <a class="button" href="/examples/">Examples</a>
-          <a class="button" href="/docs/UVStack-0.7.md">Read the spec</a>
+          <a class="button" href="/docs/UVStack-0.8.md">Read the spec</a>
         </div>
       </div>
     </div>
@@ -223,7 +223,7 @@ section { padding: 4.5rem 0; }
         </div>
       </div>
     </figure>
-    <p class="status"><b>v0.7 · design draft.</b> The language and bytecode still change between versions; the <a href="/CHANGELOG.md">changelog</a> lists what broke. The VM runs on Linux and macOS.</p>
+    <p class="status"><b>v0.8 · design draft.</b> The language and bytecode still change between versions; the <a href="/CHANGELOG.md">changelog</a> lists what broke. The VM runs on Linux and macOS.</p>
   </div>
 </section>
 
@@ -451,13 +451,13 @@ uvstack-vm --check &lt;module.uvsb&gt;</code></pre>
       <div>
         <h3>Changelog <a href="/CHANGELOG.md">all versions →</a></h3>
         <div class="release">
-          <span class="tag">0.7 · 2027-01-01</span>
+          <span class="tag">0.8 · 2027-01-01</span>
           <ul>
-            <li><b>Breaking:</b> the bytecode is UVSB 0.5, so compile your modules again. <code>Array</code> and <code>object</code> are now taken names.</li>
-            <li>The VM makes machine code on x86-64 and ARM64, and its collector works in small slices between turns.</li>
-            <li>Types may contain themselves. New in the language: <code>Array&lt;T&gt;</code>, <code>object</code>, <code>xs[i]</code>, and <code>for x in 5 by -1</code>.</li>
-            <li>There is a UVStack compiler written in UVStack, and it compiles itself.</li>
-            <li>A module can be a command: <code>uvstack build --exec hello.uvs</code>.</li>
+            <li><code>uvstack</code> is one executable of 1.3 MB, written in UVStack: compiler, assembler, packer and command line. It needs no Node.</li>
+            <li><b>Breaking:</b> the tools in JavaScript are gone. The npm package runs <code>uvstack</code> through WebAssembly, with a smaller API.</li>
+            <li><b>Breaking:</b> compile modules that use <code>fs.stat</code> again. Other 0.7 modules still run.</li>
+            <li>The <a href="/examples/uvbox/builder.html">toolbox builder</a> compiles and packs in the page with <code>uvstack</code> itself.</li>
+            <li>New from libuv: <code>fs.chmod</code>, <code>fs.unlink</code>, <code>fs.rmdir</code>, <code>fs.mkdtemp</code>, <code>os.tmpdir</code> and <code>process.exepath</code>.</li>
           </ul>
         </div>
       </div>
@@ -477,7 +477,7 @@ uvstack-vm --check &lt;module.uvsb&gt;</code></pre>
 <footer class="site-footer">
   <div class="wrap">
     <span>uvstack · a language and bytecode for event loops</span>
-    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.7.md">Spec</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/CHANGELOG.md">Changelog</a><a href="/blog/">Blog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
+    <nav><a href="/examples/">Examples</a><a href="/docs/UVStack-0.8.md">Spec</a><a href="/docs/optimization-notes.md">Optimization notes</a><a href="/CHANGELOG.md">Changelog</a><a href="/blog/">Blog</a><a href="https://github.com/creationix/uv-stack">GitHub</a><a href="https://revision.studio">Served by revision</a></nav>
   </div>
 </footer>
 </body>
