@@ -16,6 +16,8 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 - `uvstack run` leaves SIGINT to the program. It used to pass it on, so that a program in a terminal got Ctrl-C twice and could end before its cleanup.
 - The assembler names the right line when `.entry` or a type names a function that doesn't exist. It used to name the last line of the file. A module whose strings run past their section is reported as that, and no longer as one that is not UTF-8.
 
+- **New:** the VM can be built for WebAssembly, in 265 KB, to run programs that turn files into files. With it the [toolbox builder](/examples/uvbox/builder.html) compiles and packs in the page with `uvstack` itself. It has files in memory and no other host operation: it is a way to run the compiler, and not a second host. See [Packaging](/docs/Packaging.md).
+
 ### Host
 
 - New operations, each a function of libuv: `fs.chmod`, `fs.unlink`, `fs.rmdir`, `fs.mkdtemp`, `os.tmpdir` and `process.exepath`. The catalog is a new one, so `uvstack pack` needs a runtime of this version.

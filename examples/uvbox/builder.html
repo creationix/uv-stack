@@ -39,7 +39,7 @@ textarea { width: 100%; min-height: 12rem; box-sizing: border-box; resize: verti
   <p class="kicker">UVBox</p>
   <h1>Build your own toolbox</h1>
   <p>Choose applets, add one of your own, and download a single static Linux executable. Everything happens in this page:
-    the compiler and the packer are the same JavaScript the command line uses, and no server builds anything. The runtime verifies
+    it runs <code>uvstack</code>, the same program as on the command line, on a VM built for WebAssembly, and no server builds anything. The runtime verifies
     every module again when it starts. Make the download executable with <code>chmod +x</code>.</p>
 
   <section class="step">
@@ -78,10 +78,22 @@ task main() -> Unit {
 </main>
 
 <script type="module">
-import { pack, runtimeInfo, catalogFingerprint, toHex } from '../../src/index.js';
+import { runProgram } from '../../src/wasm.js';
 
 const $ = (id) => document.getElementById(id);
 const base = new URL('./', import.meta.url);
+const fetched = async (path) => {
+  const response = await fetch(new URL(path, base));
+  if (!response.ok) throw new Error(`${path}: ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
+};
+const tool = Promise.all([fetched('../../compiler/uvstack.wasm').then((bytes) => WebAssembly.compile(bytes)), fetched('../../compiler/uvstack.uvsb')]);
+/** Run `uvstack` with these arguments on these files, or throw the error it gives. */
+async function uvstack(args, files) {
+  const r = await runProgram(...await tool, args, files);
+  if (r.status !== 0) throw new Error(r.stderr.trim() || `uvstack ended with status ${r.status}`);
+  return r;
+}
 const manifest = await (await fetch(new URL('manifest.json', base))).json();
 let runtime = null;
 
@@ -95,12 +107,11 @@ async function useRuntime(bytes, from) {
   const info = $('runtime-info');
   info.className = 'status';
   try {
-    const i = runtimeInfo(bytes);
-    const same = i.catalog === await catalogFingerprint();
-    runtime = same ? bytes : null;
-    info.textContent = `${from}: ${i.target}, ${bytes.length} bytes, UVSB ${i.uvsb}, ` +
-      (same ? 'catalog matches this compiler' : 'catalog does NOT match this compiler: use a runtime from the same release');
-    if (!same) info.className = 'status error';
+    // What can be packed into it can be built with it: a small program says whether that is so.
+    const made = await uvstack(['pack', '--runtime', 'runtime', '-o', 'made', 'a.uvs'], { runtime: bytes, 'a.uvs': 'task main() -> Unit {}' });
+    const [, size, target] = (await uvstack(['unpack', 'made'], { made: made.file('made') })).stdout.split('\n')[0].split(' · ');
+    runtime = bytes;
+    info.textContent = `${from}: ${target}, ${size.replace('runtime ', '')}, matches this compiler`;
   } catch (e) {
     runtime = null;
     info.className = 'status error';
@@ -120,22 +131,28 @@ $('build').addEventListener('click', async () => {
   result.className = 'status';
   try {
     if (!runtime) throw new Error('choose a runtime first');
-    const modules = [];
+    const files = { runtime }, applets = [];
+    const add = (name, source) => {
+      const file = `${name}.uvs`; // errors name it
+      files[file] = source;
+      applets.push(name);
+    };
     for (const box of document.querySelectorAll('#applets input:checked')) {
-      const source = await (await fetch(new URL(manifest.applets[box.value], base))).text();
-      modules.push({ name: box.value, source });
+      add(box.value, await fetched(manifest.applets[box.value]));
     }
-    if ($('custom-on').checked) modules.push({ name: $('custom-name').value.trim(), source: $('custom-source').value });
+    if ($('custom-on').checked) add($('custom-name').value.trim(), $('custom-source').value);
+    if (new Set(applets).size < applets.length) throw new Error(`two applets have the name ${$('custom-name').value.trim()}`);
     result.textContent = 'compiling and packing…';
-    const exe = await pack({ runtime, modules, multicall: true });
-    const digest = toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', exe)));
+    const made = await uvstack(['pack', '--runtime', 'runtime', '-o', 'made', ...applets.flatMap((name) => ['--applet', `${name}=${name}.uvs`])], files);
+    const exe = made.file('made');
+    const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', exe))].map((b) => b.toString(16).padStart(2, '0')).join('');
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([exe], { type: 'application/octet-stream' }));
     a.download = $('out-name').value.trim() || 'mybox';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
-    result.textContent = `${a.download}: ${exe.length} bytes, ${modules.length} applets (${modules.map((m) => m.name).join(', ')})\nsha256 ${digest}\n\n` +
-      `chmod +x ${a.download}\n./${a.download} --list\n./${a.download} ${modules[0].name}`;
+    result.textContent = `${a.download}: ${exe.length} bytes, ${applets.length} applets (${applets.join(', ')})\nsha256 ${digest}\n\n` +
+      `chmod +x ${a.download}\n./${a.download} --list\n./${a.download} ${applets[0]}`;
   } catch (e) {
     result.className = 'status error';
     result.textContent = e.message;

@@ -62,6 +62,10 @@ jobs:
           node scripts/build-runtimes.mjs --out /tmp/again
           cmp dist/runtimes/uvstack-vm-x86_64-linux-musl /tmp/again/uvstack-vm-x86_64-linux-musl
           cmp dist/runtimes/uvstack-vm-aarch64-linux-musl /tmp/again/uvstack-vm-aarch64-linux-musl
+      - name: The VM for WebAssembly in the repository is the one its source makes
+        run: |
+          npm run build:wasm
+          git diff --exit-code compiler/uvstack.wasm
       - name: Static and self-contained
         run: |
           file dist/runtimes/uvstack-vm-x86_64-linux-musl | grep 'statically linked'

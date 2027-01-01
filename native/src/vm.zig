@@ -14,7 +14,7 @@ const jit = @import("jit.zig");
 const wire = @import("wire.zig");
 const json = @import("json.zig");
 const corelib = @import("corelib.zig");
-const host = @import("host.zig");
+const host = if (@import("builtin").cpu.arch.isWasm()) @import("host_wasm.zig") else @import("host.zig");
 
 const Ty = types.Ty;
 const Value = value.Value;
@@ -23,6 +23,11 @@ const Ins = lower.Ins;
 const K = cat.K;
 
 pub const Trap = error{Trap};
+
+/// For UVSTACK_GC_TRACE. A page has nowhere to print it, and it would bring a good part of the standard library.
+fn tell(comptime f: []const u8, args: anytype) void {
+    if (!@import("builtin").cpu.arch.isWasm()) std.debug.print(f, args);
+}
 
 const quantum = 10_000; // fuel per dispatch: about as many guest instructions
 const call_cost = jit.call_cost;
@@ -1084,7 +1089,7 @@ pub const Runtime = struct {
                     const items = r[ip[0].b].array();
                     const i: u64 = @bitCast(s[ip[0].c].int);
                     if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
-                    s[ip[0].a] = items[i];
+                    s[ip[0].a] = items[@intCast(i)];
                     ip += 1;
                     continue :sw ip[0].op;
                 },
@@ -1092,7 +1097,7 @@ pub const Runtime = struct {
                     const items = r[ip[0].b].array();
                     const i: u64 = @bitCast(s[ip[0].c].int);
                     if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
-                    r[ip[0].a] = items[i];
+                    r[ip[0].a] = items[@intCast(i)];
                     ip += 1;
                     continue :sw ip[0].op;
                 },
@@ -1196,7 +1201,7 @@ pub const Runtime = struct {
                     const items = r[ip[0].b].map().items().?;
                     const i: u64 = @bitCast(s[ip[0].c].int);
                     if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
-                    s[ip[0].a] = items[i];
+                    s[ip[0].a] = items[@intCast(i)];
                     ip += 1;
                     continue :sw ip[0].op;
                 },
@@ -1204,7 +1209,7 @@ pub const Runtime = struct {
                     const items = r[ip[0].b].map().items().?;
                     const i: u64 = @bitCast(s[ip[0].c].int);
                     if (i >= items.len) return rt.outOfRange(@bitCast(i), items.len);
-                    r[ip[0].a] = items[i];
+                    r[ip[0].a] = items[@intCast(i)];
                     ip += 1;
                     continue :sw ip[0].op;
                 },
@@ -1212,7 +1217,7 @@ pub const Runtime = struct {
                     const data = r[ip[0].b].blob();
                     const i: u64 = @bitCast(s[ip[0].c].int);
                     if (i >= data.len) return rt.outOfRange(@bitCast(i), data.len);
-                    s[ip[0].a] = Value.of(data[i]);
+                    s[ip[0].a] = Value.of(data[@intCast(i)]);
                     ip += 1;
                     continue :sw ip[0].op;
                 },
@@ -1220,7 +1225,7 @@ pub const Runtime = struct {
                     const data = r[ip[0].b].blob();
                     const i: u64 = @bitCast(s[ip[0].c].int);
                     if (i < data.len) {
-                        s[ip[0].a] = Value.of(data[i]);
+                        s[ip[0].a] = Value.of(data[@intCast(i)]);
                         ip = frame.code.ins.ptr + ip[1].a;
                     } else ip = frame.code.ins.ptr + ip[1].b;
                     continue :sw ip[0].op;
@@ -1230,7 +1235,7 @@ pub const Runtime = struct {
                     const items = r[ip[0].b].array();
                     const i: u64 = @bitCast(s[ip[0].c].int);
                     if (i < items.len) {
-                        if (how.ref) r[ip[0].a] = items[i] else s[ip[0].a] = items[i];
+                        if (how.ref) r[ip[0].a] = items[@intCast(i)] else s[ip[0].a] = items[@intCast(i)];
                         ip = frame.code.ins.ptr + ip[1].a;
                     } else ip = frame.code.ins.ptr + ip[1].b;
                     continue :sw ip[0].op;
@@ -1411,13 +1416,13 @@ pub const Runtime = struct {
             .bytes_get => {
                 const data = r[ip[0].b].blob();
                 const i: u64 = @bitCast(s[ip[0].c].int);
-                r[ip[0].a] = if (i < data.len) heap.some(Value.of(data[i]), false) else heap.none();
+                r[ip[0].a] = if (i < data.len) heap.some(Value.of(data[@intCast(i)]), false) else heap.none();
             },
             .list_get => {
                 const how: lower.Keyed = @bitCast(ip[0].d);
                 const items = r[ip[0].b].array();
                 const i: u64 = @bitCast(s[ip[0].c].int);
-                r[ip[0].a] = if (i < items.len) heap.some(items[i], how.ref) else heap.none();
+                r[ip[0].a] = if (i < items.len) heap.some(items[@intCast(i)], how.ref) else heap.none();
             },
             .cancel => {
                 rt.cancel(Task.of(r[ip[0].a]));
@@ -1480,10 +1485,11 @@ pub const Runtime = struct {
         @branchHint(.cold);
         const code = &rt.codes[index];
         lower.lower(rt.prog, rt.codes, code);
+        if (!jit.supported) return;
         const m = rt.jit orelse return;
         const from = uv.uv_hrtime();
         jit.compile(m, rt.prog, &rt.heap, code, index);
-        if (rt.gc_trace) std.debug.print("jit: {s} {d} instructions {s} {d} ns {d} bytes\n", .{ code.func.name, code.ins.len, if (code.native != null) "compiled" else "left", uv.uv_hrtime() - from, m.x.out.len() });
+        if (rt.gc_trace) tell("jit: {s} {d} instructions {s} {d} ns {d} bytes\n", .{ code.func.name, code.ins.len, if (code.native != null) "compiled" else "left", uv.uv_hrtime() - from, m.x.out.len() });
     }
     /// The register code of a function, made when it first runs.
     inline fn codeOf(rt: *Runtime, index: usize) *const lower.Code {
@@ -1494,7 +1500,7 @@ pub const Runtime = struct {
 
     /// Make machine code from now on, where that is possible.
     pub fn compile(rt: *Runtime) void {
-        rt.jit = jit.Machine.create(rt.codes.len, rebuild);
+        if (jit.supported) rt.jit = jit.Machine.create(rt.codes.len, rebuild);
     }
 
     // ------------------------------------------------------------- GC
@@ -1584,7 +1590,7 @@ pub const Runtime = struct {
         g.recent_seen = rt.heap.recent;
         g.handles_seen = rt.handles_new;
         const last = rt.gc_work[@intFromBool(g.major)];
-        const work = if (last == 0) rt.gc_threshold / gc_guess else last;
+        const work: u64 = if (last == 0) rt.gc_threshold / gc_guess else last; // times bytes, more than 32 bits hold
         return @min(gc_most, gc_pace * work * bytes / rt.gc_threshold + gc_pace * work * handles / @max(1, rt.handle_threshold / 2));
     }
 
@@ -1721,7 +1727,7 @@ pub const Runtime = struct {
         rt.gc_threshold = @max(gc_step, @min(rt.in_use / 4, gc_extra));
         rt.gc_work[@intFromBool(g.major)] = g.work;
         g.phase = .idle;
-        if (rt.gc_trace) std.debug.print("gc: live {d}KB | {s}: marked {d} objects, {d}KB | {d} slices over {d}us, longest {d}us | pause {d}us retracing {d} tasks{s}{s}\n", .{
+        if (rt.gc_trace) tell("gc: live {d}KB | {s}: marked {d} objects, {d}KB | {d} slices over {d}us, longest {d}us | pause {d}us retracing {d} tasks{s}{s}\n", .{
             rt.in_use / 1024,
             if (g.major) "major" else "minor",
             g.live.objects,

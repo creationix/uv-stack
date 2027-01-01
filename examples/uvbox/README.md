@@ -52,7 +52,7 @@ uvstack pack --runtime uvstack-vm-x86_64-linux-musl \
 ln -s mybox hello && ./hello
 ```
 
-Or do it in a browser: [builder.html](builder.html) loads a runtime you choose, compiles your applet in the page, packs it with the bundled applets you tick and downloads the result. It uses the same `pack` function as the command line and produces the same bytes. See [Packaging](../../docs/Packaging.md) for the archive format, dispatch rules and API.
+Or do it in a browser: [builder.html](builder.html) loads a runtime you choose, compiles your applet in the page, packs it with the bundled applets you tick and downloads the result. It runs `uvstack` itself, on a VM built for WebAssembly, and produces the same bytes as the command line. See [Packaging](../../docs/Packaging.md) for the archive format, dispatch rules and API.
 
 ## Applets
 

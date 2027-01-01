@@ -6,7 +6,7 @@ const value = @import("value.zig");
 const map = @import("map.zig");
 const verify = @import("verify.zig");
 const vm = @import("vm.zig");
-const host = @import("host.zig");
+const host = if (@import("builtin").cpu.arch.isWasm()) @import("host_wasm.zig") else @import("host.zig");
 const Value = value.Value;
 const Runtime = vm.Runtime;
 

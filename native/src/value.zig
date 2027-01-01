@@ -105,7 +105,7 @@ pub const Value = extern union {
 
     /// The object in a reference slot, or null if the slot is empty.
     pub fn ref(v: Value) ?*Obj {
-        return @ptrFromInt(@as(usize, @bitCast(v.int)));
+        return @ptrFromInt(@as(usize, @truncate(@as(u64, @bitCast(v.int)))));
     }
 
     pub fn blob(v: Value) []u8 {
