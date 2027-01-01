@@ -18,7 +18,8 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 
 ### Host
 
-- New operations, each a function of libuv: `fs.chmod`, `fs.unlink`, `fs.rmdir`, `fs.mkdtemp`, `os.tmpdir` and `process.exepath`. `FileInfo` gains `mode`. Modules made for 0.7 still run, but the catalog is a new one, so `uvstack pack` needs a runtime of this version.
+- New operations, each a function of libuv: `fs.chmod`, `fs.unlink`, `fs.rmdir`, `fs.mkdtemp`, `os.tmpdir` and `process.exepath`. The catalog is a new one, so `uvstack pack` needs a runtime of this version.
+- **Breaking:** `FileInfo` gains `mode`, the file's type and permissions. A module that uses `fs.stat` has to be built again from its source, which needs no change. Other modules made for 0.7 still run.
 - `fs.open` traps if the path has a NUL in it. It used to open the file that the part before the NUL names.
 
 ## 0.7 · 2027-01-01
