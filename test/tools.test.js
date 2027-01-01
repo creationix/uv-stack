@@ -6,6 +6,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assemble, disassemble, encodeModule, decodeModule, compile, pack, unpack } from '../src/index.js';
+import { golden } from './golden.js';
+const keep = golden('tools');
 import { build, tempFile, vmSync, VM_PATH } from './helpers.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -19,8 +21,8 @@ function asm(text) {
   const r = vmSync([tools, 'emit', tempFile(text, 'uva'), out]);
   return result(r, () => fs.readFileSync(out).toString('hex'));
 }
-const sameText = (bytes, message) => assert.equal(dis(bytes), orError(() => disassemble(decodeModule(bytes))), message);
-const sameModule = (text, message) => assert.equal(asm(text), orError(() => Buffer.from(encodeModule(assemble(text))).toString('hex')), message);
+const sameText = (bytes, message) => { const r = dis(bytes); assert.equal(r, orError(() => disassemble(decodeModule(bytes))), message); keep('dis', Buffer.from(bytes).toString('hex'), r); };
+const sameModule = (text, message) => { const r = asm(text); assert.equal(r, orError(() => Buffer.from(encodeModule(assemble(text))).toString('hex')), message); keep('asm', text, r); };
 
 test('both disassemblers print every module in the repository alike, and both assemblers make it again', () => {
   const sources = ['bench', 'compiler', 'examples'].flatMap((dir) =>

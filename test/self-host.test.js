@@ -14,6 +14,9 @@ import { CATALOG } from '../src/std.js';
 import { compile, decodeModule, disassemble, encodeModule, pack } from '../src/index.js';
 import { build, tempFile, vmSync, VM_PATH } from './helpers.js';
 import { matches } from './matches.js';
+import { golden } from './golden.js';
+const keep = golden('compiler');
+const raw = (r) => (Array.isArray(r) ? r.join('\n') : `error: ${r}`);
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const SELF = path.join(root, 'compiler/uvstack.uvs');
@@ -51,10 +54,10 @@ function inUvs(command, source) {
 }
 
 function sameTokens(source, message) {
-  let theirs = inUvs('tokens', source);
+  let theirs = inUvs('tokens', source); const was = raw(theirs);
   // A number is printed as it was written, since it may not fit an Int.
   if (Array.isArray(theirs)) theirs = theirs.map((line) => JSON.parse(line, (key, v) => (key === 'Number' ? BigInt(v) : v)));
-  assert.deepEqual(theirs, orError(() => lex(source).map(printed)), message);
+  assert.deepEqual(theirs, orError(() => lex(source).map(printed)), message); keep('tokens', source, was);
 }
 
 /** The JS parser's tree as the other prints it: a node to a line, its parts below it. */
@@ -122,7 +125,7 @@ function sameTree(source, message) {
   let theirs = inUvs('tree', source);
   const plain = (_, before, sign, digits) => `${before}${sign}${BigInt(digits)}`;
   if (Array.isArray(theirs)) theirs = theirs.map((line) => line.replace(/^( *\d+:\d+ (?:int|case \w+ =) )(-?)(\w+)$/, plain));
-  assert.deepEqual(theirs, orError(() => treeLines(parse(source))), message);
+  assert.deepEqual(theirs, orError(() => treeLines(parse(source))), message); keep('tree', source, raw(theirs));
 }
 
 /** What the JS compiler resolves a program's declarations to, as the other prints it. */
@@ -168,18 +171,18 @@ function codeLines(decls) {
   return [...out, ...tableLines(c)];
 }
 
-const sameTypes = (source, message) => assert.deepEqual(inUvs('types', source), orError(() => typeLines(parse(source))), message);
+const sameTypes = (source, message) => { const r = inUvs('types', source); assert.deepEqual(r, orError(() => typeLines(parse(source))), message); keep('types', source, raw(r)); };
 
-const sameCode = (source, message) => assert.deepEqual(inUvs('code', source), orError(() => codeLines(parse(source))), message);
+const sameCode = (source, message) => { const r = inUvs('code', source); assert.deepEqual(r, orError(() => codeLines(parse(source))), message); keep('code', source, raw(r)); };
 
 /** Both compilers make the same module, byte for byte. */
 function sameModule(source, message) {
   const out = tempFile('');
   const r = vmSync([compiler, 'emit', tempFile(source, 'uvs'), out]);
   const [ours, theirs] = [orError(() => encodeModule(compile(source))), r.status === 0 ? fs.readFileSync(out) : refusal(r)];
-  if (typeof ours === 'string' || typeof theirs === 'string') return assert.deepEqual(theirs, ours, message);
+  if (typeof ours === 'string' || typeof theirs === 'string') { assert.deepEqual(theirs, ours, message); return keep('module', source, `error: ${ours}`); }
   if (!theirs.equals(ours)) assert.deepEqual(decodeModule(new Uint8Array(theirs)), decodeModule(ours), message); // says where they differ
-  assert.ok(theirs.equals(ours), message);
+  assert.ok(theirs.equals(ours), message); keep('module', source, theirs.toString('hex'));
 }
 
 const programs = ['bench', 'compiler', 'examples'].flatMap((dir) =>
