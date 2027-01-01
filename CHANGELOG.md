@@ -10,13 +10,15 @@ Each version of the specification, the UVSB bytecode and the tools that implemen
 ### The `uvstack` command
 
 - **New:** `uvstack` is one executable of about 1.3 MB that needs neither Node nor anything else. All of it is written in UVStack, in `compiler/uvstack.uvs`: the compiler, the assembler and disassembler, the packer and the command line. `npm run build:runtimes` makes one for each target, beside the runtimes. `bin/uvstack.js` is now only a launcher for who has the package from npm.
-- What it makes is the same, byte for byte, as what the JavaScript compiler, assembler and packer make. A small program builds in about a seventh of the time the JavaScript compiler takes under Node. The compiled module, `compiler/uvstack.uvsb`, is in the repository, and `npm run build:compiler` has it make itself again.
+- What it makes is the same, byte for byte, as what the JavaScript compiler, assembler and packer of 0.7 made. A small program builds in about a seventh of the time the JavaScript compiler takes under Node. The compiled module, `compiler/uvstack.uvsb`, is in the repository, and `npm run build:compiler` has it make itself again.
 - An error in a source names its file, as in `hello.uvs:2:7: unknown function prnt`, and has no `uvstack:` in front.
 - `uvstack pack --with-vm` makes an executable that is the plain runtime too, when it is started as `uvstack-vm` or with `--vm`. `uvstack` itself is one, so a link to it by that name runs modules that start with `#!/usr/bin/env uvstack-vm`.
 - `uvstack run` leaves SIGINT to the program. It used to pass it on, so that a program in a terminal got Ctrl-C twice and could end before its cleanup.
 - The assembler names the right line when `.entry` or a type names a function that doesn't exist. It used to name the last line of the file. A module whose strings run past their section is reported as that, and no longer as one that is not UTF-8.
 
 - **New:** the VM can be built for WebAssembly, in 265 KB, to run programs that turn files into files. With it the [toolbox builder](/examples/uvbox/builder.html) compiles and packs in the page with `uvstack` itself. It has files in memory and no other host operation: it is a way to run the compiler, and not a second host. See [Packaging](/docs/Packaging.md).
+- **Breaking:** the compiler, assembler, disassembler and packer in JavaScript are gone. The npm package still has `compile`, `assemble`, `disassemble` and `pack`, which now run `uvstack` through WebAssembly. `compile` and `assemble` return a module's bytes, `disassemble` takes them, and `pack` is no longer a promise. `encodeModule`, `decodeModule`, `unpack`, `runtimeInfo`, `catalogFingerprint`, `types` and `std` have no replacement, and every error is a `UvstackError`.
+- The assembler takes time in proportion to its input. It copied the rest of the text for each line, and looked through every function for each name.
 
 ### Host
 

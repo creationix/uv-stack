@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compile, disassemble, pack, uvstack } from '../src/index.js';
+import { assemble, compile, disassemble, pack, uvstack, UvstackError } from '../src/index.js';
 import { loadProgram } from '../src/wasm.js';
 import { build, tempFile, vmSync, VM_PATH } from './helpers.js';
 import { matches } from './matches.js';
@@ -53,6 +53,16 @@ test('it packs, unpacks and disassembles, and says what is wrong', () => {
   assert.deepEqual(takeApart(box.file('box')).modules, ['a', 'b'].map((name) => ({ name, bytes: compile(hello) })));
   assert.deepEqual(pack({ runtime, modules: ['a', 'b'].map((name) => ({ name, source: hello })), multicall: true }), box.file('box'));
   assert.match((uvstack(['unpack', 'box'], { box: box.file('box') })).stdout, /^multicall .*\na\t\d+\nb\t\d+\n$/);
+});
+
+test('the library throws what `uvstack` says is wrong', () => {
+  const says = (run, message) => assert.throws(run, (e) => e instanceof UvstackError && (assert.equal(e.message, message), true));
+  says(() => compile('task main() -> Unit {\n  prnt(1)\n}'), '2:7: unknown function prnt');
+  says(() => compile(''), 'a module must define exactly one `task main() -> Unit`');
+  says(() => compile('task main() -> Unit { print("a\\\n") }'), '1:32: unknown escape \\\n'); // it ends with the newline that it quotes
+  says(() => assemble('.module 0.4'), 'line 1: a module must begin with ".module 0.5"');
+  says(() => pack({ runtime: new Uint8Array(20), modules: [] }), 'nothing to pack');
+  assert.throws(() => disassemble(new Uint8Array(3)), UvstackError);
 });
 
 test('a program of any kind runs, as far as it needs no more than files', () => {

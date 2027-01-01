@@ -19,22 +19,22 @@ UVSB binary module format:
 
 * **The `uvstack` command in UVStack** (`compiler/uvstack.uvs`): the compiler, the assembler and
   disassembler, and the packer.
-* **The same in JavaScript** (`src/`, no dependencies), for the browser and to check the other against.
 * **The VM in Zig** (`native/`): `uvstack-vm` loads a `.uvsb` module, verifies and links it, and runs it
-  directly on libuv, which it builds from source.
+  directly on libuv, which it builds from source. Built for WebAssembly, with files in memory and nothing
+  else, it runs the command in a page.
 
 | Layer | Where | What it does |
 |---|---|---|
-| Source compiler | `src/compiler/` | Lexer, parser, type and effect checking, lowering to typed stack code, peephole pass |
-| `uvstack`, in UVStack | `compiler/uvstack.uvs` | The command: compiler, assembler, disassembler and packer, run on the VM from `compiler/uvstack.uvsb`. It makes the same modules as the ones in JavaScript, byte for byte, and compiles itself: `npm run build:compiler` after changing it |
-| Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.5 writer and reader |
+| `uvstack` | `compiler/uvstack.uvs` | Compiler, assembler, disassembler, packer and command line, run on the VM from `compiler/uvstack.uvsb`. It compiles itself: `npm run build:compiler` after changing it |
+| JavaScript API | `src/` | The same command as functions, for Node and for a page, on `compiler/uvstack.wasm`: `npm run build:wasm` after changing the VM |
+| Binary format | `native/src/module.zig` | UVSB 0.5 reader |
 | Verifier and linker | `native/src/verify.zig`, `catalog.zig` | Declaration checks, import linking, forward-worklist body verification |
 | VM | `native/src/vm.zig` | Interpreter, source-specific waits, tasks, `defer`, cancellation, stall detection, garbage collector |
 | Host | `native/src/host.zig`, `corelib.zig` | Timers, TCP, UDP, files and processes on libuv, and the `core.*` library |
 | Codecs | `native/src/wire.zig`, `json.zig` | Canonical binary and JSON ADT encodings |
 
-The compiler resolves names against `src/std.js`, a signatures-only copy of the VM's catalog
-(`native/src/catalog.zig`). The two must stay in step; the VM's linker rejects any mismatch.
+The compiler resolves names against its copy of the VM's catalog (`native/src/catalog.txt`), which
+`npm run gen:catalog` writes. The two must stay in step; the VM's linker rejects any mismatch.
 
 ## Try it
 
@@ -81,19 +81,20 @@ unmodified.
 
 ## Library use
 
-The toolchain is importable; it produces module bytes for the VM.
+The tools are importable, in Node and in a page. They are `uvstack` itself, run through WebAssembly, and
+what they make runs on the native VM.
 
 ```js
-import { compile, assemble, disassemble, encodeModule, decodeModule } from 'uv-stack';
+import { compile, assemble, disassemble, pack } from 'uv-stack';
 
-const bytes = encodeModule(compile(`
+const bytes = compile(`
 task main() -> Unit {
   let t = timer.start(100, 0)
   defer t.close()
   wait { t.Tick => print("done") }
-}`));
-fs.writeFileSync('timer.uvsb', bytes);          // then: uvstack-vm timer.uvsb
-console.log(disassemble(decodeModule(bytes)));  // the same module as text assembly
+}`);
+fs.writeFileSync('timer.uvsb', bytes);  // then: uvstack-vm timer.uvsb
+console.log(disassemble(bytes));        // the same module as text assembly
 ```
 
 ## What is covered

@@ -25,8 +25,8 @@ export class UvstackError extends Error {}
 function made(args, files, name) {
   const r = uvstack(args, files);
   if (r.status === 0) return r;
-  const text = r.stderr.trimEnd();
-  throw new UvstackError(name && text.startsWith(`${name}:`) ? text.slice(name.length + 1).trimStart() : text);
+  const text = r.stderr.replace(/\n$/, ''), prefix = `${name}:`;
+  throw new UvstackError(text.startsWith(prefix) ? text.slice(prefix.length).replace(/^ /, '') : text);
 }
 
 /** Compile a program to a module, as UVSB bytes. An error starts with its line and column. */
