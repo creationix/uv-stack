@@ -1,9 +1,10 @@
-"""Race the UVStack compiler written in UVStack, with machine code and without, against the one in
-JavaScript, under Bun and Node.
+"""Race the UVStack compiler, with machine code and without, against the one in JavaScript that it
+replaced, under Bun and Node.
 
   python3 bench/compiler/race.py [RUNS]
 
-Run it at the root of the repository, with the VM built (npm run build:native) and `bun` and `node` on
+The JavaScript one and the programs that they compile are from the last commit that has it. Run this at
+the root of a clone of the repository that has its history, with the VM built (npm run build:native) and `bun` and `node` on
 the path. Each run is a new process that reads a source, compiles it and writes the module. The modules
 must be the same. It prints the median CPU and wall time of each, in milliseconds.
 """
@@ -11,9 +12,11 @@ import filecmp, os, re, resource, statistics, subprocess, sys, tempfile, time
 
 RUNS = int(sys.argv[1]) if len(sys.argv) > 1 else 11
 VM = os.environ.get("UVSTACK_VM_BIN", "native/zig-out/bin/uvstack-vm")
-JS = "bench/compiler/compile.js"
-SELF, BROKER = "compiler/uvstack.uvs", "examples/broker.uvs"
+LAST = "1869634"
 work = tempfile.TemporaryDirectory()
+archive = subprocess.run(["git", "archive", LAST, "src", "bench/compiler", "compiler", "examples"], check=True, stdout=subprocess.PIPE).stdout
+subprocess.run(["tar", "-x", "-C", work.name], check=True, input=archive)
+JS, SELF, BROKER, TIMERS = (os.path.join(work.name, file) for file in ("bench/compiler/compile.js", "compiler/uvstack.uvs", "examples/broker.uvs", "examples/timers.uvs"))
 
 
 def grow(file, copies):
@@ -42,10 +45,9 @@ def run(command):
     return (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1000, wall * 1000
 
 
-compiler = os.path.join(work.name, "compiler.uvsb")
-subprocess.run(["node", JS, SELF, compiler], check=True)
+compiler = "compiler/uvstack.uvsb"
 racers = {"uvstack": [VM, compiler, "emit"], "interpreted": ["env", "UVSTACK_JIT=0", VM, compiler, "emit"], "bun": ["bun", JS], "node": ["node", JS]}
-programs = ["examples/timers.uvs", BROKER, grow(BROKER, 4), grow(BROKER, 12), SELF, *(grow(SELF, n) for n in (2, 4, 8))]
+programs = [TIMERS, BROKER, grow(BROKER, 4), grow(BROKER, 12), SELF, *(grow(SELF, n) for n in (2, 4, 8))]
 for program in programs:
     size, times = sum(1 for _ in open(program)), {name: [] for name in racers}
     for _ in range(RUNS if size < 10000 else max(3, RUNS // 2)):
