@@ -132,7 +132,7 @@ test('both assemblers refuse the same mistakes', () => {
     ['.end\n.entry', '.entry'], ['.func pure', '.fun pure'], ['.func pure', 'func pure'], ['["b",9]', '["a",9]'], ['.func task main', '.func task valid'],
     ['.func task main', '.func job main'], ['-> 0 locals', '-> x locals'], ['.func pure valid', '.type [19,"x"]\n.func pure valid'],
     ['.entry main', '.func fn f [] -> 0 locals []\n.end\n.type [19,"late"]\n.entry main'], ['    t Tick -> start\n    door:Error:one\n', ''], ['FIELD 6 1', 'FIELD 6 99999999999'],
-    ['"valid"]', '"nothing"]'], ['.cleanup start one last', '.cleanup start one'], ['.cleanup start one last', '.cleanup start one nowhere'],
+    ['"valid"]', '"nothing"]'], ['.type [25,3]', '.type [25,03]'], ['.type [25,3]', '.type [25,3'], ['.type [25,3]', '.type [25,3] 4'], ['.cleanup start one last', '.cleanup start one'], ['.cleanup start one last', '.cleanup start one nowhere'],
   ]) sameModule(change(from, to), `${from} => ${to}`);
   for (const text of ['', '# nothing\n', '.entry main', '.module 0.5']) sameModule(text, text);
 });

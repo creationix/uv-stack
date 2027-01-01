@@ -1288,7 +1288,11 @@ fn json_value(c: Cursor) -> Json {
       match text(chars.slice(start, c.at)) {
         "true" => Whole(1)
         "false" => Whole(0)
-        digits => if is_number(digits.bytes()) { Whole(number_in(digits.bytes(), c.line.number)) } else { malformed_json(c.line) }
+        word => {
+          let digits = word.bytes()
+          if !is_number(digits) || digits[0] == 48 && digits.len() > 1 { malformed_json(c.line) } // no leading zeros
+          Whole(number_in(digits, c.line.number))
+        }
       }
     }
   }
