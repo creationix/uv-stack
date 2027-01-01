@@ -583,7 +583,7 @@ test('the command line refuses a source that is not UTF-8', () => {
   const main = 'task main() -> Unit { print("caf\u00e9") }';
   const run = (encoding, ext) => spawnSync(process.execPath, [cli, 'dis', tempFile(Buffer.from(main, encoding), ext)], { encoding: 'utf8' });
   assert.equal(run('utf8', 'uvs').status, 0);
-  for (const ext of ['uvs', 'uva']) assert.match(run('latin1', ext).stderr, /^uvstack: .*: not UTF-8\n$/);
+  for (const ext of ['uvs', 'uva']) assert.match(run('latin1', ext).stderr, /: not UTF-8\n$/);
 });
 
 test('a module after a #! line is a command', { skip: process.platform === 'win32' }, () => {

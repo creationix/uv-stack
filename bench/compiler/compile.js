@@ -1,4 +1,4 @@
-// The JavaScript compiler doing what `uvstack.uvs build FILE OUT` does, and no more: read a
+// The JavaScript compiler doing what `uvstack.uvs emit FILE OUT` does, and no more: read a
 // source, check that it is UTF-8, compile it, write the module. (`uvstack build` also starts the
 // VM to verify what it made.) With a third argument it compiles that many times in one process,
 // and prints how long each took in milliseconds, to show a JIT warming up.

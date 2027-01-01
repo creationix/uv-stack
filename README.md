@@ -14,19 +14,19 @@ let chunk = wait {
 
 The website, with examples, the [changelog](CHANGELOG.md) and a blog, is <https://uv-stack.revision.site/>.
 
-This repository implements the [UVStack 0.7 specification](docs/UVStack-0.7.md) in two halves that meet
-at the UVSB binary module format:
+This repository implements the [UVStack 0.7 specification](docs/UVStack-0.7.md) in parts that meet at the
+UVSB binary module format:
 
-* **Tooling in JavaScript** (`src/`, no dependencies): the source compiler, the assembler and
-  disassembler, and the module writer.
+* **The `uvstack` command in UVStack** (`compiler/uvstack.uvs`): the compiler, the assembler and
+  disassembler, and the packer.
+* **The same in JavaScript** (`src/`, no dependencies), for the browser and to check the other against.
 * **The VM in Zig** (`native/`): `uvstack-vm` loads a `.uvsb` module, verifies and links it, and runs it
   directly on libuv, which it builds from source.
 
 | Layer | Where | What it does |
 |---|---|---|
 | Source compiler | `src/compiler/` | Lexer, parser, type and effect checking, lowering to typed stack code, peephole pass |
-| Compiler in UVStack | `compiler/uvstack.uvs` | The compiler that `uvstack` runs, on the VM, from `compiler/uvstack.uvsb`. It makes the same modules as the one in JavaScript, byte for byte, and compiles itself: `npm run build:compiler` after changing it |
-| Module tools | `compiler/tools.uvs` | The assembler, disassembler and packer that `uvstack` runs, in UVStack. `src/asm.js` and `src/pack.js` do the same in JavaScript, for the browser and the tests |
+| `uvstack`, in UVStack | `compiler/uvstack.uvs` | The command: compiler, assembler, disassembler and packer, run on the VM from `compiler/uvstack.uvsb`. It makes the same modules as the ones in JavaScript, byte for byte, and compiles itself: `npm run build:compiler` after changing it |
 | Binary format | `src/module.js`, `native/src/module.zig` | UVSB 0.5 writer and reader |
 | Verifier and linker | `native/src/verify.zig`, `catalog.zig` | Declaration checks, import linking, forward-worklist body verification |
 | VM | `native/src/vm.zig` | Interpreter, source-specific waits, tasks, `defer`, cancellation, stall detection, garbage collector |
@@ -57,6 +57,7 @@ uvstack build <file> [-o out.uvsb]   compile or assemble to a verified module
 uvstack build --exec <file> [-o out] the same, as a command that runs on the installed VM
 uvstack dis <file>                   print a module as assembly
 uvstack check <file>                 compile or decode, then verify
+uvstack pack <file> [-o out]         make a standalone executable (see docs/Packaging.md)
 
 uvstack-vm <module.uvsb> [args...]   verify and run a module (the VM itself; no Node involved)
 uvstack-vm --check <module.uvsb>     verify without running
@@ -64,7 +65,14 @@ uvstack-vm --codec <module.uvsb> <type> <binary|json> <hex | @file>
                                      decode a packet and print its canonical encodings
 ```
 
-`uvstack run` compiles in Node and executes on `uvstack-vm`, passing stdio and signals through. SIGINT
+`node bin/uvstack.js` starts `uvstack-vm` on the compiled command. To have `uvstack` as one executable,
+without Node:
+
+```sh
+node bin/uvstack.js pack --with-vm compiler/uvstack.uvsb -o uvstack
+```
+
+`uvstack run` starts the program in a process of its own, with the same standard streams. SIGINT
 and SIGTERM cancel every task, so deferred cleanup runs before the VM exits. `UVSTACK_VM_BIN` names a
 different VM binary.
 

@@ -9,7 +9,7 @@ import net from 'node:net';
 import dgram from 'node:dgram';
 import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
-import { runSource, start, until, sleep, hex, tempFile, build, VM_PATH } from './helpers.js';
+import { runSource, start, until, sleep, hex, tempFile, build, vmSync, VM_PATH } from './helpers.js';
 
 const example = (name) => fs.readFileSync(new URL(`../examples/${name}.uvs`, import.meta.url), 'utf8');
 const swap = (text, from, to) => { assert.ok(text.includes(from), `example no longer contains ${from}`); return text.replace(from, to); };
@@ -262,6 +262,54 @@ task main() -> Unit {
 }
 `, { args: [file] });
   assert.equal(fs.readFileSync(file, 'utf8'), Array.from({ length: 50 }, (_, i) => `a${i} b c d e f\n`).join(''));
+});
+
+test('temporary directories, permissions and removal', { skip: process.platform === 'win32' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-test-'));
+  const r = vmSync([tempFile(build(`
+task ended(what: String, step: Source<FsEvent>) -> Unit {
+  wait {
+    step.Done => print("\\(what): done")
+    step.Error(err) => print("\\(what): \\(err.code)")
+  }
+}
+task made(template: String) -> Option<String> {
+  let making = fs.mkdtemp(template)
+  wait {
+    making.Done(path) => Some(path)
+    making.Error(err) => { print("mkdtemp: \\(err.code)"); None }
+  }
+}
+task main() -> Unit {
+  print(os.tmpdir())
+  print(process.exepath())
+  made("\\(args()[0])/none/x-XXXXXX")
+  let dir = match made("\\(args()[0])/x-XXXXXX") { Some(dir) => dir; None => return }
+  print(dir)
+  let path = "\\(dir)/file"
+  let opening = fs.open(path, CreateTruncate)
+  let file = wait { opening.Opened(file) => file; opening.Error(err) => exit(1) }
+  let writing = file.write_all(b"hi")
+  let changing = file.chmod(448)
+  let asking = file.stat()
+  wait { asking.Done(info) => print("\\(info.size) \\(info.mode % 4096)"); asking.Error(err) => exit(1) }
+  ended("chmod", changing)
+  let closing = fs.close(file)
+  wait { closing.Closed => {}; closing.Error(err) => exit(1) }
+  ended("rmdir, not empty", fs.rmdir(dir))
+  ended("unlink", fs.unlink(path))
+  ended("unlink again", fs.unlink(path))
+  ended("rmdir", fs.rmdir(dir))
+  fs.unlink("a\\0b").dispose()
+}`)), dir]);
+  const lines = r.stdout.trimEnd().split('\n');
+  assert.equal(lines[0], os.tmpdir());
+  assert.equal(lines[2], 'mkdtemp: ENOENT');
+  assert.match(lines[3], /x-[A-Za-z0-9]{6}$/);
+  assert.equal(path.dirname(lines[3]), dir);
+  assert.deepEqual(lines.slice(4), ['2 448', 'chmod: done', 'rmdir, not empty: ENOTEMPTY', 'unlink: done', 'unlink again: ENOENT', 'rmdir: done']);
+  assert.match(r.stderr, /a path cannot contain NUL/);
+  fs.rmdirSync(dir); // nothing is left in it
 });
 
 test('a read of a named pipe with nothing in it can be interrupted', { skip: process.platform === 'win32' }, async () => {

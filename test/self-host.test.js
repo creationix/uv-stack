@@ -3,15 +3,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { lex, CompileError } from '../src/compiler/lexer.js';
 import { parse } from '../src/compiler/parser.js';
 import { Compiler, FnGen } from '../src/compiler/compile.js';
 import { show } from '../src/types.js';
 import { CATALOG } from '../src/std.js';
-import { compile, decodeModule, encodeModule } from '../src/index.js';
-import { build, tempFile, vmSync } from './helpers.js';
+import { compile, decodeModule, disassemble, encodeModule, pack } from '../src/index.js';
+import { build, tempFile, vmSync, VM_PATH } from './helpers.js';
 import { matches } from './matches.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -38,10 +39,13 @@ function orError(make) {
   }
 }
 
+/** What the compiler says is wrong, without the file's name. */
+const refusal = (r) => r.stderr.slice(0, -1).replace(/^.*?\.uvsb?: ?/, '');
+
 /** Run the UVStack compiler: its lines of output, or its error. */
 function inUvs(command, source) {
   const r = vmSync([compiler, command, tempFile(source, 'uvs')]);
-  if (r.status === 1) return r.stderr.slice(0, -1);
+  if (r.status === 1) return refusal(r);
   assert.equal(r.status, 0, r.stderr);
   return r.stdout.split('\n').slice(0, -1);
 }
@@ -171,8 +175,8 @@ const sameCode = (source, message) => assert.deepEqual(inUvs('code', source), or
 /** Both compilers make the same module, byte for byte. */
 function sameModule(source, message) {
   const out = tempFile('');
-  const r = vmSync([compiler, 'build', tempFile(source, 'uvs'), out]);
-  const [ours, theirs] = [orError(() => encodeModule(compile(source))), r.status === 0 ? fs.readFileSync(out) : r.stderr.trimEnd()];
+  const r = vmSync([compiler, 'emit', tempFile(source, 'uvs'), out]);
+  const [ours, theirs] = [orError(() => encodeModule(compile(source))), r.status === 0 ? fs.readFileSync(out) : refusal(r)];
   if (typeof ours === 'string' || typeof theirs === 'string') return assert.deepEqual(theirs, ours, message);
   if (!theirs.equals(ours)) assert.deepEqual(decodeModule(new Uint8Array(theirs)), decodeModule(ours), message); // says where they differ
   assert.ok(theirs.equals(ours), message);
@@ -447,38 +451,109 @@ test('both compilers make the same of random matches', () => {
 test('the compiler compiles itself, and that copy does it again', () => {
   const [second, third] = [tempFile(''), tempFile('')];
   for (const [by, out] of [[compiler, second], [second, third]]) {
-    const r = vmSync([by, 'build', SELF, out]);
+    const r = vmSync([by, 'emit', SELF, out]);
     assert.equal(r.status, 0, r.stderr);
     assert.ok(fs.readFileSync(out).equals(fs.readFileSync(compiler)));
   }
   const hello = tempFile('');
-  const r = vmSync([third, 'build', tempFile('task main() -> Unit { for n in [1, 2] { print("hello \\(n)") } }', 'uvs'), hello]);
+  const r = vmSync([third, 'emit', tempFile('task main() -> Unit { for n in [1, 2] { print("hello \\(n)") } }', 'uvs'), hello]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(vmSync([hello]).stdout, 'hello 1\nhello 2\n');
 });
 
-test('`uvstack` uses the tools in UVStack, and their modules are up to date', () => {
-  for (const name of ['uvstack', 'tools']) {
-    const [source, module] = ['uvs', 'uvsb'].map((ext) => fs.readFileSync(path.join(root, `compiler/${name}.${ext}`)));
-    assert.ok(module.equals(encodeModule(compile(source.toString()))), `${name}.uvsb: run "npm run build:compiler"`);
+test('the compiled compiler in the repository is up to date', () => {
+  assert.ok(fs.readFileSync(path.join(root, 'compiler/uvstack.uvsb')).equals(fs.readFileSync(compiler)), 'run "npm run build:compiler"');
+});
+
+// A wrapper that starts the VM some other way is no runtime to pack, and may not be able to start itself.
+const wrapped = fs.readFileSync(VM_PATH).subarray(0, 2).toString() === '#!';
+
+test('`uvstack` is one executable, and the same when Node starts it', { skip: wrapped || process.platform === 'win32' }, async () => {
+  const dir = fs.mkdtempSync(path.join(path.dirname(compiler), 'cli-'));
+  const at = (name, text) => { const file = path.join(dir, name); if (text !== undefined) fs.writeFileSync(file, text); return file; };
+  const uvstack = at('uvstack');
+  const run = (file, args, options) => { const r = spawnSync(file, args, { encoding: 'utf8', cwd: dir, ...options }); return [r.status, r.stdout, r.stderr]; };
+  const node = (...args) => run(process.execPath, [path.join(root, 'bin/uvstack.js'), ...args]);
+  const tmp = at('tmp');
+  fs.mkdirSync(tmp);
+  const env = { TMPDIR: tmp, PATH: '/nowhere' }; // no Node, nor anything else, to lean on
+  const alone = (...args) => run(uvstack, args, { env });
+
+  // It packs itself, and what it packs does too.
+  const module = fs.readFileSync(compiler);
+  const made = await pack({ runtime: new Uint8Array(fs.readFileSync(VM_PATH)), modules: [{ name: 'uvstack', bytes: new Uint8Array(module) }], withVm: true });
+  assert.equal(node('pack', '--with-vm', SELF, '-o', uvstack)[0], 0);
+  assert.ok(fs.readFileSync(uvstack).equals(made));
+  assert.equal(alone('pack', '--with-vm', SELF, '-o', 'again')[0], 0);
+  assert.ok(fs.readFileSync(at('again')).equals(made));
+  assert.equal(fs.statSync(uvstack).mode & 0o777, 0o777 & ~process.umask());
+
+  const hello = at('hello.uvs', 'task main() -> Unit { for a in args() { print(a) }\n print(program_name())\n exit(7) }');
+  const bytes = Buffer.from(encodeModule(compile(fs.readFileSync(hello, 'utf8')))), listing = disassemble(decodeModule(new Uint8Array(bytes)));
+  at('hello.uva', listing);
+  for (const tool of [alone, node]) {
+    assert.deepEqual(tool('run', 'hello.uvs', 'two  words', '-x'), [7, 'two  words\n-x\nhello\n', '']);
+    assert.deepEqual(tool('build', 'hello.uvs'), [0, '', `wrote hello.uvsb (${bytes.length} bytes)\n`]);
+    assert.ok(fs.readFileSync(at('hello.uvsb')).equals(bytes));
+    assert.equal(tool('build', '-o', 'from-uva.uvsb', 'hello.uva')[0], 0);
+    assert.ok(fs.readFileSync(at('from-uva.uvsb')).equals(bytes));
+    for (const file of ['hello.uvs', 'hello.uva', 'hello.uvsb']) {
+      assert.deepEqual(tool('run', file, 'a'), [7, 'a\nhello\n', '']);
+      assert.deepEqual(tool('check', file), [0, '', '']);
+      assert.deepEqual(tool('dis', file), [0, listing, '']);
+    }
+    assert.deepEqual(tool('build', '--exec', 'hello.uvs'), [0, '', `wrote hello (${bytes.length + 26} bytes)\n`]);
+    assert.equal(fs.statSync(at('hello')).mode & 0o111, 0o111 & ~process.umask());
+
+    // What is wrong names its file.
+    at('bad.uvs', 'task main() -> Unit {\n  prnt(1)\n}');
+    for (const command of ['run', 'build', 'check', 'dis', 'pack']) assert.deepEqual(tool(command, 'bad.uvs'), [1, '', 'bad.uvs:2:7: unknown function prnt\n']);
+    at('latin1.uvs', Buffer.from('caf\u00e9', 'latin1'));
+    assert.deepEqual(tool('run', 'latin1.uvs'), [1, '', 'latin1.uvs: not UTF-8\n']);
+    assert.deepEqual(tool('check', 'none.uvs'), [1, '', 'none.uvs: no such file or directory\n']);
+    at('unsound.uva', listing.replace(/^ {2}INT 7$/m, '  BOOL 1'));
+    assert.match(tool('build', 'unsound.uva')[2], /^unsound: verification failed: /);
+    assert.equal(tool('build', 'unsound.uva')[0], 126);
+    assert.ok(!fs.existsSync(at('unsound.uvsb')));
+    assert.deepEqual(tool('build', '--exec', 'noending'), [1, '', 'noending: use -o to say where the result goes\n']);
+    for (const args of [[], ['nope', 'x'], ['build'], ['build', 'a', 'b'], ['run'], ['emit', 'x'], ['pack']]) {
+      const r = tool(...args);
+      assert.equal(r[0], 2, args.join(' '));
+      assert.match(r[2], /^usage:\n/);
+    }
+
+    // Packing.
+    fs.mkdirSync(at('sub'), { recursive: true });
+    at('sub/box.json', `{"name": "box", "n": [1, {}], "applets": { "b": "../hello.uvs", "a": ${JSON.stringify(at('hello.uvsb'))} } }\n`);
+    const box = await pack({ runtime: made, modules: ['a', 'b', 'c'].map((name) => ({ name, bytes: new Uint8Array(bytes) })), multicall: true });
+    assert.equal(tool('pack', '--manifest', 'sub/box.json', '--applet', 'c=hello.uva', '-o', 'box')[0], 0);
+    assert.ok(fs.readFileSync(at('box')).equals(Buffer.from(box)));
+    assert.equal(run(at('box'), ['b', 'x'])[1], 'x\nb\n');
+    assert.match(tool('unpack', 'box')[1], /^multicall .*\na\t\d+\nb\t\d+\nc\t\d+\n$/);
+    assert.deepEqual(tool('pack', '--applet', 'x', '-o', 'y'), [1, '', '--applet needs name=file, not x\n']);
+    assert.deepEqual(tool('pack', 'hello.uvs', '-o'), [1, '', '-o needs a value\n']);
+    at('bad.json', '{"applets": {"a": 1}}');
+    assert.deepEqual(tool('pack', '--manifest', 'bad.json', '-o', 'y'), [1, '', 'bad.json: the file of applet a is not a string\n']);
   }
-  const tool = (by, ...args) => spawnSync(process.execPath, [path.join(root, 'bin/uvstack.js'), ...args], { encoding: 'utf8', env: { ...process.env, UVSTACK_COMPILER: by } });
-  const same = (...args) => {
-    const [ours, theirs] = ['', 'js'].map((by) => { const r = tool(by, ...args); return [r.status, r.stdout, r.stderr]; });
-    assert.deepEqual(ours, theirs);
-    return ours;
-  };
-  const broker = path.join(root, 'examples/broker.uvs');
-  assert.equal(same('dis', broker)[0], 0);
-  assert.equal(same('check', broker)[0], 0);
-  assert.equal(same('dis', path.join(root, 'examples/hello.uva'))[0], 0);
-  const packed = ['', 'js'].map((by) => { const out = tempFile(''); assert.equal(tool(by, 'pack', '--applet', `b=${broker}`, '--applet', `a=${broker}`, '-o', out).status, 0); return out; });
-  assert.ok(fs.readFileSync(packed[0]).equals(fs.readFileSync(packed[1])));
-  assert.equal(spawnSync(packed[0], ['--list'], { encoding: 'utf8' }).stdout, 'a\nb\n');
-  assert.equal(same('unpack', packed[0])[0], 0);
-  assert.deepEqual(same('run', path.join(root, 'examples/calc.uvs'), '6 * 7'), [0, '(6 * 7) = 42\n', '']);
-  assert.deepEqual(same('build', tempFile('task main() -> Unit {\n  prnt(1)\n}', 'uvs')), [1, '', 'uvstack: 2:7: unknown function prnt\n']);
-  assert.equal(same('run', tempFile(Buffer.from('caf\u00e9', 'latin1'), 'uvs'))[0], 1);
-  const missing = tool('', 'run', 'no-such.uvs');
-  assert.deepEqual([missing.status, missing.stderr], [1, 'uvstack: no-such.uvs: no such file or directory\n']);
+
+  // It is the plain runtime too, by option or by name, where another packed program is not.
+  assert.deepEqual(run(uvstack, ['--vm', 'hello.uvsb', 'a']), [7, 'a\nhello\n', '']);
+  fs.symlinkSync(uvstack, at('uvstack-vm'));
+  assert.deepEqual(run(at('uvstack-vm'), ['hello.uvsb', 'a']), [7, 'a\nhello\n', '']);
+  assert.deepEqual(run(at('hello'), ['a'], { env: { PATH: `${dir}:/usr/bin:/bin` } }), [7, 'a\nhello\n', '']);
+  assert.equal(alone('pack', 'hello.uvs', '-o', 'packed')[0], 0);
+  assert.deepEqual(run(at('packed'), ['--vm', 'x']), [7, '--vm\nx\npacked\n', '']);
+
+  // Streams and signals are the program's own, and nothing is left behind.
+  assert.equal(run(uvstack, ['run', path.join(root, 'examples/cat.uvs'), hello], { env })[1], fs.readFileSync(hello, 'utf8'));
+  at('wait.uvs', 'task main() -> Unit {\n  let t = timer.start(60000, 0)\n  defer t.close()\n  defer print("cleaned up")\n  print("ready")\n  wait { t.Tick => {} }\n}');
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    // A terminal sends SIGINT to the whole group, and here SIGTERM goes to `uvstack` alone.
+    const child = spawn(uvstack, ['run', 'wait.uvs'], { cwd: dir, env, detached: true, stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = '';
+    child.stdout.on('data', (data) => { out += data; if (out === 'ready\n') process.kill(signal === 'SIGINT' ? -child.pid : child.pid, signal); });
+    const [status] = await once(child, 'close');
+    assert.deepEqual([status, out], [signal === 'SIGINT' ? 130 : 143, 'ready\ncleaned up\n']);
+  }
+  assert.deepEqual(fs.readdirSync(tmp), []);
 });

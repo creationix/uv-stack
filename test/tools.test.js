@@ -1,4 +1,4 @@
-// The module tools written in UVStack (compiler/tools.uvs) against the ones in JS.
+// The module tools written in UVStack (compiler/uvstack.uvs) against the ones in JS.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,14 +9,14 @@ import { assemble, disassemble, encodeModule, decodeModule, compile, pack, unpac
 import { build, tempFile, vmSync, VM_PATH } from './helpers.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const tools = tempFile(build(fs.readFileSync(path.join(root, 'compiler/tools.uvs'), 'utf8')));
+const tools = tempFile(build(fs.readFileSync(path.join(root, 'compiler/uvstack.uvs'), 'utf8')));
 const orError = (fn) => { try { return fn(); } catch (e) { return `error: ${e.message}`; } };
-const result = (r, out) => (r.status === 0 ? out() : r.status === 1 ? `error: ${r.stderr.trimEnd()}` : `ended with ${r.status}: ${r.stderr}`);
+const result = (r, out) => (r.status === 0 ? out() : r.status === 1 ? `error: ${r.stderr.trimEnd().replace(/^\/\S*: /, '')}` : `ended with ${r.status}: ${r.stderr}`);
 
 const dis = (bytes) => { const r = vmSync([tools, 'dis', tempFile(bytes)]); return result(r, () => r.stdout); };
 function asm(text) {
   const out = tempFile('');
-  const r = vmSync([tools, 'asm', tempFile(text, 'uva'), out]);
+  const r = vmSync([tools, 'emit', tempFile(text, 'uva'), out]);
   return result(r, () => fs.readFileSync(out).toString('hex'));
 }
 const sameText = (bytes, message) => assert.equal(dis(bytes), orError(() => disassemble(decodeModule(bytes))), message);
@@ -155,14 +155,22 @@ test('both readers refuse the same damaged modules', () => {
   for (const [i, byte] of [[10, 0x01], [10, 0x7f], [10, 0x80], [9, 0x80], [9, 0xbf]]) { const bytes = whole.slice(); bytes[at + i] = byte; sameText(bytes, `byte ${i} as ${byte}`); }
 });
 
-test('both packers make the same executables, and refuse the same', async () => {
+// A wrapper that starts the VM some other way is no runtime to pack.
+const wrapped = fs.readFileSync(VM_PATH).subarray(0, 2).toString() === '#!';
+
+test('both packers make the same executables, and refuse the same', { skip: wrapped }, async () => {
   const runtime = new Uint8Array(fs.readFileSync(VM_PATH));
   const [hello, calc] = ['bench/calls.uvs', 'examples/calc.uvs'].map((f) => encodeModule(compile(fs.readFileSync(path.join(root, f), 'utf8'))));
   const same = async (base, modules, { multicall = false, allow = false } = {}) => {
     let theirs;
     try { theirs = Buffer.from(await pack({ runtime: base, modules: modules.map(([name, bytes]) => ({ name, bytes })), multicall, allowCatalogMismatch: allow })); } catch (e) { theirs = `error: ${e.message}`; }
     const out = tempFile('');
-    const r = vmSync([tools, 'pack', ...(multicall ? ['--multicall'] : []), ...(allow ? ['--allow-catalog-mismatch'] : []), tempFile(base), out, ...modules.flatMap(([name, bytes]) => [name, tempFile(bytes)])]);
+    const r = vmSync([tools, 'pack', ...(multicall ? ['--multicall'] : []), ...(allow ? ['--allow-catalog-mismatch'] : []), '--runtime', tempFile(base), '-o', out, ...modules.flatMap(([name, bytes]) => {
+      if (multicall) return ['--applet', `${name}=${tempFile(bytes)}`];
+      const file = path.join(path.dirname(out), `${name}.uvsb`); // it is called what its file is
+      fs.writeFileSync(file, bytes);
+      return [file];
+    })]);
     const ours = result(r, () => fs.readFileSync(out));
     if (typeof ours === 'string' || typeof theirs === 'string') assert.equal(ours, theirs);
     else assert.ok(ours.equals(theirs));
@@ -182,7 +190,7 @@ test('both packers make the same executables, and refuse the same', async () => 
   assert.match(await same(calc, [['calc', calc]]), /not a UVStack runtime/);
   assert.match(await same(runtime, [['a', calc], ['b', calc]]), /exactly one module/);
   assert.match(await same(runtime, [['a', calc], ['a', hello]], { multicall: true }), /duplicate applet/);
-  for (const name of ['-a', '', 'a/b', '.a', 'a b']) assert.match(await same(runtime, [[name, calc]]), /invalid applet name/);
+  for (const name of ['-a', '', 'a/b', '.a', 'a b']) assert.match(await same(runtime, [[name, calc]], { multicall: true }), /invalid applet name/);
   assert.match(await same(runtime, [['a', calc.slice(0, 50)]]), /^error: a: /);
 
   for (const exe of [one, box]) {

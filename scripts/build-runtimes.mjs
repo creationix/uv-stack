@@ -5,6 +5,7 @@
 //
 // dist/runtimes/uvstack-vm-<target>       the unpacked runtime
 // dist/runtimes/uvstack-vm-<target>.json  { target, format, uvsb, catalog, bytes, sha256 }
+// dist/runtimes/uvstack-<target>          the `uvstack` command: compiler/uvstack.uvsb in that runtime
 //
 // The build is reproducible: the same sources and Zig version give the same
 // bytes, so the sha256 can be checked against a published one.
@@ -13,7 +14,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runtimeInfo } from '../src/index.js';
+import { pack, runtimeInfo } from '../src/index.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const args = process.argv.slice(2);
@@ -33,6 +34,8 @@ for (const target of targets) {
     fs.writeFileSync(path.join(out, name), bytes, { mode: 0o755 });
     const manifest = { ...info, bytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
     fs.writeFileSync(path.join(out, `${name}.json`), JSON.stringify(manifest, null, 2) + '\n');
+    const command = await pack({ runtime: new Uint8Array(bytes), modules: [{ name: 'uvstack', bytes: new Uint8Array(fs.readFileSync(path.join(root, 'compiler/uvstack.uvsb'))) }], withVm: true });
+    fs.writeFileSync(path.join(out, `uvstack-${target}`), command, { mode: 0o755 });
     console.log(`${name}: ${bytes.length} bytes, sha256 ${manifest.sha256}`);
   } finally {
     fs.rmSync(prefix, { recursive: true, force: true });

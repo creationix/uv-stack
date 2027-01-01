@@ -23,7 +23,7 @@ record uv.Endpoint family:uv.IpFamily address:Bytes port:Int scope_id:Int
 record uv.Datagram from:uv.Endpoint bytes:Bytes truncated:Bool
 enum uv.ExitStatus Exited(Int) Signaled(String)
 enum uv.OpenMode Read CreateTruncate CreateAppend
-record uv.FileInfo size:Int modified_ms:Int
+record uv.FileInfo size:Int modified_ms:Int mode:Int
 
 # Event sets. A wait arm names a case by ordinal; the host publishes by ordinal.
 enum uv.TimerEvent Tick
@@ -44,6 +44,8 @@ enum uv.ReleaseEvent Done Error(core.Error)
 enum uv.SignalEvent Received
 enum uv.ResolveEvent Done(List<uv.Endpoint>) Error(core.Error)
 enum uv.StatEvent Done(uv.FileInfo) Error(core.Error)
+enum uv.FsEvent Done Error(core.Error)
+enum uv.PathEvent Done(String) Error(core.Error)
 
 handle uv.ReadStream
 handle uv.WriteStream
@@ -172,6 +174,12 @@ import uv process.signal_number(String) -> Option<Int> = process_signal_number
 import uv signal.watch(String) -> uv.Signal = signal_watch
 import uv dns.resolve(String,Int) -> Source<uv.ResolveEvent> = dns_resolve
 import uv fs.stat(uv.File) -> Source<uv.StatEvent> = fs_stat
+import uv fs.chmod(uv.File,Int) -> Source<uv.FsEvent> = fs_chmod
+import uv fs.unlink(String) -> Source<uv.FsEvent> = fs_unlink
+import uv fs.rmdir(String) -> Source<uv.FsEvent> = fs_rmdir
+import uv fs.mkdtemp(String) -> Source<uv.PathEvent> = fs_mkdtemp
+import uv os.tmpdir() -> String = os_tmpdir
+import uv process.exepath() -> String = process_exepath
 import uv io.stdin() -> uv.ReadStream = io_stdin
 import uv io.stdout() -> uv.WriteStream = io_stdout
 import uv io.stderr() -> uv.WriteStream = io_stderr
