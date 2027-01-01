@@ -5,6 +5,12 @@ description: Every version of the UVStack language, bytecode and VM. Breaking ch
 
 Each version of the specification, the UVSB bytecode and the tools that implement them. **Breaking** marks a change that makes existing modules or source stop working: a VM rejects a module whose version it doesn't implement. The [blog](/blog/) explains the reasoning behind the bigger changes.
 
+## Unreleased
+
+### Compiler
+
+- `uvstack` compiles with the compiler written in UVStack, which runs on the VM like any program. A small program builds in about a seventh of the time the JavaScript compiler takes under Node. What it makes is the same, byte for byte, and so are its errors. Its compiled module, `compiler/uvstack.uvsb`, is in the repository, and `npm run build:compiler` has it make itself again. Every command that reads a `.uvs` source now needs the VM, `dis` and `pack` included. `UVSTACK_COMPILER=js` still uses the JavaScript compiler.
+
 ## 0.7 · 2027-01-01
 
 Recursive types, arrays, objects and counting loops in the language, machine code in the VM, and a UVStack compiler written in UVStack. **Modules are UVSB 0.5:** a 0.7 runtime rejects UVSB 0.4 modules, so rebuild them from source. The wire encodings are unchanged, so packets from 0.6 still decode.

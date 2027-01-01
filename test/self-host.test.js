@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { lex, CompileError } from '../src/compiler/lexer.js';
 import { parse } from '../src/compiler/parser.js';
@@ -454,4 +455,22 @@ test('the compiler compiles itself, and that copy does it again', () => {
   const r = vmSync([third, 'build', tempFile('task main() -> Unit { for n in [1, 2] { print("hello \\(n)") } }', 'uvs'), hello]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(vmSync([hello]).stdout, 'hello 1\nhello 2\n');
+});
+
+test('`uvstack` compiles with the compiler in UVStack, and its module is up to date', () => {
+  assert.ok(fs.readFileSync(path.join(root, 'compiler/uvstack.uvsb')).equals(fs.readFileSync(compiler)), 'run "npm run build:compiler"');
+  const tool = (by, ...args) => spawnSync(process.execPath, [path.join(root, 'bin/uvstack.js'), ...args], { encoding: 'utf8', env: { ...process.env, UVSTACK_COMPILER: by } });
+  const same = (...args) => {
+    const [ours, theirs] = ['', 'js'].map((by) => { const r = tool(by, ...args); return [r.status, r.stdout, r.stderr]; });
+    assert.deepEqual(ours, theirs);
+    return ours;
+  };
+  const broker = path.join(root, 'examples/broker.uvs');
+  assert.equal(same('dis', broker)[0], 0);
+  assert.equal(same('check', broker)[0], 0);
+  assert.deepEqual(same('run', path.join(root, 'examples/calc.uvs'), '6 * 7'), [0, '(6 * 7) = 42\n', '']);
+  assert.deepEqual(same('build', tempFile('task main() -> Unit {\n  prnt(1)\n}', 'uvs')), [1, '', 'uvstack: 2:7: unknown function prnt\n']);
+  assert.equal(same('run', tempFile(Buffer.from('caf\u00e9', 'latin1'), 'uvs'))[0], 1);
+  const missing = tool('', 'run', 'no-such.uvs');
+  assert.deepEqual([missing.status, missing.stderr], [1, 'uvstack: no-such.uvs: no such file or directory\n']);
 });

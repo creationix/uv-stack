@@ -6261,7 +6261,7 @@ task read(path: String) -> Bytes {
   let opening = fs.open(path, Read)
   let file = wait {
     opening.Opened(file) => file
-    opening.Error(err) => { log(err); exit(1) }
+    opening.Error(err) => fail("\(path): \(err.message)")
   }
   defer file.close()
   let chunks = Array<Bytes>.new()
@@ -6270,7 +6270,7 @@ task read(path: String) -> Bytes {
     wait {
       reading.Data(chunk) => chunks.push(chunk)
       reading.Eof => break
-      reading.Error(err) => { log(err); exit(1) }
+      reading.Error(err) => fail("\(path): \(err.message)")
     }
   }
   Bytes.concat(chunks.to_list())
@@ -6281,12 +6281,12 @@ task write(path: String, bytes: Bytes) -> Unit {
   let opening = fs.open(path, CreateTruncate)
   let file = wait {
     opening.Opened(file) => file
-    opening.Error(err) => { log(err); exit(1) }
+    opening.Error(err) => fail("\(path): \(err.message)")
   }
   defer file.close()
   let writing = file.write_all(bytes)
   wait {
     writing.Written(_) => {}
-    writing.Error(err) => { log(err); exit(1) }
+    writing.Error(err) => fail("\(path): \(err.message)")
   }
 }

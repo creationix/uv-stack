@@ -28,9 +28,12 @@ pack options: --runtime <path> (default: the native VM, or UVSTACK_RUNTIME),
 paths relative to it. A packed file is executable as is: no compiler,
 linker or toolchain is involved, only the prebuilt runtime.
 
-run, build and check use the native VM: build it with "npm run build:native".`;
+The compiler is written in UVStack and runs on the native VM, as programs do: build
+that with "npm run build:native". UVSTACK_COMPILER=js uses the one in JavaScript.`;
 
 const VM = process.env.UVSTACK_VM_BIN ?? fileURLToPath(new URL('../native/zig-out/bin/uvstack-vm', import.meta.url));
+
+const COMPILER = fileURLToPath(new URL('../compiler/uvstack.uvsb', import.meta.url));
 
 /** Read a source file, which must be UTF-8. */
 function readText(file) {
@@ -39,9 +42,22 @@ function readText(file) {
   return bytes.toString('utf8');
 }
 
+/** Compile a source with the compiler written in UVStack, which runs on the VM. */
+function compileFile(file) {
+  if (process.env.UVSTACK_COMPILER === 'js') return encodeModule(compile(readText(file)));
+  needVm();
+  return withDir((dir) => {
+    const out = path.join(dir, 'out.uvsb');
+    const r = spawnSync(VM, [COMPILER, 'build', file, out], { encoding: 'utf8' });
+    if (r.error) throw r.error;
+    if (r.status !== 0) throw new Error(r.stderr.trimEnd() || `the compiler ended with status ${r.status ?? r.signal}`);
+    return new Uint8Array(fs.readFileSync(out));
+  });
+}
+
 /** Load any supported input as module bytes. */
 function load(file) {
-  if (file.endsWith('.uvs')) return encodeModule(compile(readText(file)));
+  if (file.endsWith('.uvs')) return compileFile(file);
   if (file.endsWith('.uva')) return encodeModule(assemble(readText(file)));
   const bytes = new Uint8Array(fs.readFileSync(file));
   // The line that makes the file a command is not part of the module.
@@ -52,12 +68,24 @@ function needVm() {
   if (!fs.existsSync(VM)) throw new Error(`native VM not found at ${VM}; build it with "npm run build:native"`);
 }
 
-/** Run `fn(path)` with the module bytes in a temporary file. */
-async function withModule(bytes, fn, name = 'module') {
+/** Run `fn(dir)` with a temporary directory, which lasts until it, or the promise it returns, is done. */
+function withDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uvstack-'));
-  const file = path.join(dir, `${name}.uvsb`); // the VM names the program after its file
-  fs.writeFileSync(file, bytes);
-  try { return await fn(file); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  const remove = () => fs.rmSync(dir, { recursive: true, force: true });
+  let result;
+  try { result = fn(dir); } catch (e) { remove(); throw e; }
+  if (result instanceof Promise) return result.finally(remove);
+  remove();
+  return result;
+}
+
+/** Run `fn(path)` with the module bytes in a temporary file. */
+function withModule(bytes, fn, name = 'module') {
+  return withDir((dir) => {
+    const file = path.join(dir, `${name}.uvsb`); // the VM names the program after its file
+    fs.writeFileSync(file, bytes);
+    return fn(file);
+  });
 }
 
 /** Verify a module with the VM; returns its exit status (diagnostics go to stderr). */
