@@ -1,11 +1,12 @@
 // Binary module format, assembler and verifier.
 import test from 'node:test';
 import fs from 'node:fs';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assemble, disassemble, encodeModule, decodeModule, compile, FormatError } from '../src/index.js';
-import { hex, runSource, tempFile, check as checkBytes, VerifyError, LoadError } from './helpers.js';
+import { hex, runSource, tempFile, vmSync, check as checkBytes, VerifyError, LoadError, VM_PATH } from './helpers.js';
 
 const MINIMAL = hex(`55 56 53 42 00 05  01 06 01 04 6D 61 69 6E  02 01 00  03 01 00
   04 06 01 00 01 00 00 00  05 06 01 02 00 42 00 00  06 01 00`);
@@ -583,4 +584,32 @@ test('the command line refuses a source that is not UTF-8', () => {
   const run = (encoding, ext) => spawnSync(process.execPath, [cli, 'dis', tempFile(Buffer.from(main, encoding), ext)], { encoding: 'utf8' });
   assert.equal(run('utf8', 'uvs').status, 0);
   for (const ext of ['uvs', 'uva']) assert.match(run('latin1', ext).stderr, /^uvstack: .*: not UTF-8\n$/);
+});
+
+test('a module after a #! line is a command', { skip: process.platform === 'win32' }, () => {
+  const cli = fileURLToPath(new URL('../bin/uvstack.js', import.meta.url));
+  const tool = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' });
+  const source = tempFile('task main() -> Unit { for a in args() { print(a) }\n print(program_name())\n exit(7) }', 'uvs');
+  const command = source.slice(0, -4), name = path.basename(command);
+  assert.equal(tool('build', '--exec', source).status, 0);
+  // It is run by name, by an `env` that finds the VM on the PATH.
+  const bin = path.join(path.dirname(source), `bin-${name}`);
+  fs.mkdirSync(bin);
+  fs.symlinkSync(VM_PATH, path.join(bin, 'uvstack-vm'));
+  const ran = spawnSync(command, ['two  words', '-x'], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+  assert.deepEqual([ran.status, ran.stdout, ran.stderr], [7, `two  words\n-x\n${name}\n`, '']);
+  // The line is no part of the module: the tools and the VM see what they would without it.
+  const plain = `${command}.uvsb`;
+  assert.equal(tool('build', source).status, 0);
+  const line = '#!/usr/bin/env uvstack-vm\n';
+  assert.deepEqual(fs.readFileSync(command), Buffer.concat([Buffer.from(line), fs.readFileSync(plain)]));
+  assert.equal(tool('dis', command).stdout, tool('dis', plain).stdout);
+  assert.equal(tool('check', command).status, 0);
+  assert.equal(vmSync(['--check', command]).status, 0);
+  // Only the first line, and only when a module follows.
+  for (const text of ['#!', '#!/usr/bin/env uvstack-vm', line, line + line + fs.readFileSync(plain, 'latin1'), '\n' + line]) {
+    const bad = vmSync([tempFile(Buffer.from(text, 'latin1'), 'bad')]);
+    assert.equal(bad.status, 126, text);
+    assert.match(bad.stderr, /invalid module/);
+  }
 });

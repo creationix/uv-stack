@@ -67,6 +67,36 @@ const exe = await pack({
 
 `pack` checks names, decodes every module and compiles sources (reporting compile errors with the applet's name), and checks the runtime's archive format and catalog. It does not run the native verifier; the runtime does that when the module is selected. `unpack(bytes)` returns `{ runtime, multicall, manifest, modules }` or null. `runtimeInfo(bytes)` returns the embedded compatibility information. Nothing in this API uses Node: [examples/uvbox/builder.html](../examples/uvbox/builder.html) is a static page that builds a toolbox with it.
 
+## Modules as commands
+
+Packing puts a whole runtime in each executable. Where the VM is installed, a module can be a command by itself, in a few hundred bytes. Put `uvstack-vm` in a directory on the `PATH`, such as `/usr/local/bin`, and choose one of these.
+
+**A `#!` line**, on Linux and macOS:
+
+```sh
+uvstack build --exec hello.uvs     # writes ./hello, an executable file
+./hello
+```
+
+The file is the line `#!/usr/bin/env uvstack-vm` and then the module. The VM skips a first line that starts with `#!`, and so does `uvstack` wherever it reads a module. The line is not part of the module, and is not packed with it.
+
+**A binary format**, on Linux. The kernel can run every file that starts with `UVSB` with the VM, as it runs programs for other architectures with qemu. Write this line to `/etc/binfmt.d/uvstack.conf`:
+
+```text
+:uvstack:M::UVSB::/usr/local/bin/uvstack-vm:F
+```
+
+Load it with `sudo systemctl restart systemd-binfmt`, and after that it is loaded at each start. Now any module that is marked executable runs by its name, whatever its extension:
+
+```sh
+uvstack build hello.uvs && chmod +x hello.uvsb
+./hello.uvsb
+```
+
+`F` has the kernel open the VM when the format is loaded, so the VM must be installed first, and after installing another one the service has to be restarted.
+
+Either way the VM verifies the module each time, and a module made for another version of the bytecode is refused with status 126. `program_name()` is the file's name without its extension.
+
 ## Limitations
 
 - Linux only for distributed runtimes so far (x86_64 and aarch64). macOS builds pack and run, but are not distributed.

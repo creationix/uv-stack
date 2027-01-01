@@ -12,6 +12,9 @@ import { compile, assemble, disassemble, encodeModule, decodeModule, pack, unpac
 const USAGE = `usage:
   uvstack run <file> [args...]        run a program (.uvs source, .uva assembly or .uvsb bytecode)
   uvstack build <file> [-o out.uvsb]  compile or assemble to a verified UVSB module
+  uvstack build --exec <file> [-o out]
+                                      the same, as a command: an executable file that
+                                      starts with "#!/usr/bin/env uvstack-vm"
   uvstack dis <file>                  print the module as assembly
   uvstack check <file>                compile or decode, then verify
   uvstack pack <file> [-o out]        make a standalone executable that runs one program
@@ -40,7 +43,9 @@ function readText(file) {
 function load(file) {
   if (file.endsWith('.uvs')) return encodeModule(compile(readText(file)));
   if (file.endsWith('.uva')) return encodeModule(assemble(readText(file)));
-  return new Uint8Array(fs.readFileSync(file));
+  const bytes = new Uint8Array(fs.readFileSync(file));
+  // The line that makes the file a command is not part of the module.
+  return bytes[0] === 0x23 && bytes[1] === 0x21 ? bytes.subarray((bytes.indexOf(10) + 1) || bytes.length) : bytes;
 }
 
 function needVm() {
@@ -109,7 +114,9 @@ async function packCmd(args) {
   return 0;
 }
 
-async function main([cmd, file, ...rest]) {
+async function main([cmd, ...args]) {
+  const exec = cmd === 'build' && args.includes('--exec');
+  const [file, ...rest] = exec ? args.filter((a) => a !== '--exec') : args;
   if (cmd === 'pack') return packCmd([file, ...rest].filter((a) => a !== undefined));
   if (cmd === 'unpack' && file) {
     const a = unpack(new Uint8Array(fs.readFileSync(file)));
@@ -131,10 +138,12 @@ async function main([cmd, file, ...rest]) {
   const status = await verify(bytes);
   if (cmd === 'build' && status === 0) {
     const o = rest.indexOf('-o');
-    const out = o >= 0 ? rest[o + 1] : file.replace(/\.[^./]+$/, '') + '.uvsb';
+    const out = o >= 0 ? rest[o + 1] : file.replace(/\.[^./]+$/, '') + (exec ? '' : '.uvsb');
     if (!out) { console.error(USAGE); return 2; }
-    fs.writeFileSync(out, bytes);
-    console.error(`wrote ${out} (${bytes.length} bytes)`);
+    const made = exec ? Buffer.concat([Buffer.from('#!/usr/bin/env uvstack-vm\n'), bytes]) : bytes;
+    fs.writeFileSync(out, made);
+    if (exec) fs.chmodSync(out, 0o777 & ~process.umask());
+    console.error(`wrote ${out} (${made.length} bytes)`);
   }
   return status;
 }
