@@ -79,7 +79,7 @@ pub const Map = extern struct {
         const s = m.store orelse return null;
         if (s.listed) {
             const i: u64 = @bitCast(k.int);
-            return if (i < s.used) s.values()[i] else null;
+            return if (i < s.used) s.values()[@intCast(i)] else null;
         }
         return (s.find(K, by, k) orelse return null).val;
     }
@@ -90,13 +90,13 @@ pub const Map = extern struct {
             if (m.store) |s| if (s.listed) {
                 const i: u64 = @bitCast(k.int);
                 if (i < s.used) {
-                    s.values()[i] = v;
+                    s.values()[@intCast(i)] = v;
                     if (m.val_ref) h.shade(&s.obj, v.obj);
                     return;
                 }
                 if (i == s.used) {
                     const to = if (s.used < s.cap) s else m.relist(h, s);
-                    to.values()[i] = v;
+                    to.values()[@intCast(i)] = v;
                     to.used += 1;
                     m.len += 1;
                     if (m.val_ref) h.shade(&to.obj, v.obj);

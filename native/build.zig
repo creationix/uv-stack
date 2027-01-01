@@ -7,6 +7,22 @@ pub fn build(b: *std.Build) void {
     const os = target.result.os.tag;
     const strip = b.option(bool, "strip", "Omit debug information (for distributed runtimes)") orelse false;
 
+    // The VM for a page, with files in memory and nothing else (src/wasm.zig).
+    const wasm = b.addExecutable(.{ .name = "uvstack", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/wasm.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = true,
+        .stack_protector = false,
+        .imports = &.{.{ .name = "uv", .module = b.createModule(.{ .root_source_file = b.path("src/uv_wasm.zig") }) }},
+    }) });
+    wasm.entry = .disabled;
+    wasm.wasi_exec_model = .reactor; // functions to call, and no `main`
+    wasm.rdynamic = true;
+    wasm.stack_size = 4 << 20;
+    b.step("wasm", "Build the VM for WebAssembly").dependOn(&b.addInstallArtifact(wasm, .{}).step);
+
     const uv_dep = b.dependency("libuv", .{});
     const uv_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .strip = strip });
     uv_mod.addIncludePath(uv_dep.path("include"));

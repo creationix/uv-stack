@@ -130,7 +130,7 @@ const Decoder = struct {
         }
     }
     fn blob(d: *Decoder) Fail![]const u8 {
-        const n = try d.uvar(5, 0x0f);
+        const n: usize = @intCast(try d.uvar(5, 0x0f)); // it has 32 bits at most
         if (n > max_packet) return d.fail(.LimitExceeded);
         if (n > d.buf.len - d.pos) return d.fail(.UnexpectedEnd);
         d.pos += n;
@@ -170,7 +170,7 @@ const Decoder = struct {
                 return s;
             },
             .list => {
-                const n = try d.uvar(5, 0x0f);
+                const n: usize = @intCast(try d.uvar(5, 0x0f));
                 try d.budget.reserve(n, depth);
                 const out = util.alloc(Value, n);
                 errdefer util.gpa.free(out);
