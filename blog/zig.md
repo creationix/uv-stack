@@ -18,6 +18,8 @@ The project is now two programs that share no code. They meet at UVSB, the binar
 
 Neither side can depend on how the other one works. A different compiler could target the same VM, and a different VM could run the same modules.
 
+*Update:* a different compiler did. Since 0.8 the toolchain is written in UVStack, and the one in JavaScript is gone. [Racing two JITs with an interpreter](compiler.md) is about the time when there were both.
+
 ## One implementation
 
 For a short while both VMs existed, and the test suite ran against each, including differential codec tests that compared them packet by packet. Then the JavaScript runtime was removed: its VM, host adapters, core library, verifier and codecs. `uvstack run`, `build` and `check` now all go through `uvstack-vm`.

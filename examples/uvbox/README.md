@@ -22,7 +22,7 @@ examples/uvbox/out/uvbox --list
 
 ## Try it in a container
 
-[sandbox/](sandbox/) is a BusyBox image with UVBox's applets first on PATH and a login message listing what to try:
+[sandbox/](https://github.com/creationix/uv-stack/tree/main/examples/uvbox/sandbox) is a BusyBox image with UVBox's applets first on PATH and a login message listing what to try:
 
 ```sh
 node examples/uvbox/build.mjs --runtime dist/runtimes/uvstack-vm-x86_64-linux-musl -o examples/uvbox/sandbox/uvbox
@@ -101,12 +101,12 @@ Static, stripped ReleaseSafe builds of the runtime with all fifteen applets:
 
 | | x86_64 | aarch64 |
 |---|---|---|
-| Runtime alone | 1,153,792 bytes | 999,104 bytes |
-| Toolbox | 1,168,264 bytes | 1,013,577 bytes |
+| Runtime alone | 1,157,376 bytes | 1,002,432 bytes |
+| Toolbox | 1,171,855 bytes | 1,016,912 bytes |
 
-The applets themselves are small: `true` 38 bytes, `echo` 416, `cat` 877, `nc` 1,412, `timeout` 1,571, `wc` 1,704 and `tail` 2,108. BusyBox 1.37, static for x86_64 and with about 400 applets, is 2,190,672 bytes.
+The applets themselves are small: `true` 38 bytes, `echo` 416, `cat` 877, `nc` 1,412, `timeout` 1,571, `wc` 1,704 and `tail` 2,115. BusyBox 1.37, static for x86_64 and with about 400 applets, is 2,190,672 bytes.
 
-[`bench/uvbox/run.sh`](https://github.com/creationix/uv-stack/blob/main/bench/uvbox/run.sh) times UVBox, with machine code and without, against BusyBox and Ubuntu's own tools. The input is 64 MB of text, and each figure is the median time and the peak memory:
+[`bench/uvbox/run.sh`](https://github.com/creationix/uv-stack/blob/main/bench/uvbox/run.sh) times UVBox, with machine code and without, against BusyBox and Ubuntu's own tools. The input is 64 MB of text, and each figure is the median time and the peak memory, with UVStack 0.7:
 
 | | UVBox | UVBox, interpreted | BusyBox | System |
 |---|---|---|---|---|

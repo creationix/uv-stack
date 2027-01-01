@@ -76,4 +76,4 @@ The new test hands a repeating timer to a function and never reads the local aga
 - **Not every running handle is a root.** The plan counted a live listener and a running timer as roots. Then a dropped repeating timer could never be collected, so they aren't roots, and the quiet-second collection exists for idle programs instead.
 - **"Together" turned out to be one release apart.** Block-scoped `defer` changed the language and the bytecode. Liveness changed neither, so it could wait for 0.6.
 
-0.6 also made the JSON encoding of enums shorter; the [changelog](/CHANGELOG.md) has that. Next on the plan is a single host catalog generated from the VM, so the compiler stops keeping its own copy. After it come an embedding API, stack traces that point at source lines, and a real HTTP application.
+0.6 also made the JSON encoding of enums shorter; the [changelog](/CHANGELOG.md) has that. The single host catalog that the plan asked for is in place too: the VM reads [catalog.txt](/native/src/catalog.txt), and the compiler's copy is generated from it. Next come an embedding API, stack traces that point at source lines, and a real HTTP application.

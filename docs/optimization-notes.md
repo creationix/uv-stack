@@ -1,8 +1,8 @@
 # Optimization and simplification notes
 
 Findings from a review of the Zig VM and of the bytecode it executes. Part 1 is done and measured.
-Part 2 lists changes to the bytecode itself: what became UVSB 0.2, what became UVSB 0.3, and what is
-still open.
+Part 2 lists changes to the bytecode itself: what became UVSB 0.2, what became UVSB 0.3, what was done
+since, and what is still open.
 
 ## 1. Done in the VM
 
@@ -134,7 +134,7 @@ the table above:
 * **Fused instructions, chosen from n-gram counts over compiler output.** `TEE`/`TEER` (a `SET` followed
   by a `GET`, nearly always of the same local, was the most common pair: 56 of 773 instructions), `IADDI`, `INC local k`, `RET_UNIT`, and six
   compare-and-branch forms `JILT JIGT JILE JIGE JIEQ JINE`. Each is defined as the sequence it replaces.
-* **A peephole pass in the compiler** (`src/compiler/peephole.js`): jump threading, removal of values
+* **A peephole pass in the compiler**: jump threading, removal of values
   pushed only to be dropped across a jump, a conditional branch over a `JMP` becoming the opposite
   branch, and the fusions above.
 
@@ -168,7 +168,7 @@ The fused instructions and the peephole pass gave `loop` the rest.
 * **Block-scoped defer** (UVSB 0.4). The compiler emits deferred calls inline on normal exits, and
   each body's cleanup ranges send traps and cancellation to a landing pad. The run-time defer stack,
   its captured arguments and both `DEFER` opcodes are gone, at a cost of about 4% in module size.
-* **Liveness in the compiler** (`src/compiler/liveness.js`). The verifier computes reference-slot
+* **Liveness in the compiler**. The verifier computes reference-slot
   liveness for the collector; the compiler now computes it over all locals, with the same rule for a
   trap's edge to its landing pad. The peephole pass removes stores nothing reads (`TEER x` after a
   wait arm that binds a field it uses once was the common case), and locals of one type that are never
@@ -176,9 +176,13 @@ The fused instructions and the peephole pass gave `loop` the rest.
   2,863 instructions, 330 to 209 locals. Run times didn't move beyond noise; the gain is smaller
   frames for parked tasks.
 
+* **Enums without fields are numbers** (0.7), and comparing with a case that has no fields makes no value.
+* **Match compilation** (0.7). A `match` tests each part of its subject once, however many arms ask about it.
+* **One catalog** (0.4). The VM reads `native/src/catalog.txt`, and the compiler's copy is generated from it.
+
 ### Still open
 
-* **Unboxed sums.** `Option` of a reference as a null pointer and field-free enums as small integers,
+* **Unboxed sums.** `Option` of a reference as a null pointer,
   with `SOME`, `NONE`, `JNONE` and a `TRY` for `?`.
 * **A list iteration instruction.** A `for` header is still four instructions and its step two.
 * **Fixed-width instructions on disk**, so that a loader verifies in place and decodes nothing.
@@ -188,13 +192,3 @@ The fused instructions and the peephole pass gave `loop` the rest.
 A wait that finds an event already queued still yields to the back of the ready queue. Fairness is
 already bounded by the quantum, so continuing inline would save a scheduler round trip per consumed
 event on busy sources. It does change observable interleaving.
-
-## 3. Outside the VM
-
-* **Match compilation.** Arms are tested in order, each with its own `SWITCH` and a `DROP; JMP` landing
-  per other case, which is where most of the 79 `JMP`s come from. Switching once on the subject and
-  testing only the arms for that case would cut the code for `match` roughly in half. (Counts are from
-  before 0.2.)
-* **One catalog.** `src/std.js` and `native/src/catalog.zig` describe the same types, events and imports
-  by hand. `uvstack-vm --catalog` could emit JSON for the compiler to load, with a test that the
-  checked-in copy is current.

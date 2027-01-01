@@ -61,7 +61,7 @@ Such a binding must be closed somewhere in its block, by `defer x.close()` or `x
 
 `let mut` and `_` bindings aren't checked: a reassignable binding would need the flow analysis this step avoids.
 
-**How it's built.** There's no separate pass. In `src/compiler/compile.js`, a `let` of a handle type records `{uses, receiver, closed}` on its binding. Every read of the name counts a use, a method call on it counts a receiver use, and `close` marks it closed. Wait arms look the source up without counting. When the block ends, a binding whose every use was as a receiver and that was never closed is an error. The views are a list of five import keys, `BORROWS`.
+**How it's built.** There's no separate pass. In the compiler, [`uvstack.uvs`](https://github.com/creationix/uv-stack/blob/main/compiler/uvstack.uvs), a `let` of a handle type records on its binding how it is used. Every read of the name counts a use, a method call on it counts a receiver use, and `close` marks it closed. Wait arms look the source up without counting. When the block ends, a binding whose every use was as a receiver and that was never closed is an error. The views are a short list of import keys, in `borrows`.
 
 **What it found.** The examples, the UVBox applets and every program on the site already passed. Programs in eight tests didn't: stall tests and timing tests that left a pause timer, a child or its pipe open. They now close them, and the stall tests still stall.
 

@@ -382,13 +382,13 @@ L18:
       <span class="no">04 / MEASURED</span>
       <div>
         <h2>A broker holding 100,000 connections</h2>
-        <p>The same publish/subscribe broker written three ways: <a href="/examples/#broker">180 lines of UVStack</a> with one task per connection, Go with one goroutine per connection, and Node with callbacks. One load generator measures each from outside, on Linux over loopback.</p>
+        <p>The same publish/subscribe broker written three ways: <a href="/examples/#broker">185 lines of UVStack</a> with one task per connection, Go with one goroutine per connection, and Node with callbacks. One load generator measures each from outside, on Linux over loopback.</p>
       </div>
     </div>
     <div class="readout" style="margin-top:0">
       <div><b>3.4 KB</b><span>per idle connection. Go 10.0, Node 2.4</span></div>
       <div><b>36 µs</b><span>longest stop for the collector, which marks in slices of about 1 ms</span></div>
-      <div><b>988 KB</b><span>one static executable: the runtime and 2.6 KB of bytecode</span></div>
+      <div><b>1.16 MB</b><span>one static executable: the runtime and 2.5 KB of bytecode</span></div>
       <div><b class="behind">6.9 ms</b><span>99th-percentile churn cycle at 10,000 connections. Node 1.3, Go 0.93: still behind</span></div>
     </div>
     <table class="measured">
@@ -400,7 +400,7 @@ L18:
         <tr><td>CPU-seconds used for those</td><td>8.1</td><td>17.0</td><td>10.4</td></tr>
       </tbody>
     </table>
-    <p class="measured-note">Each figure is from a single run on 2026-12-09. The first run measured 4.4 KB per connection and 31 ms collector pauses; <a href="/blog/broker.md">A broker at 100,000 connections</a> tells what changed, and <a href="/bench/broker/README.md">bench/broker</a> has the three programs, the load generator and every number.</p>
+    <p class="measured-note">Each figure is from a single run on 2026-12-09, except the size of the executable, which is for 0.8. The first run measured 4.4 KB per connection and 31 ms collector pauses; <a href="/blog/broker.md">A broker at 100,000 connections</a> tells what changed, and <a href="/bench/broker/README.md">bench/broker</a> has the three programs, the load generator and every number.</p>
   </div>
 </section>
 <section id="run">
@@ -408,12 +408,32 @@ L18:
     <div class="head">
       <span class="no">05 / RUN</span>
       <div>
-        <h2>Build the VM and run an example</h2>
-        <p>You need Node.js 20 or later and Zig 0.17. <code>zig build</code> fetches libuv and compiles it from source.</p>
+        <h2>Get <code>uvstack</code> and run a program</h2>
+        <p>On Linux, download one static executable. It needs nothing else. There is one for ARM64 too, <code>uvstack-aarch64-linux-musl</code>, in the <a href="https://github.com/creationix/uv-stack/releases/latest">latest release</a>. On macOS, or to work on UVStack itself, build it with Node.js 20 or later and Zig 0.17. <code>zig build</code> fetches libuv and compiles it from source.</p>
       </div>
     </div>
     <div class="terminal">
-<pre><code><span class="p">$ </span>git clone https://github.com/creationix/uv-stack
+<pre><code><span class="c"># on Linux, x86-64</span>
+<span class="p">$ </span>curl -fL -o uvstack \
+    https://github.com/creationix/uv-stack/releases/\
+latest/download/uvstack-x86_64-linux-musl
+<span class="p">$ </span>chmod +x uvstack
+<span class="p">$ </span>echo 'task main() -> Unit { print("hello") }' > hello.uvs
+<span class="p">$ </span>./uvstack run hello.uvs
+hello
+
+<span class="c"># the command</span>
+uvstack run   &lt;file&gt; [args]   <span class="c"># .uvs, .uva or .uvsb</span>
+uvstack build &lt;file&gt; [-o out] <span class="c"># compile to a verified module</span>
+uvstack dis   &lt;file&gt;          <span class="c"># a module as assembly</span>
+uvstack check &lt;file&gt;          <span class="c"># compile or decode, then verify</span>
+uvstack pack  &lt;file&gt; [-o out] <span class="c"># make a standalone executable</span>
+
+<span class="c"># the VM alone</span>
+uvstack-vm &lt;module.uvsb&gt; [args]
+uvstack-vm --check &lt;module.uvsb&gt;</code></pre>
+<pre><code><span class="c"># from source</span>
+<span class="p">$ </span>git clone https://github.com/creationix/uv-stack
 <span class="p">$ </span>cd uv-stack
 <span class="p">$ </span>npm run build:native   <span class="c"># the VM, ReleaseSafe</span>
 <span class="p">$ </span>npm test               <span class="c"># the whole suite, on the VM</span>
@@ -425,15 +445,6 @@ tick 3
 tick 4
 tick 5
 deadline after 5 ticks</code></pre>
-<pre><code><span class="c"># the toolchain</span>
-uvstack run   &lt;file&gt; [args]   <span class="c"># .uvs, .uva or .uvsb</span>
-uvstack build &lt;file&gt; [-o out] <span class="c"># compile to a verified module</span>
-uvstack dis   &lt;file&gt;          <span class="c"># a module as assembly</span>
-uvstack check &lt;file&gt;          <span class="c"># compile or decode, then verify</span>
-
-<span class="c"># the VM alone, no Node involved</span>
-uvstack-vm &lt;module.uvsb&gt; [args]
-uvstack-vm --check &lt;module.uvsb&gt;</code></pre>
     </div>
   </div>
 </section>
