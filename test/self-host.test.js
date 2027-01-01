@@ -473,7 +473,7 @@ test('`uvstack` is one executable, and the same when Node starts it', { skip: wr
   const at = (name, text) => { const file = path.join(dir, name); if (text !== undefined) fs.writeFileSync(file, text); return file; };
   const uvstack = at('uvstack');
   const run = (file, args, options) => { const r = spawnSync(file, args, { encoding: 'utf8', cwd: dir, ...options }); return [r.status, r.stdout, r.stderr]; };
-  const node = (...args) => run(process.execPath, [path.join(root, 'bin/uvstack.js'), ...args]);
+  const node = (...args) => run(process.execPath, [path.join(root, 'bin/uvstack.js'), ...args], { env: { ...process.env, UVSTACK_VM_BIN: VM_PATH } }); // from another directory
   const tmp = at('tmp');
   fs.mkdirSync(tmp);
   const env = { TMPDIR: tmp, PATH: '/nowhere' }; // no Node, nor anything else, to lean on
