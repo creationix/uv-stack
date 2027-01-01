@@ -51,6 +51,9 @@ pub const K = struct {
     pub const resolve_error = 1;
     pub const stat_done = 0;
     pub const stat_error = 1;
+    // FsEvent and PathEvent
+    pub const fs_done = 0;
+    pub const fs_error = 1;
     pub const task_done = 0;
     pub const task_error = 1;
 };
@@ -152,6 +155,12 @@ pub const NativeOp = enum {
     signal_watch,
     dns_resolve,
     fs_stat,
+    fs_chmod,
+    fs_unlink,
+    fs_rmdir,
+    fs_mkdtemp,
+    os_tmpdir,
+    process_exepath,
 };
 
 pub const ImportDef = struct {

@@ -70,6 +70,11 @@ jobs:
         run: npm test
         env:
           UVSTACK_VM_BIN: dist/runtimes/uvstack-vm-x86_64-linux-musl
+      - name: The uvstack command without Node
+        run: |
+          cd "$(mktemp -d)"
+          echo 'task main() -> Unit { print("hello") }' > hello.uvs
+          test "$(env -i "$GITHUB_WORKSPACE/dist/runtimes/uvstack-x86_64-linux-musl" run hello.uvs)" = hello
       - name: UVBox in an empty container (no libc, shell or toolchain)
         run: |
           node examples/uvbox/build.mjs --runtime dist/runtimes/uvstack-vm-x86_64-linux-musl -o ctx/uvbox

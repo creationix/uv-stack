@@ -5,8 +5,8 @@
 //   [runtime executable][payload][trailer]
 //
 // trailer (16 bytes): payload length (u64 LE), then the magic "UVSTKPK1".
-// payload: "UVPK", format (u8 = 1), flags (u8, bit 0 = multicall), entry
-//   count (u16 LE), manifest length (u32 LE), the manifest (JSON), then per
+// payload: "UVPK", format (u8 = 1), flags (u8, bit 0 = multicall, bit 1 =
+//   also the plain runtime), entry count (u16 LE), manifest length (u32 LE), the manifest (JSON), then per
 //   entry: name length (u16 LE), name, module length (u32 LE), module.
 //
 // native/src/archive.zig reads this layout; the two must agree.
@@ -68,10 +68,12 @@ const NAME = /^[A-Za-z0-9_][A-Za-z0-9._+-]*$/;
  * runs with every argument. A runtime that already carries modules is
  * repacked from its bare runtime. Modules must be valid UVSB and the runtime's
  * catalog must match this toolchain's, unless `allowCatalogMismatch` is set.
+ * With `withVm`, the executable is also the plain runtime, under the name
+ * `uvstack-vm` or with `--vm` as its first argument.
  * Entries are sorted by name and nothing time-dependent is written, so the
  * output is a pure function of the inputs.
  */
-export async function pack({ runtime, modules, multicall = false, allowCatalogMismatch = false }) {
+export async function pack({ runtime, modules, multicall = false, withVm = false, allowCatalogMismatch = false }) {
   const base = split(runtime).base;
   const info = runtimeInfo(base);
   if (info.format !== FORMAT) throw new PackError(`runtime archive format ${info.format} is not supported (expected ${FORMAT})`);
@@ -91,10 +93,10 @@ export async function pack({ runtime, modules, multicall = false, allowCatalogMi
     try { decodeModule(m.bytes); } catch (e) { throw new PackError(`${m.name}: ${e.message}`); }
   }
   const manifest = enc.encode(JSON.stringify({
-    format: FORMAT, multicall, runtime: info,
+    format: FORMAT, multicall, ...(withVm && { vm: true }), runtime: info,
     applets: entries.map((m) => ({ name: m.name, bytes: m.bytes.length })),
   }));
-  const parts = [enc.encode('UVPK'), Uint8Array.of(FORMAT, multicall ? 1 : 0), u16(entries.length), u32(manifest.length), manifest];
+  const parts = [enc.encode('UVPK'), Uint8Array.of(FORMAT, (multicall ? 1 : 0) | (withVm ? 2 : 0)), u16(entries.length), u32(manifest.length), manifest];
   for (const m of entries) {
     const name = enc.encode(m.name);
     parts.push(u16(name.length), name, u32(m.bytes.length), m.bytes);

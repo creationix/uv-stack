@@ -611,8 +611,8 @@ pub const Handle = struct {
 
     // ---- files: operations on one file run strictly in submission order
 
-    const FileOpKind = enum { read, write, close_request, close_native, stream_read, stream_write, stream_shutdown, stat };
-    const FileOp = struct { req: uv.uv_fs_t, h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, len: usize, block: ?*value.Blob = null, buf: []u8 = &.{}, off: usize = 0, read_ms: i64 = 0 };
+    const FileOpKind = enum { read, write, close_request, close_native, stream_read, stream_write, stream_shutdown, stat, chmod };
+    const FileOp = struct { req: uv.uv_fs_t, h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, len: usize, block: ?*value.Blob = null, buf: []u8 = &.{}, off: usize = 0, read_ms: i64 = 0, mode: i64 = 0 };
 
     fn submit(h: *Handle, kind: FileOpKind, src: ?*Source, blob: ?*Obj, read_len: usize) void {
         const op = util.create(FileOp);
@@ -667,7 +667,7 @@ pub const Handle = struct {
         return switch (op.kind) {
             .read, .stream_read => file.prompt.?.read,
             .write, .stream_write => file.prompt.?.write and @as(*value.Blob, @fieldParentPtr("obj", op.blob.?)).data().len - op.off <= fs_read_max,
-            .stat, .close_request, .close_native, .stream_shutdown => file.prompt.?.write,
+            .stat, .chmod, .close_request, .close_native, .stream_shutdown => file.prompt.?.write,
         };
     }
     fn isNull(loop: *uv.uv_loop_t, device: u64) bool {
@@ -699,6 +699,7 @@ pub const Handle = struct {
             .close_request, .close_native => uv.uv_fs_close(loop, &op.req, fd, done),
             .stream_shutdown => return 1,
             .stat => uv.uv_fs_fstat(loop, &op.req, fd, done),
+            .chmod => uv.uv_fs_fchmod(loop, &op.req, fd, @intCast(op.len), done),
         };
         return if (rc < 0) rc else 0;
     }
@@ -708,6 +709,7 @@ pub const Handle = struct {
         if (op.kind == .stat and result >= 0) {
             const st = req.*.statbuf;
             op.off = @intCast(st.st_size);
+            op.mode = @intCast(st.st_mode);
             op.read_ms = @as(i64, @intCast(st.st_mtim.tv_sec)) * 1000 + @divTrunc(@as(i64, @intCast(st.st_mtim.tv_nsec)), 1_000_000);
         }
         uv.uv_fs_req_cleanup(req);
@@ -758,9 +760,10 @@ pub const Handle = struct {
             .stream_write => if (failed) settle(rt, op.src.?, K.write_error, err) else settle(rt, op.src.?, K.write_done, null),
             .stream_shutdown => settle(rt, op.src.?, K.shutdown_done, null),
             .stat => if (failed) settle(rt, op.src.?, K.stat_error, err) else {
-                const info = rt.heap.array(&.{ .{ .int = @intCast(op.off) }, .{ .int = op.read_ms } }, 0);
+                const info = rt.heap.array(&.{ .{ .int = @intCast(op.off) }, .{ .int = op.read_ms }, .{ .int = op.mode } }, 0);
                 settle(rt, op.src.?, K.stat_done, info);
             },
+            .chmod => if (failed) settle(rt, op.src.?, K.fs_error, err) else settle(rt, op.src.?, K.fs_done, null),
         }
         util.gpa.destroy(op);
     }
@@ -817,6 +820,39 @@ pub const Handle = struct {
         const h = new(rt, 0);
         h.impl = .{ .file = .{ .fd = fd } };
         return h;
+    }
+
+    /// An operation on a path, not on an open file.
+    const PathReq = struct { req: uv.uv_fs_t, rt: *Runtime, src: *Source, path: [:0]u8 };
+    fn pathOp(rt: *Runtime, op: @import("catalog.zig").NativeOp, path: []const u8) Trap!Value {
+        const p = util.create(PathReq);
+        p.* = .{ .req = undefined, .rt = rt, .src = undefined, .path = pathZ(rt, path) catch |err| {
+            util.gpa.destroy(p);
+            return err;
+        } };
+        p.src = request(rt, 2);
+        p.req.data = p;
+        const src = p.src;
+        const rc = switch (op) {
+            .fs_unlink => uv.uv_fs_unlink(rt.loop, &p.req, p.path.ptr, onPath),
+            .fs_rmdir => uv.uv_fs_rmdir(rt.loop, &p.req, p.path.ptr, onPath),
+            .fs_mkdtemp => uv.uv_fs_mkdtemp(rt.loop, &p.req, p.path.ptr, onPath),
+            else => unreachable,
+        };
+        if (rc < 0) finishPath(p, rc, null);
+        return src.val();
+    }
+    fn onPath(req: [*c]uv.uv_fs_t) callconv(.c) void {
+        const p: *PathReq = @ptrCast(@alignCast(req.*.data.?));
+        const result: isize = uv.uv_fs_get_result(req);
+        const made: ?Value = if (result >= 0 and uv.uv_fs_get_type(req) == uv.UV_FS_MKDTEMP) p.rt.heap.bytes(std.mem.span(uv.uv_fs_get_path(req))) else null;
+        uv.uv_fs_req_cleanup(req);
+        finishPath(p, result, made);
+    }
+    fn finishPath(p: *PathReq, result: isize, made: ?Value) void {
+        if (result < 0) settle(p.rt, p.src, K.fs_error, errorValue(p.rt, result)) else settle(p.rt, p.src, K.fs_done, made);
+        util.gpa.free(p.path);
+        util.gpa.destroy(p);
     }
 
     // ---- signals
@@ -1061,8 +1097,9 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
                 1 => uv.UV_FS_O_WRONLY | uv.UV_FS_O_CREAT | uv.UV_FS_O_TRUNC,
                 else => uv.UV_FS_O_WRONLY | uv.UV_FS_O_CREAT | uv.UV_FS_O_APPEND,
             };
+            const path = try pathZ(rt, a[0].blob());
             const o = util.create(Handle.OpenReq);
-            o.* = .{ .req = undefined, .rt = rt, .src = request(rt, 2), .path = util.dupeZ(util.gpa, a[0].blob()) };
+            o.* = .{ .req = undefined, .rt = rt, .src = request(rt, 2), .path = path };
             o.req.data = o;
             const src = o.src;
             const rc = uv.uv_fs_open(loop, &o.req, o.path.ptr, flags, 0o666, Handle.onOpen);
@@ -1160,6 +1197,15 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             h.submit(.stat, src, null, 0);
             return src.val();
         },
+        .fs_chmod => {
+            const h = Handle.of(a[0]);
+            try h.use();
+            const mode = try range(rt, a[1].int, 0o7777, "mode");
+            const src = requestOn(h, 2);
+            h.submit(.chmod, src, null, mode);
+            return src.val();
+        },
+        .fs_unlink, .fs_rmdir, .fs_mkdtemp => return Handle.pathOp(rt, imp.op, a[0].blob()),
         .process_kill => {
             const h = Handle.of(a[0]);
             try h.use();
@@ -1178,10 +1224,14 @@ pub fn call(rt: *Runtime, imp: *const verify.Import, a: []const Value) Trap!Valu
             return pipes[i].val();
         },
         .process_end_input => return Handle.of(a[0]).endInput(a[1]),
-        .process_cwd => {
+        .process_cwd, .process_exepath, .os_tmpdir => {
             var buf: [4096]u8 = undefined;
             var len: usize = buf.len;
-            const rc = uv.uv_cwd(&buf, &len);
+            const rc = switch (imp.op) {
+                .process_cwd => uv.uv_cwd(&buf, &len),
+                .process_exepath => uv.uv_exepath(&buf, &len),
+                else => uv.uv_os_tmpdir(&buf, &len),
+            };
             if (rc < 0) return rt.trap(errName(rc), "{s}", .{std.mem.span(uv.uv_strerror(rc))});
             return rt.heap.bytes(buf[0..len]);
         },
@@ -1224,6 +1274,12 @@ fn openStdio(rt: *Runtime, fd: c_int) Trap!*Handle {
     const h = Handle.newFile(rt, copy);
     if (readable) h.impl.file.reads = readsOf(h);
     return h;
+}
+
+/// A path for libuv, which ends one at a NUL: with one inside, it would name another file.
+fn pathZ(rt: *Runtime, path: []const u8) Trap![:0]u8 {
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return invalid(rt, "a path cannot contain NUL", .{});
+    return util.dupeZ(util.gpa, path);
 }
 
 fn spawn(rt: *Runtime, exe: []const u8, args: []const Value, inherit: bool) Trap!Value {

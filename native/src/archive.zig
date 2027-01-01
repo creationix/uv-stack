@@ -3,7 +3,8 @@
 //!   [runtime executable][payload][trailer]
 //!
 //! trailer (16 bytes): payload length (u64 LE), then the magic "UVSTKPK1".
-//! payload: "UVPK", format (u8 = 1), flags (u8, bit 0 = multicall),
+//! payload: "UVPK", format (u8 = 1), flags (u8, bit 0 = multicall,
+//!   bit 1 = also the plain runtime),
 //!   entry count (u16 LE), manifest length (u32 LE), the manifest (JSON, for
 //!   tools; the runtime does not read it), then per entry: name length
 //!   (u16 LE), name, module length (u32 LE), module (UVSB).
@@ -48,6 +49,8 @@ pub export const uvstack_runtime_info: [info_marker.len + info_json.len + 1:0]u8
 pub const Entry = struct { name: []const u8, module: []const u8 };
 pub const Archive = struct {
     multicall: bool,
+    /// It is also the plain runtime, under the name uvstack-vm or with --vm.
+    with_vm: bool,
     entries: []Entry,
 
     pub fn find(a: Archive, name: []const u8) ?Entry {
@@ -118,7 +121,7 @@ pub fn parse(p: []const u8) Error!Archive {
         e.module = try r.take(try r.int(u32));
     }
     if (r.pos != p.len or count == 0) return error.Corrupt;
-    return .{ .multicall = flags & 1 != 0, .entries = entries };
+    return .{ .multicall = flags & 1 != 0, .with_vm = flags & 2 != 0, .entries = entries };
 }
 
 const Reader = struct {

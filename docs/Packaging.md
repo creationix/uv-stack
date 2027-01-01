@@ -9,11 +9,11 @@ uvstack pack --manifest examples/uvbox/manifest.json -o uvbox
 uvstack unpack uvbox                                      # list what is inside
 ```
 
-`--runtime path` picks the runtime to pack into (default: the locally built VM, or `$UVSTACK_RUNTIME`). For Linux, use a distributed runtime such as `uvstack-vm-x86_64-linux-musl`. A manifest is `{"applets": {"name": "path", …}}` with paths relative to it. `--applet` and `--manifest` make a multicall executable; a single positional file makes a single-program one.
+`--runtime path` picks the runtime to pack into (default: the one that `uvstack` itself runs on). For Linux, use a distributed runtime such as `uvstack-vm-x86_64-linux-musl`. A manifest is `{"applets": {"name": "path", …}}` with paths relative to it. `--applet` and `--manifest` make a multicall executable; a single positional file makes a single-program one.
 
 ## Runtimes
 
-`npm run build:runtimes` builds one runtime per Linux target into `dist/runtimes/`, each with a compatibility manifest:
+`npm run build:runtimes` builds one runtime per Linux target into `dist/runtimes/`, and `uvstack-<target>`, the whole `uvstack` command packed into that runtime. Each runtime has a compatibility manifest:
 
 ```json
 { "format": 1, "uvsb": "0.5", "catalog": "dde86806…", "target": "x86_64-linux-musl", "bytes": 1153920, "sha256": "33cc0a20…" }
@@ -32,7 +32,7 @@ The same information is embedded in the runtime itself, as `UVSTACK-RUNTIME ` fo
 | Part | Layout (all integers little-endian) |
 |---|---|
 | trailer | the last 16 bytes: payload length (u64), then the ASCII magic `UVSTKPK1` |
-| payload | `UVPK`, format (u8 = 1), flags (u8; bit 0 = multicall, others 0), entry count (u16, at least 1), manifest length (u32), manifest, then the entries |
+| payload | `UVPK`, format (u8 = 1), flags (u8; bit 0 = multicall, bit 1 = also the plain runtime, others 0), entry count (u16, at least 1), manifest length (u32), manifest, then the entries |
 | entry | name length (u16), name, module length (u32), module (UVSB) |
 
 Entries follow one another with no gaps, so ranges cannot overlap, and the payload must end exactly where the last entry does. Names are ASCII matching `[A-Za-z0-9_][A-Za-z0-9._+-]*`, unique, and stored sorted. The manifest is JSON for tools (format, mode, the runtime's compatibility information and each applet's size); the runtime does not read it. Nothing time-dependent is written, so packing the same inputs gives the same bytes, in Node or a browser.
@@ -45,6 +45,7 @@ The runtime opens its own executable through `uv_exepath` (on Linux, `/proc/self
 
 - **No trailer:** it is the plain VM: `uvstack-vm [--check | --codec | --version] <module.uvsb> [args…]`.
 - **A trailer, but a payload that does not parse:** it refuses to run, with status 126. A damaged archive is never treated as a plain VM.
+- **Also the plain runtime** (packed with `--with-vm`): started under the name `uvstack-vm`, or with `--vm` as the first argument, it is the plain VM with the arguments that are left. Otherwise it goes on as below. `uvstack` is packed so, and runs a program by starting itself (`process.exepath()`) with `--vm` and the module. The plain VM takes and ignores `--vm`.
 - **Single program:** the one module runs with every argument, dashes included. `program_name()` is the executable's base name.
 - **Multicall:** if the executable's base name is an applet's name (a symlink or hard link), that applet runs with every argument. Otherwise the first argument names the applet and the rest are its arguments. `--list` prints the applet names, and `--help` or no arguments print usage, status 0. An unknown name is reported with status 2. `program_name()` is the applet's name.
 
@@ -69,7 +70,7 @@ const exe = await pack({
 
 ## Modules as commands
 
-Packing puts a whole runtime in each executable. Where the VM is installed, a module can be a command by itself, in a few hundred bytes. Put `uvstack-vm` in a directory on the `PATH`, such as `/usr/local/bin`, and choose one of these.
+Packing puts a whole runtime in each executable. Where the VM is installed, a module can be a command by itself, in a few hundred bytes. Put `uvstack-vm` in a directory on the `PATH`, such as `/usr/local/bin` (a link to `uvstack` by that name will do), and choose one of these.
 
 **A `#!` line**, on Linux and macOS:
 

@@ -170,6 +170,10 @@ fn basename(path: []const u8) []const u8 {
 fn dispatch(loop: *uv.uv_loop_t, ar: archive.Archive, raw: []const [:0]const u8) u8 {
     const invoked = basename(raw[0]);
     var rest: []const [:0]const u8 = raw[1..];
+    if (ar.with_vm) {
+        if (std.mem.eql(u8, invoked, "uvstack-vm")) return cli(loop, rest);
+        if (rest.len > 0 and std.mem.eql(u8, rest[0], "--vm")) return cli(loop, rest[1..]);
+    }
     if (!ar.multicall) return run(loop, ar.entries[0].module, invoked, rest, .run);
     if (ar.find(invoked)) |e| return run(loop, e.module, invoked, rest, .run);
     if (rest.len > 0) {
@@ -202,6 +206,8 @@ const Mode = enum { run, check, codec };
 fn cli(loop: *uv.uv_loop_t, args: []const [:0]const u8) u8 {
     var argv = args;
     var mode: Mode = .run;
+    // What makes a packed executable the plain runtime: here it already is.
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "--vm")) argv = argv[1..];
     if (argv.len > 0 and std.mem.eql(u8, argv[0], "--version")) {
         // Print the exported bytes themselves, so no linker drops them: a
         // packer finds the runtime's compatibility information there.
