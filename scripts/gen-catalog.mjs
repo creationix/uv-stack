@@ -1,6 +1,5 @@
-// Regenerate the copies of native/src/catalog.txt, the catalog the VM embeds:
-// src/catalog-data.js, and catalog(), its hash and handles() in compiler/uvstack.uvs.
-// `node scripts/gen-catalog.mjs --check` fails if one is stale.
+// Regenerate the compiler's copy of native/src/catalog.txt, the catalog the VM embeds: catalog(), its
+// hash and handles() in compiler/uvstack.uvs. `node scripts/gen-catalog.mjs --check` fails if it is stale.
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 
@@ -23,11 +22,6 @@ const list = (items) => `  [\n${items.map((l) => `    ${JSON.stringify(l)}`).joi
 const handles = lines.map((l) => l.split(' ')).filter((w) => w[0] === 'handle' && w[2]).map(([, key, events]) =>
   [key, ...lines.find((l) => l.startsWith(`enum ${events} `)).split(' ').slice(2).map((c) => c.split('(')[0])].join(' '));
 
-const copies = {
-  'src/catalog-data.js': `// Generated from native/src/catalog.txt by scripts/gen-catalog.mjs: do not edit.\nexport default ${JSON.stringify(text)};\n`,
-  'compiler/uvstack.uvs': between('compiler/uvstack.uvs', 'catalog', `fn catalog() -> List<String> {\n${list(lines)}}\n\n/// What a runtime with this catalog gives as its hash.\nfn catalog_hash() -> String { "${createHash('sha256').update(lines.join('\n')).digest('hex')}" }\n\n/// The handles that are sources, each with its events.\nfn handles() -> List<String> {\n${list(handles)}}\n`),
-};
-for (const [path, made] of Object.entries(copies)) {
-  if (!process.argv.includes('--check')) writeFileSync(new URL(path, root), made);
-  else if (read(path) !== made) { console.error(`${path} is stale: run npm run gen:catalog`); process.exit(1); }
-}
+const path = 'compiler/uvstack.uvs', made = between(path, 'catalog', `fn catalog() -> List<String> {\n${list(lines)}}\n\n/// What a runtime with this catalog gives as its hash.\nfn catalog_hash() -> String { "${createHash('sha256').update(lines.join('\n')).digest('hex')}" }\n\n/// The handles that are sources, each with its events.\nfn handles() -> List<String> {\n${list(handles)}}\n`);
+if (!process.argv.includes('--check')) writeFileSync(new URL(path, root), made);
+else if (read(path) !== made) { console.error(`${path} is stale: run npm run gen:catalog`); process.exit(1); }

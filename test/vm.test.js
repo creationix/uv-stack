@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { compile, CompileError } from '../src/index.js';
+import { compile, UvstackError } from '../src/index.js';
+import { listing } from './listing.js';
 import { runSource, tempFile, vmSync, build } from './helpers.js';
 
 test('expressions, control flow and collections', async () => {
@@ -103,7 +104,7 @@ task main() -> Unit {
 `;
   assert.deepEqual(await runSource(src), ['111', 'abc8', 'p2q', '7']);
   // statement-level waits and task calls need no spill code at all
-  const plain = compile('task t() -> Int { 1 }\ntask main() -> Unit { let a = t(); let u = timer.start(1, 0); defer u.close(); wait { u.Tick => print("\\(a)") } }');
+  const plain = listing(compile('task t() -> Int { 1 }\ntask main() -> Unit { let a = t(); let u = timer.start(1, 0); defer u.close(); wait { u.Tick => print("\\(a)") } }'));
   assert.equal(plain.functions[1].locals.length, 3); // a, u and the close's captured u
 });
 
@@ -824,7 +825,7 @@ ${pairs}
   assert.deepEqual(await runSource(source('print("\\([t60].len())")')), ['1']);
   // A message that names such a type stops spelling it out.
   assert.throws(() => compile(source('let n: Int = t60')),
-    (e) => e instanceof CompileError && e.message.length < 400 && /has type \(+Int,Int\)\S*\.\.\., expected Int/.test(e.message));
+    (e) => e instanceof UvstackError && e.message.length < 400 && /has type \(+Int,Int\)\S*\.\.\., expected Int/.test(e.message));
 });
 
 test('a list literal may have twenty thousand items', { timeout: 30000 }, async () => {
@@ -1279,9 +1280,9 @@ task main() -> Unit {
   assert.deepEqual(out, ['add', 'zero', 'push', 'minus', 'start', 'back 2', 'on false', 'print 2', 'call', 'nop']);
   // Sixty arms, and one switch between them.
   const cases = Array.from({ length: 60 }, (_, i) => `C${i}`);
-  const module = compile(`enum Big { ${cases.map((c, i) => (i % 2 ? c : `${c}(Int)`)).join('; ')} }
+  const module = listing(compile(`enum Big { ${cases.map((c, i) => (i % 2 ? c : `${c}(Int)`)).join('; ')} }
 fn at(b: Big) -> Int { match b { ${cases.map((c, i) => (i % 2 ? `${c} => ${i}` : `${c}(n) => n + ${i}`)).join('; ')} } }
-task main() -> Unit { print("\\(at(Big.C59)) \\(at(Big.C10(5)))") }`);
+task main() -> Unit { print("\\(at(Big.C59)) \\(at(Big.C10(5)))") }`));
   assert.equal(module.functions[0].code.filter((ins) => ins[0] === 'SWITCH').length, 1);
   // A few of very many, by name and with what they hold.
   const many = Array.from({ length: 3000 }, (_, i) => `C${i}`);
@@ -1295,7 +1296,7 @@ task main() -> Unit {
   for h in [Held.C2997(7, "n"), Held.C2999, Held.C1, Held.C2, Held.C0(5, "a"), Held.C0(6, "b"), Held.C1500(9, "c"), Held.C3(1, "d")] { print("\\(held(h)) \\(only(h))") }
 }`.replaceAll(/plain\((C\d+)\)/g, 'plain(Plain.$1)')), ['2 4 4 3 4 1', 'n7 -1', 'none -1', 'one -1', 'none -1', 'five -1', 'b -1', '9 9', 'none -1']);
   // A pair that is only taken apart is never made.
-  const pair = compile('fn f(a: Int, b: Option<Int>) -> Int { match (a, b) { (0, Some(n)) => n; (_, None) => 1; (n, _) => n } }\ntask main() -> Unit { f(1, None); }');
+  const pair = listing(compile('fn f(a: Int, b: Option<Int>) -> Int { match (a, b) { (0, Some(n)) => n; (_, None) => 1; (n, _) => n } }\ntask main() -> Unit { f(1, None); }'));
   assert.ok(!pair.functions[0].code.some((ins) => ins[0] === 'RECORD'));
 });
 
@@ -1323,7 +1324,7 @@ task main() -> Unit {
   later(a)
   print("\\(b.n)")
 }`), ['3 6 6 by 3 a', '106', 'object', 'value', '5', 'true false true true false true false', '100']);
-  const error = (src, message) => assert.throws(() => compile(`object O { mut n: Int; m: Int }\nrecord R { n: Int }\ntask main() -> Unit {}\n${src}`), (e) => e instanceof CompileError && e.message.includes(message), message);
+  const error = (src, message) => assert.throws(() => compile(`object O { mut n: Int; m: Int }\nrecord R { n: Int }\ntask main() -> Unit {}\n${src}`), (e) => e instanceof UvstackError && e.message.includes(message), message);
   error('fn f(r: R) -> Unit { r.n = 1 }', 'the fields of a record do not change: declare app.R as an object with `mut n`');
   error('fn f(o: O) -> Unit { o.m = 1 }', 'm is not declared `mut` in app.O');
   error('fn f(o: O) -> Unit { o.x = 1 }', 'app.O has no field x');
@@ -1448,7 +1449,7 @@ fn c${i}(s: String) -> Bool { a${i + 1}(s) }`);
 });
 
 test('static errors', () => {
-  const rejects = (src, pattern) => assert.throws(() => compile(src), (e) => e instanceof CompileError && pattern.test(e.message), String(pattern));
+  const rejects = (src, pattern) => assert.throws(() => compile(src), (e) => e instanceof UvstackError && pattern.test(e.message), String(pattern));
   const main = (body) => `task main() -> Unit {\n${body}\n}`;
   rejects('fn f() -> Unit {}', /task main/);
   rejects(main('let x = 1\nx = 2'), /let mut/);
@@ -1492,7 +1493,7 @@ test('static errors', () => {
 
 test('a handle a let owns must be closed in its block, unless handed on', () => {
   const rejects = (body, name) => assert.throws(() => compile(`task use(t: Timer) -> Unit {}\ntask main() -> Unit {\n${body}\n}`),
-    (e) => e instanceof CompileError && e.message.includes(`${name} is opened and never closed`), name);
+    (e) => e instanceof UvstackError && e.message.includes(`${name} is opened and never closed`), name);
   const accepts = (body) => compile(`task use(t: Timer) -> Unit {}\nfn keep(t: Timer) -> Timer { t }\ntask main() -> Unit {\n${body}\n}`);
   rejects('let t = timer.start(1, 0)', 't');
   rejects('let t = timer.start(1, 0)\nwait { t.Tick => {} }', 't');

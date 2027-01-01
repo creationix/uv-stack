@@ -1,4 +1,5 @@
-// The compiler written in UVStack (compiler/uvstack.uvs) against the one in JS.
+// The compiler (compiler/uvstack.uvs) on sources whose results are known (golden.js), on itself, and as
+// a command.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -6,188 +7,44 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { lex, CompileError } from '../src/compiler/lexer.js';
-import { parse } from '../src/compiler/parser.js';
-import { Compiler, FnGen } from '../src/compiler/compile.js';
-import { show } from '../src/types.js';
-import { CATALOG } from '../src/std.js';
-import { compile, decodeModule, disassemble, encodeModule, pack } from '../src/index.js';
+import { compile, disassemble, pack } from '../src/index.js';
 import { build, tempFile, vmSync, VM_PATH } from './helpers.js';
 import { matches } from './matches.js';
+import { golden } from './golden.js';
+
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const SELF = path.join(root, 'compiler/uvstack.uvs');
 const compiler = tempFile(build(fs.readFileSync(SELF, 'utf8')));
 
-const CASE = { id: 'Id', kw: 'Keyword', op: 'Op', nl: 'Newline', eof: 'Eof' };
-
-/** A token of the JS lexer, as the other prints it. */
-function printed({ t, v, line, col }) {
-  let tok;
-  if (t === 'int') tok = { Number: v };
-  else if (t === 'bytes') tok = { Data: Buffer.from(v).toString('base64') };
-  else if (t === 'str') tok = { Text: v.map((part) => (typeof part === 'string' ? { Chars: part } : { Code: part.map(printed) })) };
-  else tok = t === 'nl' || t === 'eof' ? CASE[t] : { [CASE[t]]: v };
-  return { tok, pos: { line: String(line), col: String(col) } };
-}
-
-/** The result of `make`, or the message of the error it finds in the source. */
-function orError(make) {
-  try { return make(); } catch (e) {
-    if (!(e instanceof CompileError)) throw e;
-    return e.message;
-  }
-}
-
+const keep = golden('compiler');
 /** What the compiler says is wrong, without the file's name. */
-const refusal = (r) => r.stderr.slice(0, -1).replace(/^.*?\.uvsb?: ?/, '');
+const refusal = (r) => `error: ${r.stderr.slice(0, -1).replace(/^.*?\.uvsb?: ?/, '')}`;
 
-/** Run the UVStack compiler: its lines of output, or its error. */
-function inUvs(command, source) {
-  const r = vmSync([compiler, command, tempFile(source, 'uvs')]);
-  if (r.status === 1) return refusal(r);
-  assert.equal(r.status, 0, r.stderr);
-  return r.stdout.split('\n').slice(0, -1);
-}
+/** Each checks what a stage of the compiler, run on the native VM, makes of a source. */
+const [sameTokens, sameTree, sameTypes, sameCode] = ['tokens', 'tree', 'types', 'code'].map((stage) => (source, message) => {
+  const r = vmSync([compiler, stage, tempFile(source, 'uvs')]);
+  assert.ok(r.status === 0 || r.status === 1, `${message}: status ${r.status}: ${r.stderr}`);
+  let result = r.status === 0 ? r.stdout.slice(0, -1) : refusal(r);
+  // A tree has its numbers as they were written. They are saved as what they mean.
+  if (stage === 'tree') result = result.replace(/^( *\d+:\d+ (?:int|case \w+ =) )(-?)(\w+)$/gm, (_, before, sign, digits) => `${before}${sign}${BigInt(digits)}`);
+  keep(stage, source, result, message);
+  return r.status === 0;
+});
 
-function sameTokens(source, message) {
-  let theirs = inUvs('tokens', source);
-  // A number is printed as it was written, since it may not fit an Int.
-  if (Array.isArray(theirs)) theirs = theirs.map((line) => JSON.parse(line, (key, v) => (key === 'Number' ? BigInt(v) : v)));
-  assert.deepEqual(theirs, orError(() => lex(source).map(printed)), message);
-}
-
-/** The JS parser's tree as the other prints it: a node to a line, its parts below it. */
-function treeLines(decls) {
-  const out = [];
-  const show = (depth, pos, what, ...parts) => {
-    out.push(`${' '.repeat(depth)}${pos.line}:${pos.col} ${what}`);
-    for (const part of parts.flat()) if (part) part(depth + 1);
-  };
-  const node = (pos, what, ...parts) => (depth) => show(depth, pos, what, ...parts);
-  const literal = (kind, v, pos) => node(pos, kind === 'str' ? `chars ${JSON.stringify(v)}` : kind === 'bytes' ? `bytes "${Buffer.from(v).toString('base64')}"` : `${kind} ${v}`);
-  const type = (t) => t && (t.k === 'pair' ? node(t.pos, 'type (,)', type(t.a), type(t.b)) : node(t.pos, `type ${t.name}`, t.args.map(type)));
-  const field = (f) => node(f.pos, `field ${f.name}`, type(f.type));
-  const pattern = (p) => {
-    switch (p.k) {
-      case 'lit': return literal(p.lit, p.v, p.pos);
-      case 'tuple': return node(p.pos, 'pair', p.args.map(pattern));
-      case 'case': return node(p.pos, `case ${p.qualifier ? `${p.qualifier}.` : ''}${p.name}`, p.args.map(pattern));
-      default: return node(p.pos, p.k === 'bind' ? `bind ${p.name}` : p.k);
-    }
-  };
-  const expr = (e) => {
-    if (!e) return null;
-    const { pos } = e;
-    switch (e.k) {
-      case 'int': case 'bytes': case 'bool': return literal(e.k, e.v, pos);
-      case 'str': return node(pos, 'string', e.parts.map((part) => (typeof part === 'string' ? literal('str', part, pos) : expr(part))));
-      case 'pair': return node(pos, 'pair', expr(e.a), expr(e.b));
-      case 'list': return node(pos, 'list', e.items.map(expr));
-      case 'name': return node(pos, `name ${e.name}${e.targs ? ' <>' : ''}`, (e.targs ?? []).map(type));
-      case 'member': return node(pos, `member ${e.name}`, expr(e.obj));
-      case 'call': return node(pos, 'call', expr(e.callee), e.args.map((a) => node(pos, a.name ? `arg ${a.name}` : 'arg', expr(a.value))));
-      case 'try': return node(pos, 'try', expr(e.value));
-      case 'unary': return node(pos, `unary ${e.op}`, expr(e.value));
-      case 'binary': return node(pos, `binary ${e.op}`, expr(e.left), expr(e.right));
-      case 'block': return node(pos, e.discard ? 'block discard' : 'block', e.items.map(expr));
-      case 'let': return node(pos, `let ${e.mut ? 'mut ' : ''}${e.binding}`, type(e.type), expr(e.value));
-      case 'assign': return node(pos, `assign ${e.name}`, expr(e.value));
-      case 'index': return node(pos, 'index', expr(e.obj), expr(e.at));
-      case 'put': if (e.target.k === 'member') return node(pos, `replace ${e.target.name}`, expr(e.target.obj), expr(e.value));
-        return node(pos, 'put', expr(e.target.obj), expr(e.target.at), expr(e.value));
-      case 'defer': case 'spawn': return node(pos, e.k, expr(e.call));
-      case 'if': return node(pos, 'if', expr(e.cond), expr(e.then), expr(e.otherwise));
-      case 'loop': return node(pos, 'loop', expr(e.body));
-      case 'for': return node(pos, `for ${e.name}`, expr(e.iter), expr(e.by), expr(e.body));
-      case 'match': return node(pos, 'match', expr(e.subject), e.arms.map((a) => node(a.pos, 'arm', pattern(a.pattern), expr(a.body))));
-      case 'wait': return node(pos, 'wait', e.arms.map((a) => node(a.pos, `arm ${a.source}.${a.kind}${a.binding ? `(${a.binding})` : ''}`, expr(a.body))));
-      case 'return': return node(pos, 'return', expr(e.value));
-      case 'unit': case 'break': case 'continue': return node(pos, e.k);
-      default: throw new Error(`a node this test does not know: ${e.k}`);
-    }
-  };
-  for (const d of decls) {
-    const head = `${d.k === 'routine' ? (d.task ? 'task' : 'fn') : d.k} ${d.name}${d.wire ? ' wire' : ''}`;
-    if (d.k === 'enum') show(0, d.pos, head, d.variants.map((v) => node(v.pos, `case ${v.name}${v.tag === null ? '' : ` = ${v.tag}`}`, v.fields.map(type))));
-    else if (d.k === 'record') show(0, d.pos, head, d.fields.map(field));
-    else if (d.k === 'object') show(0, d.pos, head, d.fields.map((f) => node(f.pos, `${f.mut ? 'mut ' : ''}field ${f.name}`, type(f.type))));
-    else if (d.k === 'newtype') show(0, d.pos, `${head} where ${d.pred}`, type(d.base));
-    else show(0, d.pos, head, d.params.map(field), type(d.ret), expr(d.body));
-  }
-  return out;
-}
-
-function sameTree(source, message) {
-  let theirs = inUvs('tree', source);
-  const plain = (_, before, sign, digits) => `${before}${sign}${BigInt(digits)}`;
-  if (Array.isArray(theirs)) theirs = theirs.map((line) => line.replace(/^( *\d+:\d+ (?:int|case \w+ =) )(-?)(\w+)$/, plain));
-  assert.deepEqual(theirs, orError(() => treeLines(parse(source))), message);
-}
-
-/** What the JS compiler resolves a program's declarations to, as the other prints it. */
-function typeLines(decls) {
-  const c = new Compiler(decls, 'app', CATALOG);
-  c.declare();
-  const out = [...c.userTypes.values()].map((ty) => `type ${ty.key}${ty.recursive ? ' recursive' : ''}`);
-  for (const [name, r] of c.routines) {
-    for (const ty of [...r.params, r.ret]) c.b.tid(ty);
-    out.push(`${['fn', 'task', 'pure'][r.mode]} ${name}(${r.params.map(show)}) -> ${r.never ? '!' : show(r.ret)}`);
-  }
-  for (const ty of c.userTypes.values()) c.b.tid(ty);
-  return [...out, ...tableLines(c)];
-}
-
-/** The type table of the module a compiler has made. */
-function tableLines(c) {
-  const line = (d) => {
-    const head = `${d.key} ${!!d.flags}`;
-    if (d.tag === 0x1d) return ['object', d.key, ...d.fields.map((f) => `${f.mut ? 'mut ' : ''}${f.name}:${f.type}`)].join(' ');
-    if (d.fields) return `record ${[head, ...d.fields.map((f) => `${f.name}:${f.type}`)].join(' ')}`;
-    if (d.cases) return `enum ${[head, ...d.cases.map((v) => `${v.name}=${v.wireTag}(${v.fields})`)].join(' ')}`;
-    if (d.args) return `${d.tag} ${d.args}`;
-    return 'validator' in d ? `newtype ${head} ${d.validator}` : `opaque ${d.key}`;
-  };
-  return c.b.mod.types.map((d, i) => `${i + 6} ${line(d)}`);
-}
-
-/** The code the JS compiler generates, before its optimising passes. */
-function codeLines(decls) {
-  const c = new Compiler(decls, 'app', CATALOG);
-  c.declare();
-  const functions = [...c.routines.values()].map((r) => new FnGen(c, r).lower());
-  for (const ty of c.userTypes.values()) c.b.tid(ty);
-  const operand = (v) => (v instanceof Uint8Array ? `"${Buffer.from(v).toString('base64')}"` : typeof v === 'string' ? JSON.stringify(v) : `${v}`);
-  const text = ([op, ...rest]) => [op, ...(op === 'WAIT_EVENT' ? rest[0].map(([slot, kind, to]) => `${slot}.${kind}:${to}`) : op === 'SELECT' ? [rest[0], rest[1], ...rest[2].map((arm) => arm.join(':'))] : rest.map(operand))].join(' ');
-  const out = functions.flatMap((f) => [
-    `function ${f.name} ${f.mode} ${f.params} ${f.result} ${f.types}`,
-    ...f.cleanups.map((range) => ` cleanup ${range.join(' ')}`), ...f.masked.map((range) => ` masked ${range.join(' ')}`),
-    ...f.code.map((ins, i) => ` ${i} ${text(ins)}`),
-  ]);
-  for (const m of c.b.mod.imports) out.push(`import ${m.kind === 1} ${m.key}(${m.params}) ${m.result} ${!!m.pure}`);
-  return [...out, ...tableLines(c)];
-}
-
-const sameTypes = (source, message) => assert.deepEqual(inUvs('types', source), orError(() => typeLines(parse(source))), message);
-
-const sameCode = (source, message) => assert.deepEqual(inUvs('code', source), orError(() => codeLines(parse(source))), message);
-
-/** Both compilers make the same module, byte for byte. */
 function sameModule(source, message) {
   const out = tempFile('');
   const r = vmSync([compiler, 'emit', tempFile(source, 'uvs'), out]);
-  const [ours, theirs] = [orError(() => encodeModule(compile(source))), r.status === 0 ? fs.readFileSync(out) : refusal(r)];
-  if (typeof ours === 'string' || typeof theirs === 'string') return assert.deepEqual(theirs, ours, message);
-  if (!theirs.equals(ours)) assert.deepEqual(decodeModule(new Uint8Array(theirs)), decodeModule(ours), message); // says where they differ
-  assert.ok(theirs.equals(ours), message);
+  keep('module', source, r.status === 0 ? fs.readFileSync(out).toString('hex') : refusal(r), message);
 }
 
 const programs = ['bench', 'compiler', 'examples'].flatMap((dir) =>
   fs.readdirSync(path.join(root, dir), { recursive: true }).filter((f) => f.endsWith('.uvs')).map((f) => path.join(dir, f)));
 
-test('both compilers read every program in the repository alike, their own included', () => {
-  assert.ok(programs.length > 20 && programs.includes('compiler/uvstack.uvs'));
+test('the programs in the repository compile to what they did', () => {
+  assert.ok(programs.length > 20);
   for (const file of programs) {
+    if (file === 'compiler/uvstack.uvs') continue; // it makes compiler/uvstack.uvsb, as another test checks
     const source = fs.readFileSync(path.join(root, file), 'utf8');
     sameTokens(source, file);
     sameTree(source, file);
@@ -197,7 +54,7 @@ test('both compilers read every program in the repository alike, their own inclu
   }
 });
 
-test('both lexers read the odd corners alike', () => {
+test('the lexer reads the odd corners', () => {
   const sources = [
     '', '\n\n', ' \t\r\n x', '// only a comment', 'a // to the end\nb', 'a\n\n\n// between\n\nb\n',
     // newlines: inside brackets, after an operator, and after `>`
@@ -227,7 +84,7 @@ test('both lexers read the odd corners alike', () => {
   for (const source of sources) sameTokens(source, JSON.stringify(source));
 });
 
-test('both parsers read the odd corners alike', () => {
+test('the parser reads the odd corners', () => {
   const declarations = [
     '', ';\n;', 'enum A {}', 'enum A { ; B ; C(Int) = 1\n\nD(Int, (A, B)) = 0x1f\n}\n', '@wire\nenum A { B = 1 }', 'record R {}',
     'record R { a: Int; b: List<Map<Int,\n ()>,>\n c: () }', '@wire newtype N(String) where ok', 'fn f() -> Unit {}; task g(a: Int, b: B,) -> (A, B) { a }',
@@ -259,7 +116,7 @@ test('both parsers read the odd corners alike', () => {
   for (const source of [...declarations, ...bodies.map((body) => `fn f() -> Unit { ${body} }`)]) sameTree(source, JSON.stringify(source));
 });
 
-test('both compilers resolve and refuse the same declarations', () => {
+test('declarations resolve, or are refused', () => {
   const main = 'task main() -> Unit {}\n', ok = 'fn ok(s: String) -> Bool { true }\n';
   const pairs = ['enum P0 { A }', ...Array.from({ length: 12 }, (_, i) => `record P${i + 1} { a: (P${i}, P${i}) }`)].join('\n');
   const nested = Array.from({ length: 9 }).reduce((t) => `(${t}, ${t})`, 'Map<String, List<Int>>');
@@ -307,7 +164,7 @@ test('both compilers resolve and refuse the same declarations', () => {
   for (const source of sources) sameTypes(source, JSON.stringify(source));
 });
 
-test('both compilers generate and refuse the same code', () => {
+test('code is generated, or refused', () => {
   const decls = `
 record P { x: Int; y: String }
 record Empty {}
@@ -435,17 +292,12 @@ task main() -> Unit {}
   ];
   for (const source of sources) {
     const message = source.slice(source.startsWith(decls) ? decls.length : 0);
-    sameCode(source, message);
-    if (typeof orError(() => compile(source)) !== 'string') sameModule(source, message); // else it is the error just compared
+    if (sameCode(source, message)) sameModule(source, message); // else it is the error just checked
   }
 });
 
-test('both compilers make the same of random matches', () => {
-  const seed = +(process.env.UVSTACK_TEST_SEED || 1);
-  for (let i = 0; i < 4; i++) {
-    const { source } = matches(seed * 100 + i, 40);
-    sameModule(source, `seed ${seed}, program ${i}`);
-  }
+test('random matches compile to what they did', () => {
+  for (let i = 0; i < 4; i++) sameModule(matches(100 + i, 40).source, `program ${i}`);
 });
 
 test('the compiler compiles itself, and that copy does it again', () => {
@@ -481,7 +333,7 @@ test('`uvstack` is one executable, and the same when Node starts it', { skip: wr
 
   // It packs itself, and what it packs does too.
   const module = fs.readFileSync(compiler);
-  const made = await pack({ runtime: new Uint8Array(fs.readFileSync(VM_PATH)), modules: [{ name: 'uvstack', bytes: new Uint8Array(module) }], withVm: true });
+  const made = pack({ runtime: new Uint8Array(fs.readFileSync(VM_PATH)), modules: [{ name: 'uvstack', bytes: new Uint8Array(module) }], withVm: true });
   assert.equal(node('pack', '--with-vm', SELF, '-o', uvstack)[0], 0);
   assert.ok(fs.readFileSync(uvstack).equals(made));
   assert.equal(alone('pack', '--with-vm', SELF, '-o', 'again')[0], 0);
@@ -489,7 +341,7 @@ test('`uvstack` is one executable, and the same when Node starts it', { skip: wr
   assert.equal(fs.statSync(uvstack).mode & 0o777, 0o777 & ~process.umask());
 
   const hello = at('hello.uvs', 'task main() -> Unit { for a in args() { print(a) }\n print(program_name())\n exit(7) }');
-  const bytes = Buffer.from(encodeModule(compile(fs.readFileSync(hello, 'utf8')))), listing = disassemble(decodeModule(new Uint8Array(bytes)));
+  const bytes = Buffer.from(compile(fs.readFileSync(hello, 'utf8'))), listing = disassemble(bytes);
   at('hello.uva', listing);
   for (const tool of [alone, node]) {
     assert.deepEqual(tool('run', 'hello.uvs', 'two  words', '-x'), [7, 'two  words\n-x\nhello\n', '']);
@@ -525,7 +377,7 @@ test('`uvstack` is one executable, and the same when Node starts it', { skip: wr
     // Packing.
     fs.mkdirSync(at('sub'), { recursive: true });
     at('sub/box.json', `{"name": "box", "n": [1, {}], "applets": { "b": "../hello.uvs", "a": ${JSON.stringify(at('hello.uvsb'))} } }\n`);
-    const box = await pack({ runtime: made, modules: ['a', 'b', 'c'].map((name) => ({ name, bytes: new Uint8Array(bytes) })), multicall: true });
+    const box = pack({ runtime: made, modules: ['a', 'b', 'c'].map((name) => ({ name, bytes: new Uint8Array(bytes) })), multicall: true });
     assert.equal(tool('pack', '--manifest', 'sub/box.json', '--applet', 'c=hello.uva', '-o', 'box')[0], 0);
     assert.ok(fs.readFileSync(at('box')).equals(Buffer.from(box)));
     assert.equal(run(at('box'), ['b', 'x'])[1], 'x\nb\n');

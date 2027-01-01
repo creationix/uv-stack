@@ -1,10 +1,9 @@
 // uvstack, the whole of it: the compiler, the assembler and disassembler, the packer and the command
 // line. `uvstack pack --with-vm` makes one executable of it and the runtime.
 //
-// The compiler, up to "modules as assembly", is a port of src/compiler/*.js and of the writer in
-// src/module.js. It makes the same modules, byte for byte, and gives the same errors. It compiles
-// itself. The rest does what src/asm.js, src/pack.js and the reader in src/module.js do. None of it
-// verifies a module: the VM does that when it loads one.
+// It compiles itself: `npm run build:compiler` has compiler/uvstack.uvsb make the next one. None of it
+// verifies a module: the VM does that when it loads one. It began as a port of a compiler in
+// JavaScript, which the v0.7 tag still has.
 
 // ---- tokens
 
@@ -1669,17 +1668,18 @@ fn basic_type(name: String) -> Option<Int> {
 
 fn split(bytes: Bytes, at: Byte) -> List<Bytes> {
   let words = Array<Bytes>.new()
-  let mut rest = bytes
+  let mark = Bytes.from_list([at])
+  let mut from = 0
   loop {
-    match rest.split_once_byte(at) {
-      Some((word, after)) => {
-        words.push(word)
-        rest = after
+    match bytes.find(mark, from) {
+      Some(end) => {
+        words.push(bytes.slice(from, end))
+        from = end + 1
       }
       None => break
     }
   }
-  words.push(rest)
+  words.push(bytes.slice(from, bytes.len()))
   words.to_list()
 }
 
@@ -6648,6 +6648,7 @@ record Assembly {
   types: Array<Def>
   imports: Array<Import>
   drafts: Array<Draft>
+  numbers: Map<String, Int> // of the functions, by name
   known: Map<String, Opcode>
 }
 
@@ -6663,6 +6664,7 @@ fn assemble(source: Bytes) -> Listing {
   let types = Array<Line>.new()
   let imports = Array<Import>.new()
   let drafts = Array<Draft>.new()
+  let numbers = Map<String, Int>.new()
   let mut started = false
   let mut inside = false
   let mut entry = Line(text = b"", number = 0)
@@ -6695,9 +6697,8 @@ fn assemble(source: Bytes) -> Listing {
       }
       ".func" => {
         let draft = read_head(rest)
-        for other in drafts {
-          if other.head.name == draft.head.name { refuse_line(number, "function \(draft.head.name) is defined twice") }
-        }
+        if numbers.get(draft.head.name) != None { refuse_line(number, "function \(draft.head.name) is defined twice") }
+        numbers.set(draft.head.name, drafts.len())
         drafts.push(draft)
         inside = true
       }
@@ -6711,7 +6712,7 @@ fn assemble(source: Bytes) -> Listing {
 
   let known = Map<String, Opcode>.new()
   for operation in operations() { if operation.name != "-" { known.set(operation.name, operation) } }
-  let a = Assembly(types = Array<Def>.new(), imports = imports, drafts = drafts, known = known)
+  let a = Assembly(types = Array<Def>.new(), imports = imports, drafts = drafts, numbers = numbers, known = known)
   for line in types { a.types.push(type_of(a, line)) }
   let first = function_number(a, entry.text, entry.number)
   let functions = Array<FunctionLines>.new()
@@ -6827,8 +6828,7 @@ fn fields_of(json: Json, size: Int, line: Line) -> List<FieldLine> {
 /// The number of the function that `name` is, or that it names.
 fn function_number(a: Assembly, name: Bytes, line: Int) -> Int {
   if is_number(name) { return number_in(name, line) }
-  for i in a.drafts.len() { if a.drafts[i].head.name.bytes() == name { return i } }
-  refuse_line(line, "unknown function \(text(name))")
+  match a.numbers.get(text(name)) { Some(i) => i; None => refuse_line(line, "unknown function \(text(name))") }
 }
 
 fn import_number(a: Assembly, name: Bytes, host: Bool, line: Int) -> Int {

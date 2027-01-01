@@ -2,7 +2,7 @@
 # signatures that a runtime provides and a compiler resolves names against.
 #
 # This file is the single source of truth. The VM reads it at startup
-# (catalog.zig); src/catalog-data.js is a generated copy for the compiler
+# (catalog.zig); compiler/uvstack.uvs has a generated copy for the compiler
 # (`npm run gen:catalog`), and a test fails when that copy is stale. The
 # catalog fingerprint in a runtime's compatibility info is the SHA-256 of the
 # canonical text: every line trimmed, comments and blank lines dropped,

@@ -1,6 +1,6 @@
 // Random programs made of matches: nested enums, pairs and literals, with the
 // arm that each value should take found by trying the patterns in order.
-import { compile, CompileError } from '../src/index.js';
+import { compile, UvstackError } from '../src/index.js';
 
 const ENUMS = {
   Color: { Red: [], Green: [], Blue: [], Gray: [] },
@@ -15,12 +15,13 @@ const PLAIN = { Int: ['0', '1', '2', '-5'], Bool: ['true', 'false'], String: ['"
 const TYPES = [...Object.keys(ENUMS), ...Object.keys(PAIRS), ...Object.keys(PLAIN)];
 const named = (type) => type.replace(/\W+/g, '_');
 
-/** Every type's values as text, made by matching them, and its `==`. */
-const PRELUDE = `
+const DECLARED = `
 enum Color { Red; Green; Blue; Gray }
 enum Flag { On; Off }
 enum Tree { Leaf; Num(Int); Dyed(Color, Flag); Both(Tree, Tree); Tagged(String, Tree); Bare; Lots(Int, Tree, Color, String) }
-${TYPES.map((type) => {
+`;
+/** Every type's values as text, made by matching them, and its `==`. */
+const PRELUDE = `${DECLARED}${TYPES.map((type) => {
     const shown = (t, x) => `\\(show_${named(t)}(${x}))`;
     const body = ENUMS[type]
       ? `match x { ${Object.entries(ENUMS[type]).map(([name, fields]) => (fields.length
@@ -30,6 +31,9 @@ ${TYPES.map((type) => {
     return `fn show_${named(type)}(x: ${type}) -> String { ${body} }\nfn same_${named(type)}(a: ${type}, b: ${type}) -> Bool { a == b }`;
   }).join('\n')}
 `;
+
+/** As much of it as a function needs to be compiled. */
+const OUTLINE = `${DECLARED}${TYPES.map((type) => `fn show_${named(type)}(x: ${type}) -> String { "" }`).join('\n')}\n`;
 
 export function matches(seed, count) {
   const random = (n) => { // mulberry32
@@ -80,7 +84,7 @@ export function matches(seed, count) {
 
   const functions = [], calls = [], expected = [];
   const compiles = (made) => {
-    try { compile(`${PRELUDE}${made}\ntask main() -> Unit { }`); return true; } catch (e) { if (e instanceof CompileError) return false; throw e; }
+    try { compile(`${OUTLINE}${made}\ntask main() -> Unit { }`); return true; } catch (e) { if (e instanceof UvstackError) return false; throw e; }
   };
   while (functions.length < count) {
     const type = pick(TYPES), id = functions.length;

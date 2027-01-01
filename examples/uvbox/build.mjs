@@ -18,7 +18,7 @@ const out = opt('-o', path.join(here, 'out/uvbox'));
 
 const manifest = JSON.parse(fs.readFileSync(path.join(here, 'manifest.json'), 'utf8'));
 const modules = Object.entries(manifest.applets).map(([name, file]) => ({ name, source: fs.readFileSync(path.join(here, file), 'utf8') }));
-const exe = await pack({ runtime: new Uint8Array(fs.readFileSync(runtimePath)), modules, multicall: true });
+const exe = pack({ runtime: fs.readFileSync(runtimePath), modules, multicall: true });
 
 fs.mkdirSync(path.dirname(out), { recursive: true });
 fs.writeFileSync(out, exe, { mode: 0o755 });

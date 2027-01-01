@@ -4,12 +4,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { compile, encodeModule } from '../src/index.js';
+import { compile } from '../src/index.js';
 import { decode, encode, hex, json } from '../site/codec.js';
 import { RAW, SOURCE, STACK } from '../site/word-end.js';
-import { parse } from '../src/compiler/parser.js';
-import { Compiler, FnGen } from '../src/compiler/compile.js';
-import { CATALOG } from '../src/std.js';
+import { listing, stage } from './listing.js';
 
 const root = new URL('../', import.meta.url);
 const pages = ['index.html', 'README.md', 'CHANGELOG.md', ...['blog', 'docs', 'examples'].flatMap((dir) =>
@@ -26,7 +24,7 @@ test('every complete program on the site compiles', () => {
   for (const page of pages) {
     for (const source of blocks(fs.readFileSync(new URL(page, root), 'utf8'))) {
       if (!/\btask main\(/.test(source)) continue;
-      assert.doesNotThrow(() => encodeModule(compile(source)), `a program in ${page}`);
+      assert.doesNotThrow(() => compile(source), `a program in ${page}`);
       count++;
     }
   }
@@ -47,17 +45,18 @@ test('the article on the compiler shows the compiler as it is', () => {
   for (const piece of [SOURCE, ...shown.flatMap((block) => block.split(/^ *\/\/ \.\.\.\n/m))]) assert.ok(file.includes(piece), piece);
 
   // What it shows of `word_end`, as generated and as it is in the module, with the routines it calls
-  const compiler = new Compiler(parse(file), 'app', CATALOG);
-  const lowered = new FnGen(compiler, (compiler.declare(), compiler.routines.get('word_end'))).lower();
-  const names = [...compiler.routines.keys()];
-  const written = (code, { mod }) => code.map(([op, ...args]) => {
-    if (op === 'CALL') return `CALL ${names[args[0]]}`;
-    if (op === 'NATIVE') return `NATIVE ${mod.imports[args[0]].key}`;
-    return [op, ...(op === 'SWITCH' ? args[1] : args.map(Number))].join(' ');
+  const written = (code, { functions, imports }) => code.map(([op, ...args]) => {
+    if (op === 'CALL') return `CALL ${functions[args[0]]?.name ?? args[0]}`;
+    if (op === 'NATIVE') return `NATIVE ${imports[args[0]]}`;
+    return [op, ...(op === 'SWITCH' ? args.slice(1) : args)].join(' ');
   });
-  assert.deepEqual(written(lowered.code, compiler.b), RAW);
-  const mod = compile(file);
-  for (const [name, code] of Object.entries(STACK)) assert.deepEqual(written(mod.functions[names.indexOf(name)].code, { mod }), code, name);
+  // `code` prints a line for each function, then one for each of its instructions, and the imports last.
+  const lines = stage('code', file), names = lines.filter((l) => l.startsWith('function ')).map((l) => ({ name: l.split(' ')[1] }));
+  const from = lines.findIndex((l) => l.startsWith('function word_end ')) + 1, generated = lines.slice(from, lines.findIndex((l, i) => i >= from && l[0] !== ' '));
+  const imports = lines.filter((l) => l.startsWith('import ')).map((l) => l.match(/^import \w+ (.*?)\(/)[1]);
+  assert.deepEqual(written(generated.map((l) => l.trim().split(' ').slice(1)), { functions: names, imports }), RAW);
+  const made = listing(compile(file));
+  for (const [name, code] of Object.entries(STACK)) assert.deepEqual(written(made.functions.find((f) => f.name === name).code, made), code, name);
 });
 
 test('the playground codec agrees with the golden vectors for Command', () => {

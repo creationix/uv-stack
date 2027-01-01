@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { after } from 'node:test';
-import { compile, encodeModule, assemble } from '../src/index.js';
+import { compile, assemble } from '../src/index.js';
 
 // Absolute, since some tests run it from another directory.
 export const VM_PATH = path.resolve(process.env.UVSTACK_VM_BIN ?? fileURLToPath(new URL('../native/zig-out/bin/uvstack-vm', import.meta.url)));
@@ -41,7 +41,7 @@ export function check(bytes) {
 }
 
 /** Assemble or compile program text to module bytes. */
-export const build = (source) => encodeModule(source.trimStart().startsWith('.module') ? assemble(source) : compile(source));
+export const build = (source) => source.trimStart().startsWith('.module') ? assemble(source) : compile(source);
 
 // A failed test must not leave a server running and the test process waiting on it.
 const children = new Set();

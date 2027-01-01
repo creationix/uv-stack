@@ -78,7 +78,7 @@ task main() -> Unit {
 </main>
 
 <script type="module">
-import { runProgram } from '../../src/wasm.js';
+import { pack, uvstack } from '../../src/index.js';
 
 const $ = (id) => document.getElementById(id);
 const base = new URL('./', import.meta.url);
@@ -87,13 +87,6 @@ const fetched = async (path) => {
   if (!response.ok) throw new Error(`${path}: ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
 };
-const tool = Promise.all([fetched('../../compiler/uvstack.wasm').then((bytes) => WebAssembly.compile(bytes)), fetched('../../compiler/uvstack.uvsb')]);
-/** Run `uvstack` with these arguments on these files, or throw the error it gives. */
-async function uvstack(args, files) {
-  const r = await runProgram(...await tool, args, files);
-  if (r.status !== 0) throw new Error(r.stderr.trim() || `uvstack ended with status ${r.status}`);
-  return r;
-}
 const manifest = await (await fetch(new URL('manifest.json', base))).json();
 let runtime = null;
 
@@ -108,8 +101,8 @@ async function useRuntime(bytes, from) {
   info.className = 'status';
   try {
     // What can be packed into it can be built with it: a small program says whether that is so.
-    const made = await uvstack(['pack', '--runtime', 'runtime', '-o', 'made', 'a.uvs'], { runtime: bytes, 'a.uvs': 'task main() -> Unit {}' });
-    const [, size, target] = (await uvstack(['unpack', 'made'], { made: made.file('made') })).stdout.split('\n')[0].split(' · ');
+    const made = pack({ runtime: bytes, modules: [{ name: 'a', source: 'task main() -> Unit {}' }] });
+    const [, size, target] = uvstack(['unpack', 'made'], { made }).stdout.split('\n')[0].split(' · ');
     runtime = bytes;
     info.textContent = `${from}: ${target}, ${size.replace('runtime ', '')}, matches this compiler`;
   } catch (e) {
@@ -131,28 +124,21 @@ $('build').addEventListener('click', async () => {
   result.className = 'status';
   try {
     if (!runtime) throw new Error('choose a runtime first');
-    const files = { runtime }, applets = [];
-    const add = (name, source) => {
-      const file = `${name}.uvs`; // errors name it
-      files[file] = source;
-      applets.push(name);
-    };
+    const modules = [];
     for (const box of document.querySelectorAll('#applets input:checked')) {
-      add(box.value, await fetched(manifest.applets[box.value]));
+      modules.push({ name: box.value, source: await fetched(manifest.applets[box.value]) });
     }
-    if ($('custom-on').checked) add($('custom-name').value.trim(), $('custom-source').value);
-    if (new Set(applets).size < applets.length) throw new Error(`two applets have the name ${$('custom-name').value.trim()}`);
+    if ($('custom-on').checked) modules.push({ name: $('custom-name').value.trim(), source: $('custom-source').value });
     result.textContent = 'compiling and packing…';
-    const made = await uvstack(['pack', '--runtime', 'runtime', '-o', 'made', ...applets.flatMap((name) => ['--applet', `${name}=${name}.uvs`])], files);
-    const exe = made.file('made');
+    const exe = pack({ runtime, modules, multicall: true });
     const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', exe))].map((b) => b.toString(16).padStart(2, '0')).join('');
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([exe], { type: 'application/octet-stream' }));
     a.download = $('out-name').value.trim() || 'mybox';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
-    result.textContent = `${a.download}: ${exe.length} bytes, ${applets.length} applets (${applets.join(', ')})\nsha256 ${digest}\n\n` +
-      `chmod +x ${a.download}\n./${a.download} --list\n./${a.download} ${applets[0]}`;
+    result.textContent = `${a.download}: ${exe.length} bytes, ${modules.length} applets (${modules.map((m) => m.name).join(', ')})\nsha256 ${digest}\n\n` +
+      `chmod +x ${a.download}\n./${a.download} --list\n./${a.download} ${modules[0].name}`;
   } catch (e) {
     result.className = 'status error';
     result.textContent = e.message;

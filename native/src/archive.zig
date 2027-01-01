@@ -9,7 +9,7 @@
 //!   tools; the runtime does not read it), then per entry: name length
 //!   (u16 LE), name, module length (u32 LE), module (UVSB).
 //!
-//! src/pack.js writes this layout; the two must agree.
+//! compiler/uvstack.uvs writes this layout; the two must agree.
 const std = @import("std");
 const builtin = @import("builtin");
 const uv = @import("uv");

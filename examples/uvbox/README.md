@@ -34,7 +34,7 @@ In BusyBox's shell `echo`, `true`, `false` and `pwd` are builtins, so `uvbox ech
 
 ## Your own toolbox
 
-Packing needs only a prebuilt runtime and the JavaScript toolchain: no Zig, C compiler or linker. Write a program:
+Packing needs only a prebuilt runtime and `uvstack`: no Zig, C compiler or linker. Write a program:
 
 ```uvs
 task main() -> Unit {
